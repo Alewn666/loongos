@@ -11,6 +11,8 @@
 
 `loongos` 与 [linglum-linux](https://github.com/Alewn666/linglum-linux) 是同一个「灵珑系统」的两条技术路线：那条用 Linux 内核 + BusyBox，这条连内核一起自己写，互不替代。
 
+> **名称与归属**：LoongOS 是个人独立项目，与龙芯中科（Loongson）、统信软件（UOS / deepin）、Canonical（Ubuntu）均无隶属、授权或合作关系。「玲珑」在别处也可能指统信的玲珑包格式，与本项目无关；名字里的 Loong 取「龙」意，不代表与任何龙芯产品或发行版存在关联。系统界面、图标与文案均为自绘自写，未使用第三方商标或界面素材。
+
 ## 已经跑起来的能力
 
 | 子系统 | 实现位置 | 状态 |
@@ -278,6 +280,19 @@ loongos/
 - [loong-repo/README.md](loong-repo/README.md) — LOONG 软件源 Docker 部署说明（NAS 一键部署、包格式、发布新包、安全边界）
 - `LOONGOS_*_TODO.md` 与 `docs/检查与修复记录*.md` — 各阶段任务清单
 
+## 第三方组件
+
+本仓库公开的代码（内核、驱动、桌面、构建脚本）为本项目原创，按 MIT 发布。完整源码包与 ISO 中另含下列第三方组件，均已按其许可证使用：
+
+| 组件 | 版本 | 许可证 | 用途 | 位置 |
+| --- | --- | --- | --- | --- |
+| Mbed TLS | 2.28.8 | Apache-2.0（上游为 Apache-2.0 或 GPL-2.0-or-later 双许可，本项目选择 Apache-2.0） | 聊天与 TLS 客户端的握手、证书校验 | `chat_app_src` 构建时链接，**不随本仓库分发** |
+| Ubuntu Font Family | variable | Ubuntu Font Licence 1.0 | 官网前端字体（不进入 ISO） | 官网静态资源 |
+
+Mbed TLS 版权归 ARM Limited 及 Mbed TLS 贡献者所有，许可证与版权声明随源码包内 `third_party_mbedtls/LICENSE` 一并保留；再分发含 Mbed TLS 的镜像或源码包时，请同样保留该文件与版权声明。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 ## 许可证
 
 MIT — 见 [LICENSE](LICENSE)。本项目由 NAS 归档包整理后公开发布。
+
+除上述第三方组件外，仓库内容（含文档与截图）采用 MIT 许可；第三方组件仍适用其各自许可证。
