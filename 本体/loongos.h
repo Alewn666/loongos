@@ -152,6 +152,7 @@ extern void net_ifconfig_print(void);
 extern int  net_ping(const char *ip, int count);
 extern void net_poll(void);
 extern void net_rebind_active(void);     /* 切卡 / 初始化后刷新活动 MAC 到网络栈 */
+extern int  net_dns_resolve(const char *host, u32 *out); /* DNS A 记录 / 点分十进制解析 */
 extern int  ip_send_tcp(u32 dst_ip, const u8 *seg, int len);
 
 extern int  tcp_connect(unsigned int ip, unsigned short port, int timeout_ms);

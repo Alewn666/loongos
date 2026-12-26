@@ -30,7 +30,7 @@ KERN_SRCS="boot.S kernel.c fs.c crypto.c usb_kbd.c \
            net.c tcp.c smp.c nvme.c virtio_rng.c virtio_input.c pci.c \
            nic.c e1000.c rtl8139.c \
            gfx.c gfxterm.c desktop.c macwm.c macdesktop.c imgdec.c virtio_gpu.c \
-           deskextra.c"
+           deskextra.c browser.c"
 # 由源码名派生目标文件名（.S / .c → .o）
 OBJS=""
 for s in $KERN_SRCS; do

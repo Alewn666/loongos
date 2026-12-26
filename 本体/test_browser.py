@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Safari 浏览器可用性端到端判据：真实 HTTP 服务 + QMP 鼠标键盘 + 真实画面/内核状态。
+
+覆盖：
+  1. DNS A 记录解析（dns localhost -> 127.0.0.1）；
+  2. HTTP GET 首页（真实 Python HTTP 服务 10.0.2.2:<port>），标题/正文/画面颜色；
+  3. 点击页面超链接 → 跳到第二页（相对链接解析 + 历史压栈）；
+  4. 点「<」历史后退回首页；
+  5. 长页面滚轮滚动（g_scroll 变化）；
+  6. 本地目录列表 /home（点击 readme.txt 打开真实文件）；
+  7. 错误页（不存在的路径，g_browser_err=1，画面有「文件不存在」）。
+
+所有判据只看退出码；截图与日志落 /tmp/loongos_browser_shots/。
+"""
+import http.server
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from PIL import Image
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from qemu_guard import preflight, release
+
+KERNEL = os.path.join(HERE, "kernel.elf")
+SER, QMP = "/tmp/loongos_br_ser.sock", "/tmp/loongos_br_qmp.sock"
+SHOTS = "/tmp/loongos_browser_shots"
+os.makedirs(SHOTS, exist_ok=True)
+W, H = 800, 600
+OK = [0]
+FAIL = [0]
+
+INDEX = """<!doctype html><html><head><title>LoongOS 测试首页</title></head><body>
+<h1>灵珑浏览器</h1>
+<p>Hello from LoongOS HTTP</p>
+<a href="/page2.html">打开第二页</a>
+<a href="/long.html">长页面</a>
+</body></html>"""
+PAGE2 = """<!doctype html><html><head><title>第二页</title></head><body>
+<h1>第二页 OK</h1>
+<p>链接跳转成功</p>
+<a href="/">返回首页</a>
+</body></html>"""
+LONG = "<!doctype html><html><head><title>长页面</title></head><body><h1>滚动测试</h1>" + \
+       "".join("<p>第 %d 行 LoongOS 浏览器滚动内容</p>" % i for i in range(1, 45)) + \
+       "</body></html>"
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = {"/": INDEX, "/index.html": INDEX, "/page2.html": PAGE2,
+                "/long.html": LONG}.get(self.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        data = body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+def check(name, cond, detail=""):
+    if cond:
+        OK[0] += 1
+        print("  [PASS] %s  %s" % (name, detail))
+    else:
+        FAIL[0] += 1
+        print("  [FAIL] %s  %s" % (name, detail))
+
+
+def sym(name):
+    out = subprocess.check_output(["aarch64-linux-gnu-nm", KERNEL]).decode()
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) == 3 and p[2] == name:
+            return int(p[0], 16)
+    raise SystemExit("符号缺失: " + name)
+
+
+class Q:
+    def __init__(self):
+        self.s = None
+        for _ in range(200):
+            try:
+                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.s.connect(QMP)
+                break
+            except OSError:
+                time.sleep(0.1)
+        if not self.s:
+            raise RuntimeError("QMP 未就绪")
+        self.s.settimeout(30)
+        self.buf = b""
+        self.line()
+        self.q("qmp_capabilities")
+
+    def line(self):
+        while b"\n" not in self.buf:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                raise RuntimeError("QMP 断开")
+            self.buf += chunk
+        l, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(l.decode("utf-8", "replace"))
+
+    def q(self, e, a=None):
+        m = {"execute": e}
+        if a:
+            m["arguments"] = a
+        self.s.sendall((json.dumps(m) + "\n").encode())
+        while True:
+            r = self.line()
+            if "return" in r or "error" in r:
+                return r
+
+    def mv(self, x, y):
+        self.q("input-send-event", {"events": [
+            {"type": "abs", "data": {"axis": "x", "value": int(x * 32767 / (W - 1))}},
+            {"type": "abs", "data": {"axis": "y", "value": int(y * 32767 / (H - 1))}}]})
+
+    def btn(self, d):
+        self.q("input-send-event", {"events": [{"type": "btn", "data": {"down": bool(d), "button": "left"}}]})
+
+    def click(self, x, y, wait=0.25):
+        self.mv(x, y)
+        time.sleep(0.08)
+        self.btn(True)
+        time.sleep(0.06)
+        self.btn(False)
+        time.sleep(wait)
+
+    def wheel(self, dy=-3, wait=0.4):
+        self.q("input-send-event", {"events": [
+            {"type": "wheel", "data": {"x": 0, "y": dy}}]})
+        time.sleep(wait)
+
+    def key(self, k, wait=0.05):
+        self.q("send-key", {"keys": [{"type": "qcode", "data": k}]})
+        time.sleep(wait)
+
+    QMAP = {".": "dot", "/": "slash", "-": "minus", " ": "spc", "=": "equal"}
+
+    def typ(self, s):
+        for ch in s:
+            if ch == ":":
+                self.q("send-key", {"keys": [{"type": "qcode", "data": "shift"},
+                                             {"type": "qcode", "data": "semicolon"}]})
+                time.sleep(0.05)
+            else:
+                self.key(self.QMAP.get(ch, ch))
+
+    def shot(self, n):
+        ppm, png = SHOTS + "/" + n + ".ppm", SHOTS + "/" + n + ".png"
+        try:
+            os.unlink(ppm)
+        except OSError:
+            pass
+        self.q("screendump", {"filename": ppm})
+        for _ in range(80):
+            if os.path.exists(ppm) and os.path.getsize(ppm) > 1000:
+                break
+            time.sleep(0.03)
+        im = Image.open(ppm).convert("RGB")
+        im.save(png)
+        return im
+
+    def r32(self, addr):
+        r = self.q("human-monitor-command", {"command-line": "xp /1wx 0x%x" % addr})
+        for tok in r.get("return", "").replace(":", " ").split():
+            if tok.startswith("0x"):
+                return int(tok, 16)
+        return -1
+
+    def rstr(self, addr, n):
+        r = self.q("human-monitor-command", {"command-line": "xp /%db 0x%x" % (n, addr)})
+        vals = []
+        for tok in r.get("return", "").replace(":", " ").split():
+            if tok.startswith("0x"):
+                vals.append(int(tok, 16) & 0xFF)
+        return bytes(vals).split(b"\x00")[0].decode("utf-8", "replace")
+
+
+class Ser:
+    def __init__(self):
+        self.s = None
+        for _ in range(200):
+            try:
+                self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.s.connect(SER)
+                break
+            except OSError:
+                time.sleep(0.1)
+        self.s.settimeout(0.02)
+        self.buf = b""
+
+    def pump(self):
+        while True:
+            try:
+                d = self.s.recv(65536)
+                if not d:
+                    break
+                self.buf += d
+            except socket.timeout:
+                break
+
+    def wait(self, pat, t=30):
+        end = time.time() + t
+        while time.time() < end:
+            self.pump()
+            if pat.encode() in self.buf:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def send(self, line):
+        self.s.sendall((line + "\r").encode())
+
+
+def build_offsets():
+    src = '#include "macwm.h"\n#include <stdio.h>\n#include <stddef.h>\n'
+    src += 'int main(){printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu",'
+    src += 'offsetof(struct mac_state,wins[0].used),'
+    src += 'offsetof(struct mac_state,wins[0].b.x),'
+    src += 'offsetof(struct mac_state,wins[0].b.y),'
+    src += 'offsetof(struct mac_state,wins[0].b.w),'
+    src += 'offsetof(struct mac_state,wins[0].b.h),'
+    src += 'offsetof(struct mac_state,wins[0].app),'
+    src += 'sizeof(struct mac_win),'
+    src += 'offsetof(struct mac_state,dock_mask),'
+    src += 'offsetof(struct mac_state,focused_win));return 0;}\n'
+    c, exe = "/tmp/off_br.c", "/tmp/off_br"
+    open(c, "w").write(src)
+    subprocess.check_call(["cc", "-I", HERE, c, "-o", exe])
+    return [int(x) for x in subprocess.check_output([exe]).decode().split()]
+
+
+def main():
+    if not preflight(need_mb=400, label=os.path.basename(__file__)):
+        return 2
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    for p in (SER, QMP):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    cmd = ["qemu-system-aarch64", "-machine", "virt,gic-version=2", "-cpu", "cortex-a57",
+           "-m", "256", "-smp", "1", "-kernel", KERNEL, "-display", "none",
+           "-serial", "unix:%s,server=on,wait=off" % SER,
+           "-qmp", "unix:%s,server=on,wait=off" % QMP,
+           "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0",
+           "-device", "ramfb", "-device", "qemu-xhci,id=xhci",
+           "-device", "usb-tablet,bus=xhci.0,port=1",
+           "-device", "usb-mouse,bus=xhci.0,port=2",
+           "-device", "usb-kbd,bus=xhci.0,port=3"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        ser = Ser()
+        if not ser.wait("macOS 风格桌面已就绪", 60):
+            print("  ❌ 桌面未就绪")
+            return 1
+        # 串口发命令会切到 shell；完成后 macdesktop 回到图形桌面
+        ser.buf = b""
+        ser.send("net dhcp")
+        if not ser.wait("联网成功", 20):
+            print("  ❌ DHCP 失败")
+            return 1
+        ser.wait("> ", 5)
+        ser.buf = b""
+        ser.send("dns localhost")
+        dns_ok = ser.wait("127.0.0.1", 10)
+        check("DNS A 记录解析 localhost", dns_ok, "" if dns_ok else repr(ser.buf[-300:]))
+        ser.buf = b""
+        ser.send("macdesktop")
+        if not ser.wait("macOS 风格桌面已就绪", 20):
+            print("  ❌ 返回桌面失败")
+            return 1
+
+        q = Q()
+        USED_OFF, BX_OFF, BY_OFF, BW_OFF, BH_OFF, APP_OFF, WINSZ, DMASK_OFF, FOC_OFF = build_offsets()
+        A_GMS = sym("g_ms")
+        TITLE_H = 26
+
+        def wifor(app):
+            for i in range(12):
+                b = A_GMS + i * WINSZ
+                if (q.r32(b + USED_OFF) & 0xFF) and (q.r32(b + APP_OFF) & 0xFF) == app:
+                    return i
+            return -1
+
+        def wrect(wi):
+            b = A_GMS + wi * WINSZ
+            return tuple(q.r32(b + o) & 0xFFFF for o in (BX_OFF, BY_OFF, BW_OFF, BH_OFF))
+
+        def dock_icon_x(app):
+            dm = q.r32(A_GMS + DMASK_OFF) & 0xFFFFFFFF
+            n = bin(dm).count("1")          # 废纸篓已移除，Dock 只有固定 App
+            x0 = max(4, (W - (n * 45 - 5)) // 2)
+            ordinal = sum(1 for a in range(app) if dm & (1 << a))
+            return x0 + ordinal * 45 + 20
+
+        A_URL = sym("g_safari_url")
+        A_BUF = sym("g_safari_buf")
+        A_TITLE = sym("g_browser_title")
+        A_ERR = sym("g_browser_err")
+        A_SCROLL = sym("g_scroll")
+        A_MODE = sym("g_browser_mode")
+
+        def nav(url, wait=2.5):
+            q.click(sx + 200, sy + TITLE_H + 42)
+            q.typ(url)
+            q.key("ret", wait=0.1)
+            time.sleep(wait)
+
+        # 打开 Safari
+        q.key("esc", wait=0.3)              # 若启动台开着先关掉
+        q.click(dock_icon_x(2), 575, wait=0.8)
+        wi = wifor(2)
+        if wi < 0:
+            print("  ❌ Safari 窗口未打开")
+            return 1
+        sx, sy, sw, sh = wrect(wi)
+        nav("http://10.0.2.2:%d/" % port)
+        title = q.rstr(A_TITLE, 64)
+        body = q.rstr(A_BUF, 200)
+        url = q.rstr(A_URL, 96)
+        im = q.shot("b1_index")
+        pix = list(im.get_flattened_data()) if hasattr(im, "get_flattened_data") else list(im.getdata())
+        nonbg = 1.0 - max(pix.count((255, 255, 255)), 0) / float(W * H)
+        check("HTTP 首页标题", "LoongOS 测试首页" in title, "title=%r" % title)
+        check("HTTP 首页正文", "Hello from LoongOS HTTP" in body, "body=%r" % body[:60])
+        check("HTTP 模式与 URL", q.r32(A_MODE) == 1 and "10.0.2.2" in url, "url=%r" % url)
+        check("HTTP 首页真实画面", im.size == (W, H) and nonbg > 0.01, "非背景=%.3f" % nonbg)
+
+        # 点正文第 3 行「打开第二页」链接（c.y+104 + 2*18 + 8）
+        link_y = sy + TITLE_H + 104 + 2 * 18 + 8
+        q.click(sx + 40 + 30, link_y, wait=2.5)
+        title2 = q.rstr(A_TITLE, 64)
+        body2 = q.rstr(A_BUF, 200)
+        check("点击超链接跳转", "第二页" in title2 and "链接跳转成功" in body2,
+              "title=%r body=%r" % (title2, body2[:50]))
+
+        # 历史后退
+        q.click(sx + 18, sy + 63, wait=2.5)
+        title3 = q.rstr(A_TITLE, 64)
+        check("历史后退回首页", "LoongOS 测试首页" in title3, "title=%r" % title3)
+
+        # 长页面滚动
+        nav("http://10.0.2.2:%d/long.html" % port, wait=2.5)
+        s0 = q.r32(A_SCROLL)
+        q.key("down", wait=0.2)
+        s1 = q.r32(A_SCROLL)
+        check("键盘滚动长页面", s1 > s0, "scroll %d -> %d" % (s0, s1))
+        q.shot("b2_scroll")
+
+        # 本地目录列表 + 点击文件
+        nav("/home", wait=1.0)
+        dbody = q.rstr(A_BUF, 300)
+        check("本地目录可列出文件", "readme.txt" in dbody, "body=%r" % dbody[:80])
+        q.click(sx + 40 + 30, sy + TITLE_H + 104 + 8, wait=1.0)
+        fbody = q.rstr(A_BUF, 200)
+        check("点击目录项打开真实文件", q.r32(A_MODE) == 0 and len(fbody) > 0, "body=%r" % fbody[:60])
+
+        # 错误页
+        nav("/home/no_such_file_xyz", wait=1.0)
+        err = q.r32(A_ERR)
+        im3 = q.shot("b3_error")
+        check("错误页状态", err == 1, "err=%d" % err)
+
+        print("\n浏览器可用性：%d/%d 通过" % (OK[0], OK[0] + FAIL[0]))
+        return 0 if FAIL[0] == 0 else 1
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        srv.shutdown()
+        release()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

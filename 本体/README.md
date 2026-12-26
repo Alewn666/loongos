@@ -19,6 +19,7 @@
 | 中断与调度 | `kernel.c` / `smp.c` | GICv2/v3 运行时探测（读 PIDR2）、10Hz tick、抢占式多任务；SMP 代码已具备但**默认关闭**（见「诚实的边界」） |
 | 显示 | `kernel.c` / `font8x16.h` / `font_cjk.h` / `gfx.c` | 8×16 英文 + 16×16 中文点阵；UEFI GOP **或** QEMU ramfb（裸 ELF 启动经 fw_cfg DMA 自建 800×600 显示底座）；**启动可配多分辨率**（`-fw_cfg name=opt/loongos.res,string=1280x720`，白名单预设最高 2560×1440，桌面/经典桌面自适应；默认仍 800×600）；渐变壁纸、顶栏、任务栏时钟、脏矩形重画 |
 | 输入 | `usb_kbd.c` | xHCI **多设备** HID：boot 键盘(8B) + 相对鼠标(4B) + 绝对平板(6B) 可同挂一个控制器；报告层识别 Ctrl+Shift+F1 |
+| Safari 浏览器 | `browser.c` / `browser.h` / `macdesktop.c` / `net.c` | macOS 桌面的 Safari 已是**真浏览器**：`http://host[:port]/path` GET（含 UDP DNS A 记录）、轻量 HTML 渲染（标题/段落/标题/换行/实体/超链接/图片占位）、相对链接点击、历史后退/前进、方向键滚动、本地文件与目录列表；不支持 HTTPS/JS/CSS，单页上限 64KB |
 | 图形桌面 | `gfx.c` / `gfx.h` / `gfx_draw_h` / `desktop.c` | 裁剪 / 命中 / z 序 / 脏矩形纯函数层 + **注册表驱动 App 框架**（多窗口 / 单实例 / 级联开窗 / 拖标题栏 / 点 × 关闭 / **窗口最小化（标题栏按钮收起，任务栏点击恢复或切换）** / **窗口缩放（拖右下角手柄，第四十九轮）** / 任务栏均分切换）；**开始按钮 = 真正 App 启动器**（点开列出 11 个 App + 关机/重启，点应用即开窗）；内置 **终端 / 安装系统 / 系统信息 / 图形演示 / 操作说明 / 计算器 / 系统监视器 / 设置 / 关于 / 文件管理器 / 文本编辑器**，安装系统向导（二次确认，10 秒超时自动撤销） |
 | 桌面手感 P3 | `desktop.c` / `kernel.c` / `gfxterm.c` / `gfx_draw.h` | 去掉主循环 `wfi`（改连续轮询 + 硬件计数器 60fps 帧节流），键鼠输入不再排队等 100ms 拍子；按钮**边沿事件队列**保证极短快速点击 / 短拖拽不丢；**白色闪烁插入光标**（打字后常亮 500ms，之后 500ms 亮/灭） |
 | 鼠标校准 | `kernel.c` / `desktop.c` | VNC 客户端送坐标带固定偏移时，`开始菜单 → 鼠标校准` 点靶心自动补偿；`mousecal` 命令查询/手设/清零，偏移存 `/etc/mousecal`，装盘重启仍生效 |
@@ -388,3 +389,20 @@ qemu-system-aarch64 ... -device ramfb \
 ```
 
 判据：`test_resolution.py` **9/9 通过**（默认 800×600、1024×768、1280×720、1600×1200、1920×1080、2560×1440、非法回退 800×600、经典桌面 1280×720、UEFI ISO 1280×720；每个用例以 QMP `screendump` 验证真实尺寸/颜色数/非背景占比，不只信串口）。回归：`test_behavior.py --compare golden_behavior.txt` 启动日志 + 29 条命令逐字一致，`test_framebuffer.py` 通过，`test_iso_boot.py` 12/12 通过；内核上界余量 **270,336 B（264.0 KB）**。
+
+## Safari 浏览器可用性升级（2026-12-26）
+
+把 macOS 桌面的「Safari 浏览器」从纯文件查看器升级为**可用水准的轻量 Web 浏览器**（同时保留并增强本地文件/目录浏览）：
+
+| 能力 | 说明 |
+|---|---|
+| DNS | `net.c` 新增 UDP DNS A 记录解析（DHCP option 6 取 DNS，QEMU SLIRP 默认 10.0.2.3；ARP 未命中时等待应答后同 txid 重发）；`dns <域名>` 诊断命令 |
+| HTTP | `browser.c` 实现 HTTP/1.0 GET（`GET path` 与 `Host:` 分两段发送，避开 SLIRP 首段 >64B 丢 ACK），支持 200 响应、重试 2 次、动态 kmalloc 缓冲至 64KB |
+| HTML 渲染 | 解析 `<title>`、`<h1..h6>`、`<p>`/`<div>`/`<li>`/`<br>`/`<hr>`、`<a href>`、`<img alt>`、常见实体与 UTF-8 中文；跳过 `script`/`style`/注释；链接蓝色下划线显示 |
+| 导航 | 地址栏支持 `http://host[:port]/path`、`file://`、`/绝对本地路径` 与裸域名；HTTP 页内相对链接按当前 base 解析，显式 `/path` 一律当本地路径；后退/前进历史、刷新、方向键滚动 |
+| 本地浏览 | 目录不再报「这是一个目录」，改为列出真实条目（可点进入子目录/文件，顶部显示目录路径与条目数） |
+| 边界 | 不支持 HTTPS / JS / CSS / 表单 / Cookie / 图片下载；单页 64KB；网络需先 `net dhcp` |
+
+用法：先 `net`（可选）→ `net dhcp`，再 `macdesktop` 进桌面，点 Dock Safari，地址栏输入 `http://10.0.2.2:8000/` 或 `/home`。
+
+判据：`test_browser.py` **11/11 通过**（起真实本地 HTTP 服务，QMP 注入鼠标键盘 + `screendump` 真实像素 + 内核状态读取）；`test_net_host.c` 52/52；`test_behavior.py --compare golden_behavior.txt` 逐字一致；`test_framebuffer.py`、`test_boot_desktop.py` 3/3、`test_desktop_u.py` 25/25、`test_resolution.py` 9/9、`test_iso_boot.py` 12/12 全过；内核上界余量 **252.0 KB（258,048 B）充裕**。

@@ -18,6 +18,7 @@
 #include "vfs.h"       /* 伪文件系统挂载：/dev、/proc 的 listdir */
 #include "deskbridge.h" /* 69.0-desk：双桌面应用互通桥（经典 App 宿主 + MA_* 编号） */
 #include "deskextra.h"  /* 70.0-desk2：共享剪贴板 / 统一通知中心 / 窗口吸附 */
+#include "browser.h"    /* Safari 浏览器内核：HTTP / HTML / 本地文件与目录 */
 
 extern void gfxterm_stop(void);   /* 退出桌面时关闭键盘捕获（gfxterm.h） */
 
@@ -112,7 +113,6 @@ static inline u64 md_frq(void) { u64 v; __asm__ volatile("mrs %0, cntfrq_el0" : 
 static int  g_finder_file = -1;    /* 文件网格选中项，-1=无 */
 static int  g_finder_density = 1;  /* 工具栏右侧四格：每行 3/4/5/6 个（默认 4） */
 static int  g_finder_scroll = 0;   /* 文件网格滚动行偏移（滚轮） */
-static int  g_safari_scroll = 0;   /* Safari 正文滚动行偏移 */
 static int  g_note_scroll = 0;     /* 备忘录正文滚动行偏移 */
 static char g_fpath[64] = "/";     /* 当前真实路径 */
 static char g_fhist[10][64];       /* 目录历史：真实路径 */
@@ -121,12 +121,10 @@ static int  g_fhist_n = 1, g_fhist_i = 0;
 static int  g_safari_edit;         /* 1=地址栏编辑中 */
 static char g_safari_url[96] = "/home/readme.txt";   /* 地址栏 = 真实路径 */
 static char g_safari_path[96] = "/home/readme.txt";  /* 当前打开的路径 */
-static char g_safari_buf[4096];                      /* 文件原始内容 */
-static int  g_safari_len = -1;                       /* 读到的字节数；-1=打开失败 */
+/* g_safari_buf / g_safari_len 定义在 browser.c，保留符号兼容既有判据 */
 static int  g_safari_err;                            /* 1=不存在 2=目录 3=读失败 */
 static char g_safari_hist[8][96];
 static int  g_safari_hist_i, g_safari_hist_n;
-static int  g_safari_tab;          /* 0=首页；1..4=收藏页（标签标题跟随） */
 static int  g_safari_load;         /* 刷新进度 0=空闲，1..112=载入中 */
 
 static char g_note_path[96] = "/home/notes.txt";  /* 当前编辑的真实文件 */
@@ -956,9 +954,6 @@ static void content_finder(struct gfx_rect c) {
 
 static void scpy(char *d, const char *s, int cap);
 
-/* Safari = 真实文件浏览器。
- * 地址栏就是文件系统路径，正文是 fs_readfile 读出来的原始字节；没有内置网页、
- * 没有页面表。打不开就把真实原因写在页面上，不画假内容。 */
 static void safari_history_push(const char *path) {
     if (g_safari_hist_n > 0 && zeq(g_safari_hist[g_safari_hist_i], path)) return;
     if (g_safari_hist_i < g_safari_hist_n - 1) g_safari_hist_n = g_safari_hist_i + 1;
@@ -972,39 +967,21 @@ static void safari_history_push(const char *path) {
     g_safari_hist_i = g_safari_hist_n++;
 }
 
-static int safari_open(const char *path) {
-    g_safari_err = 0; g_safari_len = -1; g_safari_scroll = 0;
-    if (!path || !path[0]) { g_safari_err = 1; return -1; }
-    scpy(g_safari_path, path, (int)sizeof g_safari_path);
-    int n;
-    int ino = fs_lookup(path);
-    if (ino >= 0) {
-        if (fs_isdir(ino) > 0) { g_safari_err = 2; return -1; }
-        n = fs_readfile(ino, (u8 *)g_safari_buf, (u32)sizeof g_safari_buf - 1);
-    } else {
-        /* 不是 loongfs 的路径：可能是 /proc、/dev 这类 VFS 伪文件 */
-        struct vstat st;
-        if (vfs_stat_path(path, &st) != 0) { g_safari_err = 1; return -1; }
-        if (st.type == FS_T_DIR)           { g_safari_err = 2; return -1; }
-        n = vfs_read_path(path, (u8 *)g_safari_buf, (u32)sizeof g_safari_buf - 1);
-    }
-    if (n < 0)     { g_safari_err = 3; return -1; }
-    g_safari_buf[n] = 0;
-    g_safari_len = n;
-    return n;
+/* Safari = 真实浏览器（HTTP/HTML + 本地文件/目录）。
+ * 地址栏接受 /path、file://、http://host[:port]/path 或裸域名；
+ * 内核层（browser.c）负责取内容与排版，这里只维护历史与地址栏外壳。 */
+static void safari_open(const char *path) {
+    g_safari_err = 0;
+    (void)browser_open(path);
+    scpy(g_safari_path, g_browser_url, (int)sizeof g_safari_path);
+    if (g_browser_err) g_safari_err = 1;   /* 兼容旧测试对 g_safari_err 非零的判据 */
 }
 
-/* 打开并把路径压进历史（地址栏回车、点提示卡片都走这里） */
+/* 打开并把 URL 压进历史（地址栏回车、点链接、点提示卡片都走这里） */
 static void safari_go(const char *path) {
-    if (safari_open(path) == 0) { /* 空文件也算成功 */ }
+    safari_open(path);
     scpy(g_safari_url, g_safari_path, (int)sizeof g_safari_url);
     safari_history_push(g_safari_path);
-}
-
-static const char *safari_basename(void) {
-    const char *b = g_safari_path, *q = g_safari_path;
-    while (*q) { if (*q == '/') b = q + 1; q++; }
-    return (*b) ? b : "文件";
 }
 
 /* 提示卡片：真实路径，点了真去打开 */
@@ -1020,7 +997,7 @@ static void content_safari(struct gfx_rect c) {
     gfx_roundrect((struct gfx_rect){c.x+8,c.y+3,150,21}, 0xF7F7F8, 5);
     {
         char tb[30];
-        const char *nm = fit_text(safari_basename(), 120, tb, (int)sizeof tb);
+        const char *nm = fit_text(g_browser_title[0] ? g_browser_title : g_safari_path, 120, tb, (int)sizeof tb);
         gfx_text(c.x+16,c.y+7, nm, C_TEXT, 0xFFFFFFFF);
     }
     gfx_text(c.x+c.w-30,c.y+7,"+",0x6e6e73,0xFFFFFFFF);
@@ -1034,7 +1011,7 @@ static void content_safari(struct gfx_rect c) {
     if (g_safari_edit) {
         gfx_rect_draw(ur, C_ACCENT, 2);
         if (g_safari_url[0]) gfx_text(ur.x+10,ur.y+3,g_safari_url,C_TEXT,0xFFFFFFFF);
-        else                 gfx_text(ur.x+10,ur.y+3,"输入真实路径，如 /home/readme.txt",0xB0B0B5,0xFFFFFFFF);
+        else                 gfx_text(ur.x+10,ur.y+3,"输入路径或 http://地址",0xB0B0B5,0xFFFFFFFF);
         int tw = gfx_text_w(g_safari_url);
         gfx_fill((struct gfx_rect){ur.x+11+tw,ur.y+4,1,14}, C_ACCENT);
     } else {
@@ -1068,11 +1045,10 @@ static void content_safari(struct gfx_rect c) {
         return;
     }
     {
-        gfx_text(c.x+40,c.y+72,g_safari_path,C_ACCENT,0xFFFFFFFF);
+        gfx_text(c.x+40,c.y+72,g_browser_title[0] ? g_browser_title : g_safari_path,C_ACCENT,0xFFFFFFFF);
         char meta[48];
         int n=0; const char *m="utf-8  ";
         while (m[n]) { meta[n]=m[n]; n++; }
-        /* 字节数：手写十进制，避免依赖 printf */
         {
             char d[16]; int dn=0, v=g_safari_len;
             if (v==0) d[dn++]='0';
@@ -1084,29 +1060,7 @@ static void content_safari(struct gfx_rect c) {
         meta[n]=0;
         gfx_text(c.x+40+c.w-80- gfx_text_w(meta),c.y+72,meta,0x8E8E93,0xFFFFFFFF);
         gfx_fill((struct gfx_rect){c.x+40,c.y+92,c.w-80,1},0xE3E3E7);
-
-        int maxw = c.w - 80;
-        int maxb = maxw / 8; if (maxb < 8) maxb = 8; if (maxb > 88) maxb = 88;
-        char ln[92]; int ci = 0, row = 0;
-        int bottom = c.y + c.h - 18;
-        for (int i=0; i<=g_safari_len; i++) {
-            char ch = (i < g_safari_len) ? g_safari_buf[i] : '\n';
-            if (ch == '\r') continue;
-            if (ch == '\n' || ci >= maxb || i == g_safari_len) {
-                ln[ci] = 0;
-                if (row >= g_safari_scroll) {
-                    int yy = c.y + 104 + (row - g_safari_scroll) * 18;
-                    if (yy > bottom) break;
-                    gfx_text(c.x+40, yy, ln, 0x3a3a3c, 0xFFFFFFFF);
-                }
-                row++; ci = 0;
-                if (i == g_safari_len) break;
-                continue;
-            }
-            if (ch == '\t') { while (ci < maxb && (ci & 3)) ln[ci++] = ' '; continue; }
-            if ((unsigned char)ch < 32) ch = '.';
-            ln[ci++] = ch;
-        }
+        browser_content_draw(c);
     }
 }
 
@@ -2766,6 +2720,11 @@ static void content_click(int wi, struct gfx_rect c, int x, int y) {
                 int yy=c.y+184+i*22;
                 if (hit((struct gfx_rect){c.x+36,yy-2,c.w-80,20},x,y)) { safari_go(SP_HINT[i]); return; }
             }
+            return;
+        }
+        {   /* 正文超链接 / 目录项 */
+            char link[BR_URL_MAX];
+            if (browser_content_click(c, x, y, link, (int)sizeof link)) { safari_go(link); return; }
         }
         return;
     }
@@ -3320,7 +3279,7 @@ void macdesktop_run(void) {
         }
         /* 菜单栏时钟：每 64 帧读一次 RTC，分钟变化才登记菜单栏右侧脏区。
            不进这里的话时间会停在进桌面那一刻，看着就像一张假图。 */
-        if (g_safari_load) {
+        if (g_browser_loading || g_safari_load) {
             if ((g_clock_tick & 3) == 0) {
                 md_activity = 1;
                 g_safari_load += 12;
@@ -3383,6 +3342,22 @@ void macdesktop_run(void) {
             /* 文本输入焦点：Safari 地址栏 / 备忘录 / 终端（60.0-V）。
                69.0-desk：统一走 mac_text_key，经典桌面托管时复用同一份逻辑。 */
             if (mac_text_key(c)) { gfx_damage(full()); continue; }
+            /* Safari 键盘滚动：方向键 ESC [ A/B 翻页（滚轮之外另一条可靠输入路径） */
+            {
+                static int esc_seq = 0;
+                if (esc_seq == 1 && c == '[') { esc_seq = 2; continue; }
+                if (esc_seq == 2) {
+                    esc_seq = 0;
+                    if ((c == 'A' || c == 'B') && g_ms.focused_win >= 0 &&
+                        g_ms.wins[g_ms.focused_win].used &&
+                        g_ms.wins[g_ms.focused_win].app == MA_SAFARI) {
+                        browser_scroll(c == 'B' ? 6 : -6);
+                        gfx_damage(full());
+                    }
+                    continue;
+                }
+                if (c == 27) { esc_seq = 1; continue; }
+            }
             /* 69.0-desk：mac 窗口里托管的经典 App（画板/贪吃蛇/日历/文本编辑器…）
                有键盘回调时，聚焦期间所有键先交给它，桌面热键不抢（与经典桌面一致）。 */
             if (g_ms.focused_win >= 0 && g_ms.wins[g_ms.focused_win].used &&
@@ -3721,10 +3696,7 @@ void mac_host_scroll(int app, int dy)
         int max = (g_fent_n + 2) / 3;
         if (g_finder_scroll > max) g_finder_scroll = max;
     } else if (app == MA_SAFARI) {
-        g_safari_scroll += d;
-        if (g_safari_scroll < 0) g_safari_scroll = 0;
-        int max = g_safari_len > 0 ? g_safari_len : 0;
-        if (g_safari_scroll > max) g_safari_scroll = max;
+        browser_scroll(d);
     } else if (app == MA_NOTES) {
         g_note_scroll += d;
         if (g_note_scroll < 0) g_note_scroll = 0;

@@ -278,8 +278,13 @@ static void icmp_rx(const u8 *ip_pkt, int iplen, const u8 *srcmac)
 /* DHCP 报文构造/解析 */
 #define DHCP_SERVER_PORT 67
 #define DHCP_CLIENT_PORT 68
+#define DNS_CLIENT_PORT  5353          /* UDP 源端口；避开 DHCP 68，响应直接回这个端口 */
 
 static u32 g_dhcp_xid;
+static u32 g_dns;                      /* DHCP option 6 提供的 DNS 服务器 */
+static volatile unsigned g_dns_done;
+static u32 g_dns_ip;
+static u16 g_dns_txid;
 
 static int dhcp_send_discover(void)
 {
@@ -339,7 +344,64 @@ static int dhcp_parse(const u8 *udp_payload, int len, int *msg_type, u32 *ip, u3
     return 0;
 }
 
-/* 收到 UDP：分流 DHCP（68 端口） */
+/* DNS 应答解析：只认与当前 txid 匹配、rcode=0 的 A 记录（跳过 CNAME 等）。
+   压缩指针（0xc0）按 RFC1035 只占 2 字节，不跟随跳转——我们不需要读域名，
+   只需准确跳过 name 字段定位到 type/class/rdlength/rdata。 */
+static void dns_rx(const u8 *d, int len)
+{
+    if (len < 12 || get16(d) != g_dns_txid) return;
+    u16 flags = get16(d + 2);
+    if (!(flags & 0x8000) || (flags & 0x000f) != 0) return;   /* 必须响应且无错误 */
+    u16 qd = get16(d + 4), an = get16(d + 6);
+    if (!qd || !an) return;
+    int off = 12, hops = 0;
+    while (off < len) {                    /* 跳过问题区域名 */
+        u8 l = d[off];
+        if ((l & 0xc0) == 0xc0) { off += 2; break; }
+        if (l == 0) { off++; break; }
+        if ((l & 0xc0) || off + 1 + l > len || ++hops > 32) return;
+        off += 1 + l;
+    }
+    off += 4;                              /* QTYPE + QCLASS */
+    for (int a = 0; a < an && off + 10 <= len; a++) {
+        hops = 0;
+        while (off < len) {                /* 跳过答案区域名（可能含压缩指针） */
+            u8 l = d[off];
+            if ((l & 0xc0) == 0xc0) { off += 2; break; }
+            if (l == 0) { off++; break; }
+            if ((l & 0xc0) || off + 1 + l > len || ++hops > 32) return;
+            off += 1 + l;
+        }
+        if (off + 10 > len) return;
+        u16 type = get16(d + off), cls = get16(d + off + 2), rdlen = get16(d + off + 8);
+        off += 10;
+        if (off + rdlen > len) return;
+        if (type == 1 && cls == 1 && rdlen == 4) {
+            g_dns_ip = get32(d + off);
+            g_dns_done = 1;
+            return;
+        }
+        off += rdlen;
+    }
+}
+
+/* 从 DHCP ACK 的 option 6 提取 DNS 服务器地址（不改动 dhcp_parse 签名，宿主单测零扰动） */
+static void dhcp_dns_option(const u8 *p, int len)
+{
+    if (!g_dns && len > 240) {
+        int i = 240;
+        while (i + 2 <= len) {
+            u8 code = p[i];
+            if (code == 255) break;
+            int l = p[i + 1];
+            if (code == 6 && l >= 4 && i + 2 + 4 <= len) { g_dns = get32(p + i + 2); return; }
+            if (i + 2 + l > len) break;
+            i += 2 + l;
+        }
+    }
+}
+
+/* 收到 UDP：分流 DHCP（68 端口）与 DNS（5353 端口） */
 static void udp_rx(const u8 *ip_pkt, int iplen)
 {
     int ihl = (ip_pkt[0] & 0x0f) * 4;
@@ -348,12 +410,13 @@ static void udp_rx(const u8 *ip_pkt, int iplen)
     int ulen = iplen - ihl;
     u16 dport = get16(u + 2);
     st_rx_udp++;
-    if (dport != DHCP_CLIENT_PORT) return;
+    if (dport != DHCP_CLIENT_PORT && dport != DNS_CLIENT_PORT) return;
     /* 校验和可选：算出来不为 0 且不等于 0xffff 才算坏 */
     if (get16(u + 6) != 0) {
         u32 src = get32(ip_pkt + 12), dst = get32(ip_pkt + 16);
         if (udp_cksum(src, dst, u, ulen) != 0) { st_rx_drop++; return; }
     }
+    if (dport == DNS_CLIENT_PORT) { dns_rx(u + 8, ulen - 8); return; }
     int mt = 0; u32 yip = 0, mask = 0, gw = 0, srv = 0;
     if (dhcp_parse(u + 8, ulen - 8, &mt, &yip, &mask, &gw, &srv) == 0) {
         if (mt == 2) {                     /* OFFER */
@@ -363,6 +426,8 @@ static void udp_rx(const u8 *ip_pkt, int iplen)
             g_ip = yip; g_mask = mask ? mask : 0xffffff00u; g_gw = gw;
             g_dhcp_server = srv;
             g_up = 1;
+            dhcp_dns_option(u + 8, ulen - 8);
+            if (!g_dns && g_gw == 0x0a000202u) g_dns = 0x0a000203u;  /* QEMU SLIRP 默认 DNS */
         }
     }
 }
@@ -450,6 +515,59 @@ static int poll_until(volatile unsigned *flag, int timeout_ms)
         if (cnt_read() >= deadline) return -1;
     }
     return 0;
+}
+
+/* DNS A 记录解析：host 既可以是点分十进制 IP，也可以是域名。
+ * 同步轮询 net_poll()，超时 1.5s × 2 次；不占静态大缓冲（查询帧 < 256B）。 */
+int net_dns_resolve(const char *host, u32 *out)
+{
+    if (!host || !*host || !out) return -1;
+    if (ip_parse(host, out) == 0) return 0;
+    if (!g_up) return -2;
+    u32 dns = g_dns ? g_dns : ((g_gw == 0x0a000202u) ? 0x0a000203u : g_gw);
+    if (!dns) return -3;
+
+    u8 q[256];
+    int n = 0;
+    g_dns_txid = (u16)(0x4c4fu ^ (tick & 0xffff));
+    put16(q + 0, g_dns_txid); put16(q + 2, 0x0100);
+    put16(q + 4, 1); put16(q + 6, 0); put16(q + 8, 0); put16(q + 10, 0);
+    n = 12;
+    const char *p = host;
+    while (*p && n < (int)sizeof(q) - 8) {
+        int l = 0;
+        while (p[l] && p[l] != '.' && l < 63) l++;
+        if (!l) return -1;                 /* 空标签 / 连续点 / 尾点都不接受 */
+        if (n + 1 + l >= (int)sizeof(q) - 6) return -1;
+        q[n++] = (u8)l;
+        for (int i = 0; i < l; i++) {
+            char c = p[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            q[n++] = (u8)c;
+        }
+        p += l;
+        if (*p == '.') p++;
+    }
+    if (n + 5 > (int)sizeof(q)) return -1;
+    q[n++] = 0; put16(q + n, 1); n += 2; put16(q + n, 1); n += 2;
+
+    u64 freq = cnt_freq();
+    for (int try = 0; try < 4; try++) {
+        g_dns_done = 0;
+        g_dns_txid = (u16)(g_dns_txid + 0x101);
+        put16(q, g_dns_txid);
+        int sr = udp_send(g_ip, dns, DNS_CLIENT_PORT, 53, q, n);
+        if (sr == -2) {          /* ARP 缓存未命中：ip_send 已发 ARP 请求，等应答后同 txid 重发 */
+            u64 adl = cnt_read() + freq * 300ull / 1000ull;
+            while (cnt_read() < adl) net_poll();
+            sr = udp_send(g_ip, dns, DNS_CLIENT_PORT, 53, q, n);
+        }
+        if (sr != 0) continue;
+        u64 dl = cnt_read() + freq * 1500ull / 1000ull;
+        while (!g_dns_done && cnt_read() < dl) net_poll();
+        if (g_dns_done) { *out = g_dns_ip; return 0; }
+    }
+    return -4;
 }
 
 int net_init_driver(void)

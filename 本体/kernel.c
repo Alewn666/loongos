@@ -5123,6 +5123,21 @@ static void cmd_tcp(char *args)
     tcp_close();
 }
 
+/* dns <域名> —— DNS A 记录解析诊断（刻意不写进 help / golden） */
+static void cmd_dns(char *args)
+{
+    char *host = next_word(&args);
+    if (!host) { uart_puts("用法: dns <域名或IP>\n"); return; }
+    u32 ip = 0;
+    int r = net_dns_resolve(host, &ip);
+    if (r != 0) { uart_puts("dns 解析失败 r="); uart_putdec((u32)(-r)); uart_puts("\n"); return; }
+    uart_puts("dns "); uart_puts(host); uart_puts(" -> ");
+    uart_putdec((ip >> 24) & 0xff); uart_putc('.');
+    uart_putdec((ip >> 16) & 0xff); uart_putc('.');
+    uart_putdec((ip >> 8) & 0xff); uart_putc('.');
+    uart_putdec(ip & 0xff); uart_puts("\n");
+}
+
 /* LOONG 开机初始化：从堆分配索引/记账结构，避免占用紧张的 .bss。
    静默，不打印任何行（golden 逐字不变）。幂等。 */
 static void loong_init(void)
@@ -5975,6 +5990,7 @@ static const struct cmdent CMDS[] = {
     { "el0",   cmd_el0   }, { "help",  cmd_help  }, { "bench", cmd_bench },
     { "disks", cmd_disks }, { "disktest", cmd_disktest }, { "install", cmd_install }, { "scsi", cmd_scsi }, { "rng", cmd_rng },
     { "net", cmd_net }, { "ifconfig", cmd_ifconfig }, { "ping", cmd_ping }, { "tcp", cmd_tcp }, { "cpu", cmd_cpu },
+    { "dns", cmd_dns },
     { "touch", cmd_touch }, { "mv", cmd_mv }, { "stat", cmd_stat },
     { "history", cmd_history }, { "clear", cmd_clear }, { "echo", cmd_echo },
     { "wc", cmd_wc }, { "grep", cmd_grep }, { "head", cmd_head },
