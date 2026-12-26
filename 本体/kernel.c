@@ -33,6 +33,7 @@
 #include "fdtab.h"  /* 第五十八轮 58.0-A：每进程 FD 表 + 打开文件描述共享语义 */
 #include "sched.h"  /* 第五十八轮 58.0-B：抢占式调度地基（五态机/时间片/统计） */
 #include "loong.h"  /* LOONG 包管理器：纯逻辑层（版本比较/索引解析/记账/状态机） */
+#include "browser.h" /* 浏览器内核：wget 命令复用其流式下载实现 */
 
 typedef unsigned long u64;
 typedef unsigned int  u32;
@@ -5981,6 +5982,38 @@ static void cmd_resolution(char *args)
     uart_puts("\n[display] 配置: -fw_cfg name=opt/loongos.res,string=1280x720（缺省 800x600；UEFI GOP/virtio-gpu 自适应）\n");
 }
 
+/* wget <url> [目标路径/目录] —— 复用浏览器内核的流式下载（刻意不写进 help / 行为基线）。
+ * 不带目标路径时保存到 /home/downloads/ 自动命名；返回保存路径与字节数。 */
+static void cmd_wget(char *args)
+{
+    while (*args == ' ' || *args == '\t') args++;
+    if (!*args) {
+        uart_puts("用法: wget <http://地址 | 本地路径> [目标文件/目录]\n");
+        return;
+    }
+    char url[192];
+    int n = 0;
+    while (*args && *args != ' ' && *args != '\t' && n < 190) url[n++] = *args++;
+    url[n] = 0;
+    while (*args == ' ' || *args == '\t') args++;
+    char dest[192];
+    int d = 0;
+    while (*args && *args != ' ' && *args != '\t' && d < 190) dest[d++] = *args++;
+    dest[d] = 0;
+    int r = dest[0] ? browser_download_to(url, dest) : browser_download(url);
+    if (r >= 0) {
+        uart_puts("[wget] 已保存 ");
+        uart_puts(g_browser_dl_path);
+        uart_puts("（");
+        uart_putdec((u32)r);
+        uart_puts(" 字节）\n");
+    } else {
+        uart_puts("[wget] 下载失败 code=-");
+        uart_putdec((u32)(-r));
+        uart_puts("（10=地址 11=网络 12=HTTP 13=磁盘 14=超限 15=文件不存在）\n");
+    }
+}
+
 static const struct cmdent CMDS[] = {
     { "ls",    cmd_ls    }, { "cat",   cmd_cat   }, { "write", cmd_write },
     { "mkdir", cmd_mkdir }, { "rm",    cmd_rm    }, { "df",    cmd_df    },
@@ -6004,6 +6037,7 @@ static const struct cmdent CMDS[] = {
     { "gpt", cmd_gpt },        /* 71.0-gpt 通用分区表驱动（刻意不写进 help / 行为基线） */
     { "irqstress", cmd_irqstress }, /* 第五十三轮 高频中断压测（刻意不写进 help / 行为基线） */
     { "resolution", cmd_resolution }, /* 显示分辨率查询（刻意不写进 help / 行为基线） */
+    { "wget", cmd_wget },             /* 流式下载（刻意不写进 help / 行为基线） */
     /* 第五十四轮：地基能力命令集（刻意不写进 help / 行为基线） */
     { "date", cmd_date }, { "mmstat", cmd_mmstat }, { "mmtest", cmd_mmtest },
     { "sysctl", cmd_sysctl }, { "uptime", cmd_uptime }, { "free", cmd_free },

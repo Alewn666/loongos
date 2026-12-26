@@ -122,10 +122,12 @@ static int  g_safari_edit;         /* 1=地址栏编辑中 */
 static char g_safari_url[96] = "/home/readme.txt";   /* 地址栏 = 真实路径 */
 static char g_safari_path[96] = "/home/readme.txt";  /* 当前打开的路径 */
 /* g_safari_buf / g_safari_len 定义在 browser.c，保留符号兼容既有判据 */
-static int  g_safari_err;                            /* 1=不存在 2=目录 3=读失败 */
+static int  g_safari_err;                            /* =g_browser_err，兼容旧判据（非零=打不开） */
 static char g_safari_hist[8][96];
 static int  g_safari_hist_i, g_safari_hist_n;
 static int  g_safari_load;         /* 刷新进度 0=空闲，1..112=载入中 */
+static int  g_safari_dlpanel;      /* 1=下载面板展开 */
+static char g_safari_hover[BR_URL_MAX]; /* 悬停链接目标（底部状态栏显示） */
 
 static char g_note_path[96] = "/home/notes.txt";  /* 当前编辑的真实文件 */
 static char g_note_buf[2048];
@@ -972,9 +974,81 @@ static void safari_history_push(const char *path) {
  * 内核层（browser.c）负责取内容与排版，这里只维护历史与地址栏外壳。 */
 static void safari_open(const char *path) {
     g_safari_err = 0;
+    g_safari_dlpanel = 0;
+    g_safari_hover[0] = 0;
     (void)browser_open(path);
     scpy(g_safari_path, g_browser_url, (int)sizeof g_safari_path);
-    if (g_browser_err) g_safari_err = 1;   /* 兼容旧测试对 g_safari_err 非零的判据 */
+    g_safari_err = g_browser_err;          /* 非零=打不开（兼容旧测试判据） */
+}
+
+/* 下载一个 URL 到 /home/downloads 并推通知（工具栏按钮、Ctrl+S、点击下载链接共用） */
+static void safari_download(const char *url) {
+    int r = browser_download(url);
+    if (r >= 0) {
+        char msg[NOTICE_TEXT];
+        int n = 0;
+        const char *p1 = "已下载 ";
+        while (*p1 && n < NOTICE_TEXT - 4) msg[n++] = *p1++;
+        const char *bn = g_browser_dl_path;
+        for (const char *q = g_browser_dl_path; *q; q++) if (*q == '/') bn = q + 1;
+        while (*bn && n < NOTICE_TEXT - 14) msg[n++] = *bn++;
+        msg[n++] = ' '; msg[n++] = '(';
+        char d[16]; int dn = 0, v = r;
+        if (v == 0) d[dn++] = '0';
+        while (v > 0 && dn < 15) { d[dn++] = (char)('0' + v % 10); v /= 10; }
+        for (int i = dn - 1; i >= 0; i--) msg[n++] = d[i];
+        msg[n++] = ' '; msg[n++] = 'B'; msg[n++] = ')'; msg[n] = 0;
+        notice_push(msg, 1);
+    } else {
+        notice_push("下载失败：检查网络或磁盘空间", 0);
+    }
+    gfx_damage(full());
+}
+
+static void safari_dl_put_size(char *out, int cap, int v)
+{
+    char d[16];
+    int dn = 0, n = 0;
+    if (v < 0) v = 0;
+    if (v == 0) d[dn++] = '0';
+    while (v > 0 && dn < 15) { d[dn++] = (char)('0' + v % 10); v /= 10; }
+    for (int i = dn - 1; i >= 0 && n < cap - 3; i--) out[n++] = d[i];
+    if (n < cap - 1) out[n++] = ' ';
+    if (n < cap - 1) out[n++] = 'B';
+    out[n] = 0;
+}
+
+/* 下载面板：窗口右上角浮层，列出 /home/downloads 真实文件，点条目用 Safari 打开 */
+static void safari_dl_draw(struct gfx_rect c)
+{
+    struct gfx_rect p = {c.x + c.w - 274, c.y + 60, 262, 190};
+    gfx_fill((struct gfx_rect){p.x + 2, p.y + 3, p.w, p.h}, 0xD0D0D4);
+    gfx_fill(p, 0xFBFBFC);
+    gfx_rect_draw(p, 0xC4C4CA, 1);
+    gfx_fill((struct gfx_rect){p.x, p.y, p.w, 24}, 0xEFEFF2);
+    gfx_text(p.x + 10, p.y + 4, "下载", 0x1d1d1f, 0xFFFFFFFF);
+    gfx_text(p.x + 46, p.y + 4, BR_DL_DIR, 0x8E8E93, 0xFFFFFFFF);
+    struct br_dl_item items[BR_DL_FILES];
+    int n = browser_downloads_list(items, BR_DL_FILES);
+    if (n <= 0) {
+        gfx_text(p.x + 10, p.y + 38, "暂无下载", 0x8E8E93, 0xFFFFFFFF);
+        gfx_text(p.x + 10, p.y + 64, "点工具栏下载当前页", 0x8E8E93, 0xFFFFFFFF);
+    } else {
+        int max = n < 6 ? n : 6;
+        for (int i = 0; i < max; i++) {
+            struct gfx_rect row = {p.x + 2, p.y + 26 + i * 24, p.w - 4, 24};
+            if (hit(row, g_mx, g_my)) gfx_fill(row, 0xE8F1FF);
+            char nb[40];
+            const char *nm = fit_text(items[i].name, 152, nb, (int)sizeof nb);
+            gfx_text(p.x + 10, p.y + 30 + i * 24, nm, 0x1d1d1f, 0xFFFFFFFF);
+            char sb[20];
+            safari_dl_put_size(sb, (int)sizeof sb, items[i].size);
+            gfx_text(p.x + p.w - 10 - gfx_text_w(sb), p.y + 30 + i * 24, sb, 0x8E8E93, 0xFFFFFFFF);
+        }
+        if (n > 6)
+            gfx_text(p.x + 10, p.y + 34 + 6 * 24, "...", 0x8E8E93, 0xFFFFFFFF);
+    }
+    gfx_text(p.x + 10, p.y + p.h - 18, "点击打开 · Esc 关闭", 0x8E8E93, 0xFFFFFFFF);
 }
 
 /* 打开并把 URL 压进历史（地址栏回车、点链接、点提示卡片都走这里） */
@@ -1000,13 +1074,14 @@ static void content_safari(struct gfx_rect c) {
         const char *nm = fit_text(g_browser_title[0] ? g_browser_title : g_safari_path, 120, tb, (int)sizeof tb);
         gfx_text(c.x+16,c.y+7, nm, C_TEXT, 0xFFFFFFFF);
     }
+    gfx_text(c.x+c.w-70,c.y+7,"下载", g_safari_dlpanel ? C_ACCENT : 0x6e6e73,0xFFFFFFFF);
     gfx_text(c.x+c.w-30,c.y+7,"+",0x6e6e73,0xFFFFFFFF);
 
-    /* --- 地址栏：内容就是真实路径 --- */
+    /* --- 地址栏：内容就是真实路径 / URL --- */
     gfx_fill((struct gfx_rect){c.x,c.y+26,c.w,32}, 0xF5F5F7);
-    gfx_text(c.x+12,c.y+35,"<",0x8E8E93,0xFFFFFFFF);
-    gfx_text(c.x+26,c.y+35,">",0xB0B0B5,0xFFFFFFFF);
-    struct gfx_rect ur = {c.x+48,c.y+31,c.w-100,22};
+    gfx_text(c.x+12,c.y+35,"<", g_safari_hist_i > 0 ? 0x3a3a3c : 0xB0B0B5,0xFFFFFFFF);
+    gfx_text(c.x+26,c.y+35,">", g_safari_hist_i < g_safari_hist_n-1 ? 0x3a3a3c : 0xB0B0B5,0xFFFFFFFF);
+    struct gfx_rect ur = {c.x+48,c.y+31,c.w-130,22};
     gfx_roundrect(ur, 0xFFFFFF, 11);
     if (g_safari_edit) {
         gfx_rect_draw(ur, C_ACCENT, 2);
@@ -1018,9 +1093,22 @@ static void content_safari(struct gfx_rect c) {
         gfx_fill((struct gfx_rect){ur.x+8,ur.y+6,9,10}, 0x8E8E93);      /* 文件图标 */
         gfx_text(ur.x+22,ur.y+3,g_safari_path,C_TEXT2,0xFFFFFFFF);
     }
-    /* 刷新圆钮：重新读文件（真实 IO） */
+    /* 下载当前页圆钮（箭头 + 托盘） */
     {
-        int rx=c.x+c.w-32, ry=c.y+42;
+        int dx=c.x+c.w-64, dy=c.y+42;
+        gfx_filled_circle(dx,dy,8,0xE2E2E6);
+        gfx_fill((struct gfx_rect){dx-1,dy-6,3,6},0x1d1d1f);
+        gfx_fill((struct gfx_rect){dx-3,dy-1,7,1},0x1d1d1f);
+        gfx_fill((struct gfx_rect){dx-2,dy,5,1},0x1d1d1f);
+        gfx_fill((struct gfx_rect){dx-1,dy+1,3,1},0x1d1d1f);
+        gfx_fill((struct gfx_rect){dx,dy+2,1,1},0x1d1d1f);
+        gfx_fill((struct gfx_rect){dx-5,dy+5,11,1},0x504f55);
+        gfx_fill((struct gfx_rect){dx-5,dy+4,1,2},0x504f55);
+        gfx_fill((struct gfx_rect){dx+5,dy+4,1,2},0x504f55);
+    }
+    /* 刷新圆钮：重新读文件 / 重新请求当前页（真实 IO） */
+    {
+        int rx=c.x+c.w-34, ry=c.y+42;
         gfx_filled_circle(rx,ry,8,0xE2E2E6);
         gfx_filled_circle(rx,ry,5,0x6E6E73);
         gfx_filled_circle(rx,ry,3,0xE2E2E6);
@@ -1030,21 +1118,23 @@ static void content_safari(struct gfx_rect c) {
 
     /* --- 正文 --- */
     if (g_safari_err) {
-        const char *msg = (g_safari_err==2) ? "这是一个目录，不是文件" :
-                          (g_safari_err==3) ? "读取失败（文件系统返回错误）" :
-                                              "路径不存在";
-        gfx_text(c.x+40,c.y+80,"打不开：",0x1d1d1f,0xFFFFFFFF);
-        gfx_text(c.x+40,c.y+104,g_safari_path,C_ACCENT,0xFFFFFFFF);
-        gfx_text(c.x+40,c.y+128,msg,0x3a3a3c,0xFFFFFFFF);
-        gfx_text(c.x+40,c.y+160,"可用的真实文件：",0x6e6e73,0xFFFFFFFF);
+        const char *msg = (g_browser_err==1) ? "文件不存在" :
+                          (g_browser_err==2) ? "读取失败（文件系统返回错误）" :
+                          (g_browser_err==3) ? "网络连接失败 / 超时（先 net dhcp）" :
+                          (g_browser_err==4) ? "不支持的地址（仅 http:// 与本地路径）" :
+                          (g_browser_err==5) ? "页面超过 64KB 上限" :
+                          (g_browser_err==6) ? "服务器返回 HTTP 错误（非 2xx）" :
+                                               "路径不存在";
+        gfx_text(c.x+40,c.y+76,"打不开：",0x1d1d1f,0xFFFFFFFF);
+        gfx_text(c.x+40,c.y+100,g_safari_path,C_ACCENT,0xFFFFFFFF);
+        gfx_text(c.x+40,c.y+126,msg,0x3a3a3c,0xFFFFFFFF);
+        gfx_text(c.x+40,c.y+158,"可用的真实文件：",0x6e6e73,0xFFFFFFFF);
         for (int i=0;i<5;i++) {
-            int yy=c.y+184+i*22;
+            int yy=c.y+182+i*22;
             int hov = hit((struct gfx_rect){c.x+36,yy-2,c.w-80,20}, g_mx, g_my);
             gfx_text(c.x+40,yy,SP_HINT[i], hov?C_ACCENT:0x3a3a3c, 0xFFFFFFFF);
         }
-        return;
-    }
-    {
+    } else {
         gfx_text(c.x+40,c.y+72,g_browser_title[0] ? g_browser_title : g_safari_path,C_ACCENT,0xFFFFFFFF);
         char meta[48];
         int n=0; const char *m="utf-8  ";
@@ -1062,6 +1152,23 @@ static void content_safari(struct gfx_rect c) {
         gfx_fill((struct gfx_rect){c.x+40,c.y+92,c.w-80,1},0xE3E3E7);
         browser_content_draw(c);
     }
+
+    /* --- 悬停链接状态条：显示目标 URL（下载链接加前缀） --- */
+    if (!g_safari_dlpanel && g_safari_hover[0]) {
+        gfx_fill((struct gfx_rect){c.x,c.y+c.h-20,c.w,20},0xF0F0F3);
+        gfx_line(c.x,c.y+c.h-20,c.x+c.w,c.y+c.h-20,0xD8D8DC);
+        char hb[220];
+        int hn = 0;
+        const char *pre = browser_link_is_download(g_safari_hover) ? "下载: " : "链接: ";
+        for (const char *q = pre; *q && hn < 200; q++) hb[hn++] = *q;
+        for (const char *q = g_safari_hover; *q && hn < 216; q++) hb[hn++] = *q;
+        hb[hn] = 0;
+        char fb[220];
+        const char *shown = fit_text(hb, c.w - 24, fb, (int)sizeof fb);
+        gfx_text(c.x+10, c.y+c.h-18, shown, 0x3a3a3c, 0xFFFFFFFF);
+    }
+
+    if (g_safari_dlpanel) safari_dl_draw(c);
 }
 
 /* 系统设置内容：左侧列表 + 右侧分组 */
@@ -2295,7 +2402,7 @@ static int mouse_over_text(void) {
     struct gfx_rect c = {r.x+1, r.y+TITLE_H, r.w-2, r.h-TITLE_H-1};
     if (w->app==MA_TERMINAL) return hit(c,g_mx,g_my);
     if (w->app==MA_SAFARI) {
-        struct gfx_rect ur = {c.x+48,c.y+31,c.w-100,22};
+        struct gfx_rect ur = {c.x+48,c.y+31,c.w-130,22};
         return hit(ur,g_mx,g_my);
     }
     return 0;
@@ -2582,6 +2689,7 @@ static void content_click(int wi, struct gfx_rect c, int x, int y) {
     /* 每次点击先清文本焦点，再由实际命中的输入区重新设置，
        避免从 Safari/Notes/Terminal 点到别的 App 时旧焦点残留、按键送错地方 */
     g_text_focus=0; g_safari_edit=0;
+    if (app != MA_SAFARI) g_safari_dlpanel = 0;   /* 切走 App 时收起 Safari 下载面板 */
     /* 69.0-desk：经典桌面托管的 App 把内容区点击交给对端（坐标用屏幕绝对坐标，
        与经典 press 的局部坐标口径在 classic_host_click 里换算）。 */
     { int ca = mac2classic(app);
@@ -2689,9 +2797,43 @@ static void content_click(int wi, struct gfx_rect c, int x, int y) {
     }
 
     if (app==MA_SAFARI) {
-        struct gfx_rect ur = {c.x+48,c.y+31,c.w-100,22};
+        struct gfx_rect ur = {c.x+48,c.y+31,c.w-130,22};
+        /* 标签栏「下载」：展开/收起下载面板 */
+        if (hit((struct gfx_rect){c.x+c.w-76, c.y+2, 38, 22}, x, y)) {
+            g_safari_dlpanel = !g_safari_dlpanel;
+            gfx_damage(full());
+            return;
+        }
+        if (g_safari_dlpanel) {
+            struct gfx_rect p = {c.x+c.w-274, c.y+60, 262, 190};
+            if (hit(p, x, y)) {
+                int row = (y - (p.y + 26)) / 24;
+                if (y >= p.y + 26 && row >= 0 && row < 6) {
+                    struct br_dl_item items[BR_DL_FILES];
+                    int dn = browser_downloads_list(items, BR_DL_FILES);
+                    if (row < dn) {
+                        char full[180];
+                        int n = 0;
+                        const char *dp = BR_DL_DIR "/";
+                        while (dp[n] && n < 176) { full[n] = dp[n]; n++; }
+                        int k = 0;
+                        while (items[row].name[k] && n < 178) full[n++] = items[row].name[k++];
+                        full[n] = 0;
+                        g_safari_dlpanel = 0;
+                        safari_go(full);
+                    }
+                }
+                return;
+            }
+            g_safari_dlpanel = 0;                       /* 点面板外：先关面板，继续正常点击 */
+            gfx_damage(full());
+        }
         if (hit(ur,x,y)) { g_safari_edit=1; g_text_focus=1; g_safari_url[0]=0; return; }
-        if (x>=c.x+c.w-44 && y>=c.y+30 && y<c.y+56) {          /* 刷新：重读文件 */
+        if (x>=c.x+c.w-76 && x<c.x+c.w-52 && y>=c.y+30 && y<c.y+56) {   /* 下载当前页 */
+            safari_download(g_safari_path);
+            return;
+        }
+        if (x>=c.x+c.w-46 && x<c.x+c.w-22 && y>=c.y+30 && y<c.y+56) {   /* 刷新：重读/重请求 */
             (void)safari_open(g_safari_path);
             return;
         }
@@ -2717,14 +2859,18 @@ static void content_click(int wi, struct gfx_rect c, int x, int y) {
         }
         if (g_safari_err) {                                    /* 错误页的提示路径 */
             for (int i=0;i<5;i++) {
-                int yy=c.y+184+i*22;
+                int yy=c.y+182+i*22;
                 if (hit((struct gfx_rect){c.x+36,yy-2,c.w-80,20},x,y)) { safari_go(SP_HINT[i]); return; }
             }
             return;
         }
-        {   /* 正文超链接 / 目录项 */
+        {   /* 正文超链接 / 目录项：二进制资源点击直接下载，其余导航 */
             char link[BR_URL_MAX];
-            if (browser_content_click(c, x, y, link, (int)sizeof link)) { safari_go(link); return; }
+            if (browser_content_click(c, x, y, link, (int)sizeof link)) {
+                if (browser_link_is_download(link)) safari_download(link);
+                else safari_go(link);
+                return;
+            }
         }
         return;
     }
@@ -3342,6 +3488,19 @@ void macdesktop_run(void) {
             /* 文本输入焦点：Safari 地址栏 / 备忘录 / 终端（60.0-V）。
                69.0-desk：统一走 mac_text_key，经典桌面托管时复用同一份逻辑。 */
             if (mac_text_key(c)) { gfx_damage(full()); continue; }
+            /* Safari 快捷键：Ctrl+S / Ctrl+D 下载当前页；Esc 关闭下载面板 */
+            if (g_ms.focused_win >= 0 && g_ms.wins[g_ms.focused_win].used &&
+                g_ms.wins[g_ms.focused_win].app == MA_SAFARI && g_text_focus == 0) {
+                if ((c == 19 || c == 4) && !g_safari_edit) {
+                    safari_download(g_safari_path);
+                    continue;
+                }
+                if (c == 27 && g_safari_dlpanel) {
+                    g_safari_dlpanel = 0;
+                    gfx_damage(full());
+                    continue;
+                }
+            }
             /* Safari 键盘滚动：方向键 ESC [ A/B 翻页（滚轮之外另一条可靠输入路径） */
             {
                 static int esc_seq = 0;
@@ -3402,6 +3561,27 @@ void macdesktop_run(void) {
                 gfx_damage((struct gfx_rect){g_mx-4,g_my,CURSOR_BOX_W+6,CURSOR_BOX_H});
                 g_mx=nx; g_my=ny;
                 gfx_damage((struct gfx_rect){g_mx-4,g_my,CURSOR_BOX_W+6,CURSOR_BOX_H});
+                /* Safari 链接悬停：目标变化才重绘窗口底部状态条 */
+                {
+                    int hw = top_win_at(g_mx, g_my);
+                    if (hw >= 0 && g_ms.wins[hw].used && g_ms.wins[hw].app == MA_SAFARI) {
+                        struct mac_win *w = &g_ms.wins[hw];
+                        struct gfx_rect hr = (w->state == MW_FULL)
+                            ? (struct gfx_rect){0,MBAR_H,gfx_width(),gfx_height()-MBAR_H}
+                            : (struct gfx_rect){w->b.x,w->b.y,w->b.w,w->b.h};
+                        struct gfx_rect hc = {hr.x+1, hr.y+TITLE_H, hr.w-2, hr.h-TITLE_H-1};
+                        char hv[BR_URL_MAX];
+                        hv[0] = 0;
+                        (void)browser_hover_link(hc, g_mx, g_my, hv, (int)sizeof hv);
+                        if (!zeq(hv, g_safari_hover)) {
+                            scpy(g_safari_hover, hv, (int)sizeof g_safari_hover);
+                            gfx_damage((struct gfx_rect){hc.x, hc.y+hc.h-22, hc.w, 22});
+                        }
+                    } else if (g_safari_hover[0]) {
+                        g_safari_hover[0] = 0;
+                        gfx_damage(full());
+                    }
+                }
             } else { g_mx=nx; g_my=ny; }
             if (wheel && g_drag_win < 0 && g_resize_win < 0) {
                 int tw = top_win_at(g_mx, g_my);
@@ -3644,7 +3824,7 @@ int mac_host_open(int app)
     mac_dispatch(&g_ms, ME_LAUNCH, app, 0);
     return 0;
 }
-void mac_host_mouse(int x, int y) { g_mx = x; g_my = y; }
+void mac_host_mouse(int x, int y) { g_mx = x; g_my = y; }   /* 悬停状态栏在经典宿主下次重绘时刷新 */
 void mac_host_draw(int app, struct gfx_rect c, int focused)
 {
     if (app < 0 || app >= MA_N) return;
@@ -3674,6 +3854,10 @@ void mac_host_key(int app, int ch)
     if (app < 0 || app >= MA_N) return;
     if (!g_core_inited) mac_core_init();
     if (app == MA_SAFARI && g_text_focus == 1) { (void)mac_text_key(ch); return; }
+    if (app == MA_SAFARI && g_text_focus == 0) {
+        if (ch == 27 && g_safari_dlpanel) { g_safari_dlpanel = 0; return; }
+        if (ch == 19 || ch == 4) { safari_download(g_safari_path); return; }
+    }
     if (app == MA_NOTES  && g_text_focus == 3) { (void)mac_text_key(ch); return; }
     if (app == MA_TERMINAL && g_text_focus == 2) { (void)mac_text_key(ch); return; }
     if (app == MA_CALC) {

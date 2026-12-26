@@ -19,7 +19,7 @@
 | 中断与调度 | `kernel.c` / `smp.c` | GICv2/v3 运行时探测（读 PIDR2）、10Hz tick、抢占式多任务；SMP 代码已具备但**默认关闭**（见「诚实的边界」） |
 | 显示 | `kernel.c` / `font8x16.h` / `font_cjk.h` / `gfx.c` | 8×16 英文 + 16×16 中文点阵；UEFI GOP **或** QEMU ramfb（裸 ELF 启动经 fw_cfg DMA 自建 800×600 显示底座）；**启动可配多分辨率**（`-fw_cfg name=opt/loongos.res,string=1280x720`，白名单预设最高 2560×1440，桌面/经典桌面自适应；默认仍 800×600）；渐变壁纸、顶栏、任务栏时钟、脏矩形重画 |
 | 输入 | `usb_kbd.c` | xHCI **多设备** HID：boot 键盘(8B) + 相对鼠标(4B) + 绝对平板(6B) 可同挂一个控制器；报告层识别 Ctrl+Shift+F1 |
-| Safari 浏览器 | `browser.c` / `browser.h` / `macdesktop.c` / `net.c` | macOS 桌面的 Safari 已是**真浏览器**：`http://host[:port]/path` GET（含 UDP DNS A 记录）、轻量 HTML 渲染（标题/段落/标题/换行/实体/超链接/图片占位）、相对链接点击、历史后退/前进、方向键滚动、本地文件与目录列表；不支持 HTTPS/JS/CSS，单页上限 64KB |
+| Safari 浏览器 | `browser.c` / `browser.h` / `macdesktop.c` / `net.c` | macOS 桌面的 Safari 已是**可用水准的轻量 Web 浏览器**：HTTP/1.0 GET + DNS + 302 重定向 + Content-Type 判定、轻量 HTML 渲染、超链接点击/悬停状态栏、历史后退/前进、方向键滚动、本地文件与目录列表；**下载**：工具栏按钮 / Ctrl+S 下载当前页，二进制链接点击自动下载，`/home/downloads` 面板可查看/打开下载文件，命令行 `wget <url> [路径]`，流式写盘单文件上限 512KB；不支持 HTTPS/JS/CSS/表单/Cookie，单页上限 64KB |
 | 图形桌面 | `gfx.c` / `gfx.h` / `gfx_draw_h` / `desktop.c` | 裁剪 / 命中 / z 序 / 脏矩形纯函数层 + **注册表驱动 App 框架**（多窗口 / 单实例 / 级联开窗 / 拖标题栏 / 点 × 关闭 / **窗口最小化（标题栏按钮收起，任务栏点击恢复或切换）** / **窗口缩放（拖右下角手柄，第四十九轮）** / 任务栏均分切换）；**开始按钮 = 真正 App 启动器**（点开列出 11 个 App + 关机/重启，点应用即开窗）；内置 **终端 / 安装系统 / 系统信息 / 图形演示 / 操作说明 / 计算器 / 系统监视器 / 设置 / 关于 / 文件管理器 / 文本编辑器**，安装系统向导（二次确认，10 秒超时自动撤销） |
 | 桌面手感 P3 | `desktop.c` / `kernel.c` / `gfxterm.c` / `gfx_draw.h` | 去掉主循环 `wfi`（改连续轮询 + 硬件计数器 60fps 帧节流），键鼠输入不再排队等 100ms 拍子；按钮**边沿事件队列**保证极短快速点击 / 短拖拽不丢；**白色闪烁插入光标**（打字后常亮 500ms，之后 500ms 亮/灭） |
 | 鼠标校准 | `kernel.c` / `desktop.c` | VNC 客户端送坐标带固定偏移时，`开始菜单 → 鼠标校准` 点靶心自动补偿；`mousecal` 命令查询/手设/清零，偏移存 `/etc/mousecal`，装盘重启仍生效 |
@@ -406,3 +406,32 @@ qemu-system-aarch64 ... -device ramfb \
 用法：先 `net`（可选）→ `net dhcp`，再 `macdesktop` 进桌面，点 Dock Safari，地址栏输入 `http://10.0.2.2:8000/` 或 `/home`。
 
 判据：`test_browser.py` **11/11 通过**（起真实本地 HTTP 服务，QMP 注入鼠标键盘 + `screendump` 真实像素 + 内核状态读取）；`test_net_host.c` 52/52；`test_behavior.py --compare golden_behavior.txt` 逐字一致；`test_framebuffer.py`、`test_boot_desktop.py` 3/3、`test_desktop_u.py` 25/25、`test_resolution.py` 9/9、`test_iso_boot.py` 12/12 全过；内核上界余量 **252.0 KB（258,048 B）充裕**。
+
+
+## Safari 浏览器下载与补全（2026-12-26）
+
+在上一轮「浏览器可用性」基础上补齐下载链路与浏览器常见短板（保留默认行为，`help` 与黄金行为基线零改动）：
+
+| 能力 | 说明 |
+|---|---|
+| 下载入口 | 工具栏「↓」按钮 / `Ctrl+S`（或 `Ctrl+D`）下载当前页面；标签栏「下载」打开 `/home/downloads` 面板（列出文件名+字节数，点条目用 Safari 打开本地文件，`Esc`/点外部关闭）；通知气泡反馈结果 |
+| 链接下载 | 链接指向已知二进制/归档扩展名（`.bin .img .iso .zip .gz .png .jpg .pdf .mp3 .mp4 .doc .xls .apk ...`）时点击直接下载、不导航；普通链接仍导航 |
+| 下载命名 | 自动建 `/home/downloads`；文件名取 URL 最后一段并做字符清洗；无扩展名按 `Content-Type` 补 `.html/.txt/.png/.jpg/.json/.bin...`；重名自动 `name-1.ext`、`name-2.ext` |
+| 流式落盘 | `fs_append` 逐块写入，不把整个文件放内存；`Content-Length` 精确收尾；单文件上限 512KB（内存盘共 1MB）；下载失败自动删除半截文件 |
+| 命令行 | `wget <http://地址|本地路径> [目标文件/目录]`（刻意不写进 `help` 与行为基线）：输出 `[wget] 已保存 路径（N 字节）` 或失败码（10 地址 / 11 网络 / 12 HTTP / 13 磁盘 / 14 超限 / 15 不存在）；保存路径/大小/状态写全局符号供测试与桌面读取 |
+| HTTP 补全 | 301/302/303/307/308 重定向（最多 4 跳，`Location` 支持相对地址，最终 URL 回填地址栏）；`Content-Type: text/plain` 走纯文本排版；二进制资源直接显示「下载提示页」而不是乱码；HTTP 非 2xx 报独立错误 `BR_E_HTTP=6` |
+| 交互补全 | 链接悬停时窗口底部状态栏显示目标 URL（下载链接加 `下载:` 前缀），移开清空；后退/前进按钮按历史可用性变灰；错误页按原因细分（不存在/读取失败/网络/地址不支持/超限/HTTP） |
+| 边界 | 不支持 HTTPS / JS / CSS / 表单 / Cookie / 图片内联渲染 / 多标签；下载期间阻塞桌面事件循环；单页 64KB、单文件下载 512KB |
+
+用法：
+
+```sh
+# 桌面：net dhcp -> macdesktop -> Dock Safari
+#   地址栏输入 http://10.0.2.2:8000/ 或 /home
+#   工具栏 ↓ 下载当前页；点「下载」查看 /home/downloads；点 .bin 链接自动下载
+# 串口/终端：
+wget http://10.0.2.2:8000/readme.txt
+wget http://10.0.2.2:8000/data.bin /home/my.bin
+```
+
+判据：`test_browser.py` **29/29 通过**（真实本地 HTTP 服务，QEMU 串口 + QMP 鼠标键盘 + 内核符号/真实像素；覆盖 wget 指定路径与 base64 逐字节校验、302 重定向、text/plain、二进制提示页、工具栏下载、二进制链接自动下载与去重、文本页下载、下载面板打开本地文件、Esc 关闭、悬停状态栏、历史前进/后退、404 状态等）；回归：`sh check.sh -l 0`、`test_behavior.py --compare golden_behavior.txt` 逐字一致、`test_framebuffer.py`、`test_boot_desktop.py` 3/3、`test_desktop_u.py` 25/25、`test_resolution.py` 9/9、`test_iso_boot.py` 12/12；内核上界余量 **240.0 KB（245,760 B）充裕**。

@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Safari 浏览器可用性端到端判据：真实 HTTP 服务 + QMP 鼠标键盘 + 真实画面/内核状态。
+"""Safari 浏览器端到端判据：真实 HTTP 服务 + QMP 鼠标键盘 + 真实画面/内核状态。
 
 覆盖：
-  1. DNS A 记录解析（dns localhost -> 127.0.0.1）；
-  2. HTTP GET 首页（真实 Python HTTP 服务 10.0.2.2:<port>），标题/正文/画面颜色；
-  3. 点击页面超链接 → 跳到第二页（相对链接解析 + 历史压栈）；
-  4. 点「<」历史后退回首页；
-  5. 长页面滚轮滚动（g_scroll 变化）；
-  6. 本地目录列表 /home（点击 readme.txt 打开真实文件）；
-  7. 错误页（不存在的路径，g_browser_err=1，画面有「文件不存在」）。
+  A. 网络与命令行下载：DNS A 记录；wget 指定路径保存 + base64 逐字节校验；wget HTTP 404 错误码；
+  B. HTTP 导航：首页标题/正文/画面；302 重定向（相对 Location）；text/plain 纯文本渲染；
+     二进制资源显示下载提示页；HTTP 404 错误页状态（BR_E_HTTP=6）；
+  C. 链接交互：悬停显示 URL / 移开清空；点击跳转；历史后退/前进；
+  D. 下载：工具栏按钮下载当前页（index.html）；点击二进制链接自动下载且不导航；
+     重复下载自动改名（data-1.bin）；文本链接按页面打开再下载（hello.txt）；
+     下载面板展开、点条目打开本地文件、Esc 关闭；通知气泡显示结果；
+  E. 本地浏览：目录列表、点击真实文件、文件不存在错误页；键盘滚动长页面。
 
 所有判据只看退出码；截图与日志落 /tmp/loongos_browser_shots/。
 """
+import base64
 import http.server
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -48,10 +51,43 @@ PAGE2 = """<!doctype html><html><head><title>第二页</title></head><body>
 LONG = "<!doctype html><html><head><title>长页面</title></head><body><h1>滚动测试</h1>" + \
        "".join("<p>第 %d 行 LoongOS 浏览器滚动内容</p>" % i for i in range(1, 45)) + \
        "</body></html>"
+NOTE = "PLAIN-TEXT-MARKER 纯文本内容\n第二行不带 HTML 标签\n"
+DL = """<!doctype html><html><head><title>下载测试</title></head><body>
+<h1>下载测试</h1>
+<a href="/data.bin">下载二进制</a>
+<a href="/files/hello.txt">下载文本</a>
+</body></html>"""
+HELLO = "DOWNLOAD-HELLO-TXT\nhello download body\n"
+DATA = bytes((i * 37 + 11) % 256 for i in range(4096))
+# 标注型路径：让测试能区分文本与二进制、404/重定向
+ROUTES_TEXT = {"/note.txt": ("text/plain; charset=utf-8", NOTE),
+               "/files/hello.txt": ("text/plain; charset=utf-8", HELLO),
+               "/dl.html": ("text/html; charset=utf-8", DL)}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/redir":
+            self.send_response(302)
+            self.send_header("Location", "/page2.html")
+            self.end_headers()
+            return
+        if self.path in ("/data.bin", "/wget-only.bin"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(DATA)))
+            self.end_headers()
+            self.wfile.write(DATA)
+            return
+        if self.path in ROUTES_TEXT:
+            ct, body = ROUTES_TEXT[self.path]
+            data = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", ct)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         body = {"/": INDEX, "/index.html": INDEX, "/page2.html": PAGE2,
                 "/long.html": LONG}.get(self.path)
         if body is None:
@@ -281,6 +317,34 @@ def main():
         ser.send("dns localhost")
         dns_ok = ser.wait("127.0.0.1", 10)
         check("DNS A 记录解析 localhost", dns_ok, "" if dns_ok else repr(ser.buf[-300:]))
+
+        # ---- wget 命令行下载（shell 通道）：指定路径落盘 + base64 逐字节校验 ----
+        ser.buf = b""
+        ser.send("wget http://10.0.2.2:%d/wget-only.bin /home/wget_test.bin" % port)
+        wg1 = ser.wait("[wget] 已保存", 20)
+        wg_txt = ser.buf.decode("utf-8", "replace")
+        check("wget 指定路径保存", wg1 and "/home/wget_test.bin" in wg_txt and "4096" in wg_txt,
+              repr(wg_txt[-160:]))
+        ser.wait("> ", 5)
+        ser.buf = b""
+        ser.send("b64out /home/wget_test.bin")
+        b64_ok = ser.wait("LOONGOS-B64 END", 25)
+        raw = ser.buf.decode("utf-8", "replace")
+        m = re.search(r"-- LOONGOS-B64 BEGIN \d+ --\r?\n(.*?)-- LOONGOS-B64 END", raw, re.S)
+        dec = b""
+        if m:
+            try:
+                dec = base64.b64decode("".join(m.group(1).split()))
+            except Exception:
+                dec = b""
+        check("wget 二进制内容逐字节一致", b64_ok and dec == DATA, "got %d bytes" % len(dec))
+        ser.wait("> ", 5)
+        ser.buf = b""
+        ser.send("wget http://10.0.2.2:%d/missing404" % port)
+        wg2 = ser.wait("[wget] 下载失败", 20)
+        wg2_txt = ser.buf.decode("utf-8", "replace")
+        check("wget HTTP 404 报错码", wg2 and "code=-12" in wg2_txt, repr(wg2_txt[-120:]))
+        ser.wait("> ", 5)
         ser.buf = b""
         ser.send("macdesktop")
         if not ser.wait("macOS 风格桌面已就绪", 20):
@@ -316,6 +380,13 @@ def main():
         A_ERR = sym("g_browser_err")
         A_SCROLL = sym("g_scroll")
         A_MODE = sym("g_browser_mode")
+        A_DL_STATUS = sym("g_browser_dl_status")
+        A_DL_PATH = sym("g_browser_dl_path")
+        A_DL_SIZE = sym("g_browser_dl_size")
+        A_BINARY = sym("g_browser_binary")
+        A_HTTPST = sym("g_browser_http_status")
+        A_HOVER = sym("g_safari_hover")
+        A_DLPANEL = sym("g_safari_dlpanel")
 
         def nav(url, wait=2.5):
             q.click(sx + 200, sy + TITLE_H + 42)
@@ -343,8 +414,18 @@ def main():
         check("HTTP 模式与 URL", q.r32(A_MODE) == 1 and "10.0.2.2" in url, "url=%r" % url)
         check("HTTP 首页真实画面", im.size == (W, H) and nonbg > 0.01, "非背景=%.3f" % nonbg)
 
-        # 点正文第 3 行「打开第二页」链接（c.y+104 + 2*18 + 8）
+        # 悬停链接：状态栏显示目标 URL，移开后清空
         link_y = sy + TITLE_H + 104 + 2 * 18 + 8
+        q.mv(sx + 40 + 30, link_y)
+        time.sleep(0.5)
+        hov = q.rstr(A_HOVER, 120)
+        check("悬停链接显示目标 URL", ("10.0.2.2:%d/page2.html" % port) in hov, "hover=%r" % hov)
+        q.mv(sx + sw - 40, sy + sh - 70)
+        time.sleep(0.4)
+        hov2 = q.rstr(A_HOVER, 120)
+        check("移开链接清空状态栏", hov2 == "", "hover=%r" % hov2)
+
+        # 点正文第 3 行「打开第二页」链接（c.y+104 + 2*18 + 8）
         q.click(sx + 40 + 30, link_y, wait=2.5)
         title2 = q.rstr(A_TITLE, 64)
         body2 = q.rstr(A_BUF, 200)
@@ -355,6 +436,89 @@ def main():
         q.click(sx + 18, sy + 63, wait=2.5)
         title3 = q.rstr(A_TITLE, 64)
         check("历史后退回首页", "LoongOS 测试首页" in title3, "title=%r" % title3)
+
+        # 历史前进
+        q.click(sx + 34, sy + TITLE_H + 42, wait=2.5)
+        title4 = q.rstr(A_TITLE, 64)
+        check("历史前进回第二页", "第二页" in title4, "title=%r" % title4)
+
+        # HTTP 302 重定向（Location 相对地址）
+        nav("http://10.0.2.2:%d/redir" % port, wait=3.0)
+        t_red = q.rstr(A_TITLE, 64)
+        u_red = q.rstr(A_URL, 96)
+        st_red = q.r32(A_HTTPST)
+        check("HTTP 302 重定向", "第二页" in t_red and "/page2.html" in u_red and st_red == 200,
+              "title=%r url=%r status=%d" % (t_red, u_red, st_red))
+
+        # Content-Type: text/plain 不按 HTML 标签解析
+        nav("http://10.0.2.2:%d/note.txt" % port, wait=2.0)
+        nb = q.rstr(A_BUF, 200)
+        check("text/plain 纯文本渲染", "PLAIN-TEXT-MARKER" in nb and "<html" not in nb.lower(),
+              "body=%r" % nb[:60])
+
+        # 直接访问二进制资源：显示下载提示页（g_browser_binary=1）
+        nav("http://10.0.2.2:%d/data.bin" % port, wait=2.0)
+        bb = q.rstr(A_BUF, 200)
+        bs = q.r32(A_BINARY)
+        check("二进制资源显示下载提示页", bs == 1 and "二进制资源" in bb and "4096" in bb,
+              "bin=%d body=%r" % (bs, bb[:70]))
+
+        # 工具栏下载当前页（QMP 点下载按钮，落盘 /home/downloads/index.html）
+        nav("http://10.0.2.2:%d/" % port, wait=2.5)
+        q.click(sx + sw - 65, sy + TITLE_H + 42, wait=1.5)
+        dpath = q.rstr(A_DL_PATH, 96)
+        dsize = q.r32(A_DL_SIZE)
+        dst = q.r32(A_DL_STATUS)
+        check("工具栏下载当前页", dst == 1 and dpath == "/home/downloads/index.html"
+              and dsize == len(INDEX.encode("utf-8")),
+              "status=%d path=%r size=%d" % (dst, dpath, dsize))
+        q.shot("b4_download")
+
+        # 下载测试页：点二进制链接直接下载（不导航），重复点自动改名；文本链接按页面打开
+        nav("http://10.0.2.2:%d/dl.html" % port, wait=2.0)
+        dl_link_y = sy + TITLE_H + 104 + 1 * 18 + 8
+        q.click(sx + 40 + 30, dl_link_y, wait=2.5)
+        dpath2 = q.rstr(A_DL_PATH, 96)
+        dsize2 = q.r32(A_DL_SIZE)
+        u_after = q.rstr(A_URL, 96)
+        t_after = q.rstr(A_TITLE, 64)
+        check("点击二进制链接自动下载",
+              q.r32(A_DL_STATUS) == 1 and dpath2 == "/home/downloads/data.bin"
+              and dsize2 == len(DATA) and "/dl.html" in u_after and "下载测试" in t_after,
+              "path=%r size=%d url=%r title=%r" % (dpath2, dsize2, u_after, t_after))
+        q.click(sx + 40 + 30, dl_link_y, wait=2.5)
+        dpath3 = q.rstr(A_DL_PATH, 96)
+        check("重复下载自动改名", dpath3 == "/home/downloads/data-1.bin"
+              and q.r32(A_DL_SIZE) == len(DATA), "path=%r" % dpath3)
+        q.click(sx + 40 + 30, sy + TITLE_H + 104 + 2 * 18 + 8, wait=2.0)
+        tb = q.rstr(A_BUF, 120)
+        check("文本链接点击按页面打开", "DOWNLOAD-HELLO-TXT" in tb and q.r32(A_MODE) == 1,
+              "body=%r" % tb[:50])
+        q.click(sx + sw - 65, sy + TITLE_H + 42, wait=1.5)
+        dpath4 = q.rstr(A_DL_PATH, 96)
+        dsize4 = q.r32(A_DL_SIZE)
+        check("下载纯文本页保留扩展名", dpath4 == "/home/downloads/hello.txt"
+              and dsize4 == len(HELLO.encode("utf-8")), "path=%r size=%d" % (dpath4, dsize4))
+
+        # 下载面板：展开 / 点条目打开本地文件 / Esc 关闭
+        q.click(sx + sw - 58, sy + TITLE_H + 12, wait=0.6)
+        check("下载面板展开", q.r32(A_DLPANEL) == 1, "")
+        q.shot("b5_dlpanel")
+        panel_x = sx + sw - 175
+        panel_y = sy + TITLE_H + 60 + 26 + 12
+        q.click(panel_x, panel_y, wait=1.5)
+        pt = q.rstr(A_TITLE, 64)
+        pu = q.rstr(A_URL, 96)
+        pm = q.r32(A_MODE)
+        check("下载面板条目打开本地文件",
+              q.r32(A_DLPANEL) == 0 and pm == 0 and "/home/downloads/index.html" in pu
+              and "LoongOS 测试首页" in pt,
+              "panel=%d mode=%d url=%r title=%r" % (q.r32(A_DLPANEL), pm, pu, pt))
+        q.click(sx + sw - 58, sy + TITLE_H + 12, wait=0.5)
+        open1 = q.r32(A_DLPANEL)
+        q.key("esc", wait=0.4)
+        open2 = q.r32(A_DLPANEL)
+        check("Esc 关闭下载面板", open1 == 1 and open2 == 0, "%d -> %d" % (open1, open2))
 
         # 长页面滚动
         nav("http://10.0.2.2:%d/long.html" % port, wait=2.5)
@@ -377,6 +541,11 @@ def main():
         err = q.r32(A_ERR)
         im3 = q.shot("b3_error")
         check("错误页状态", err == 1, "err=%d" % err)
+
+        # HTTP 404 错误页
+        nav("http://10.0.2.2:%d/missing404" % port, wait=3.0)
+        e404 = q.r32(A_ERR)
+        check("HTTP 404 错误页状态", e404 == 6, "err=%d" % e404)
 
         print("\n浏览器可用性：%d/%d 通过" % (OK[0], OK[0] + FAIL[0]))
         return 0 if FAIL[0] == 0 else 1

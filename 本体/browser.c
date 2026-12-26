@@ -1,15 +1,20 @@
 /* ============================================================================
- * browser.c —— LoongOS Safari 浏览器内核（HTTP + 轻量 HTML + 本地文件/目录）
+ * browser.c —— LoongOS Safari 浏览器内核（HTTP + 轻量 HTML + 本地文件/目录 + 下载）
  * ----------------------------------------------------------------------------
  * 「可用水准」的边界（诚实说明）：
- *   - 支持 http://host[:port]/path（含 DNS A 记录、HTTP/1.0 GET、200 响应）、
- *     file:// 与 /path 本地文件/目录；不支持 HTTPS / JS / CSS / 图片下载 / Cookie。
+ *   - 支持 http://host[:port]/path（含 DNS A 记录、HTTP/1.0 GET、2xx 响应、
+ *     301/302/303/307/308 重定向最多 4 跳、Content-Type 判定）、
+ *     file:// 与 /path 本地文件/目录；不支持 HTTPS / JS / CSS / Cookie。
  *   - HTML 只解析正文：标题、段落、换行、标题 h1..h3、列表 li、超链接 a[href]、
  *     img[alt]、注释与 script/style/head 跳过；UTF-8 中文原样走点阵字库。
  *   - 链接是一行一个的可点区域（命中后由 macdesktop.c 压历史并重新导航），
  *     相对链接按当前页面 base 解析；HTTP 页面里的本地路径按当前 host 解析。
  *   - 单页上限 64KB，动态 kmalloc，不占内核 BSS；g_safari_buf 仍保留 4096B
  *     供既有桌面测试符号读取。
+ *   - 下载：流式写盘（fs_append）到 /home/downloads，自动命名/去重/按
+ *     Content-Type 补扩展名，单文件上限 512KB（内存盘共 1MB）；
+ *     二进制资源直接打开为「下载提示页」，链接点击命中已知二进制扩展名时
+ *     由 macdesktop 走下载而不是导航。
  * ==========================================================================*/
 #include "loongos.h"
 #include "mm.h"
@@ -24,9 +29,17 @@ char g_safari_buf[BR_BUF_MAX];
 int  g_safari_len;
 char g_browser_url[BR_URL_MAX];
 char g_browser_title[BR_TITLE_MAX];
+char g_browser_content_type[48];
+int  g_browser_http_status;
 int  g_browser_err;
 int  g_browser_mode;
 int  g_browser_loading;
+int  g_browser_binary;
+
+char g_browser_dl_path[160];
+int  g_browser_dl_size;
+int  g_browser_dl_status;
+int  g_browser_dl_err;
 
 /* ---- 排版结果（kmalloc 动态分配） ---- */
 struct br_line {
@@ -214,79 +227,152 @@ static void b_resolve_href(const char *href, const struct br_url *base, char *ou
     b_format_url(&u, out, cap);
 }
 
-/* ---- HTTP GET（复用 tcp.c；HTTP/1.0 + 短首段，避开 SLIRP 首段 >64B 偶发丢 ACK） ---- */
-static int b_http_get(const struct br_url *u, char **body, int *len)
+/* ---- HTTP：响应头解析、状态码、Content-Type、重定向 ---- */
+static int b_hdr_end(const char *buf, int total)
 {
-    u32 ip = 0;
-    if (net_dns_resolve(u->host, &ip) != 0) return -1;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        tcp_close();
-        int r = tcp_connect(ip, (unsigned short)u->port, 4000);
-        if (r != 0) continue;
-
-        char req[256];
-        int n = 0;
-        const char *pre = "GET ", *mid = " HTTP/1.0\r\n";
-        for (const char *p = pre; *p; p++) { if (n >= 200) break; req[n++] = *p; }
-        for (const char *p = u->path; *p; p++) { if (n >= 200) break; req[n++] = *p; }
-        for (const char *p = mid; *p; p++) { if (n >= 200) break; req[n++] = *p; }
-        req[n] = 0;
-        (void)tcp_send(req, n);          /* 首段通常 <= 64B */
-        /* HTTP/1.0 不强制 Host，但带 Host 对虚拟主机友好；作为第二段单独发 */
-        const char *hp = "Host: ";
-        char hreq[128];
-        int hn = 0;
-        for (const char *p = hp; *p; p++) hreq[hn++] = *p;
-        hn += b_copy(hreq + hn, 96, u->host);
-        hreq[hn++] = '\r'; hreq[hn++] = '\n'; hreq[hn++] = '\r'; hreq[hn++] = '\n';
-        (void)tcp_send(hreq, hn);
-
-        int cap = 4096;
-        char *buf = (char *)kmalloc((u32)cap + 1);
-        if (!buf) { tcp_close(); continue; }
-        int total = 0;
-        char chunk[1024];
-        for (int tries = 0; tries < 80; tries++) {
-            int got = tcp_recv(chunk, sizeof chunk, 800);
-            if (got <= 0) break;
-            if (total + got > cap) {
-                int ncap = cap * 2;
-                if (ncap > BR_PAGE_MAX) { kfree(buf); buf = 0; total = 0; break; }
-                char *nb = (char *)kmalloc((u32)ncap + 1);
-                if (!nb) { kfree(buf); buf = 0; total = 0; break; }
-                for (int i = 0; i < total; i++) nb[i] = buf[i];
-                kfree(buf); buf = nb; cap = ncap;
-            }
-            for (int i = 0; i < got; i++) buf[total + i] = chunk[i];
-            total += got;
-        }
-        tcp_close();
-        if (total <= 0 || !buf) { if (buf) kfree(buf); continue; }
-
-        int body_off = -1;
-        for (int i = 0; i + 3 < total; i++) {
-            if (buf[i] == '\r' && buf[i+1] == '\n' && buf[i+2] == '\r' && buf[i+3] == '\n') {
-                body_off = i + 4; break;
-            }
-        }
-        if (body_off < 0) {
-            for (int i = 0; i + 1 < total; i++) {
-                if (buf[i] == '\n' && buf[i+1] == '\n') { body_off = i + 2; break; }
-            }
-        }
-        /* 状态行必须 2xx */
-        int ok = 0;
-        if (body_off > 0 && body_off + 8 <= total &&
-            buf[0] == 'H' && buf[1] == 'T' && buf[2] == 'T' && buf[3] == 'P' &&
-            buf[9] == '2') ok = 1;
-        if (!ok || body_off < 0) { kfree(buf); continue; }
-        int blen = total - body_off;
-        for (int i = 0; i < blen; i++) buf[i] = buf[body_off + i];
-        buf[blen] = 0;
-        *body = buf; *len = blen;
-        return 0;
-    }
+    for (int i = 0; i + 3 < total; i++)
+        if (buf[i] == '\r' && buf[i+1] == '\n' && buf[i+2] == '\r' && buf[i+3] == '\n')
+            return i + 4;
+    for (int i = 0; i + 1 < total; i++)
+        if (buf[i] == '\n' && buf[i+1] == '\n') return i + 2;
     return -1;
+}
+static int b_http_status(const char *buf, int total)
+{
+    if (total < 12) return 0;
+    if (!(buf[0] == 'H' && buf[1] == 'T' && buf[2] == 'T' && buf[3] == 'P')) return 0;
+    if (buf[8] != ' ') return 0;
+    if (buf[9] < '0' || buf[9] > '9' || buf[10] < '0' || buf[10] > '9' ||
+        buf[11] < '0' || buf[11] > '9') return 0;
+    return (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
+}
+static char b_lowerc(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+/* 在响应头 [0, hlen) 里查 name: value（不区分大小写），值去首尾空白。
+   返回 1=找到；out 始终 NUL 结尾。 */
+static int b_hdr_find(const char *buf, int hlen, const char *name, char *out, int cap)
+{
+    int nl = 0;
+    while (name[nl]) nl++;
+    if (cap <= 0) return 0;
+    out[0] = 0;
+    for (int i = 0; i < hlen; ) {
+        int ls = i;
+        while (i < hlen && buf[i] != '\n') i++;
+        int le = i;
+        if (i < hlen) i++;
+        if (le > ls && buf[le - 1] == '\r') le--;
+        if (ls == 0) continue;                    /* 状态行 */
+        if (le == ls) break;                      /* 空行 */
+        int k = 0;
+        while (k < nl && ls + k < le && b_lowerc(buf[ls + k]) == b_lowerc(name[k])) k++;
+        if (k != nl || ls + k >= le || buf[ls + k] != ':') continue;
+        int vs = ls + k + 1;
+        while (vs < le && (buf[vs] == ' ' || buf[vs] == '\t')) vs++;
+        int vn = 0;
+        while (vs < le && vn < cap - 1) out[vn++] = buf[vs++];
+        while (vn > 0 && (out[vn - 1] == ' ' || out[vn - 1] == '\t')) vn--;
+        out[vn] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* ---- HTTP GET（复用 tcp.c；HTTP/1.0 + 短首段，避开 SLIRP 首段 >64B 偶发丢 ACK）
+ * 支持 301/302/303/307/308 重定向（最多 4 跳，Location 支持相对地址），
+ * 输出最终 URL 到 *u、状态码到 *status、Content-Type 到 ctype。
+ * 返回 0 成功；-1 网络/解析失败；-2 HTTP 状态非 2xx / 重定向异常。 ---- */
+static int b_http_get_ex(struct br_url *u, char **body, int *len, int *status,
+                         char *ctype, int ctcap)
+{
+    *status = 0;
+    for (int hop = 0; hop < 5; hop++) {
+        u32 ip = 0;
+        if (net_dns_resolve(u->host, &ip) != 0) return -1;
+        char loc[BR_URL_MAX]; loc[0] = 0;
+        int final_st = 0, redirect = 0;
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            tcp_close();
+            if (tcp_connect(ip, (unsigned short)u->port, 4000) != 0) continue;
+
+            char req[256];
+            int n = 0;
+            const char *pre = "GET ", *mid = " HTTP/1.0\r\n";
+            for (const char *p = pre; *p; p++) { if (n >= 200) break; req[n++] = *p; }
+            for (const char *p = u->path; *p; p++) { if (n >= 200) break; req[n++] = *p; }
+            for (const char *p = mid; *p; p++) { if (n >= 200) break; req[n++] = *p; }
+            req[n] = 0;
+            (void)tcp_send(req, n);          /* 首段通常 <= 64B */
+            const char *hp = "Host: ";
+            char hreq[128];
+            int hn = 0;
+            for (const char *p = hp; *p; p++) hreq[hn++] = *p;
+            hn += b_copy(hreq + hn, 96, u->host);
+            hreq[hn++] = '\r'; hreq[hn++] = '\n'; hreq[hn++] = '\r'; hreq[hn++] = '\n';
+            (void)tcp_send(hreq, hn);
+
+            int cap = 4096;
+            char *buf = (char *)kmalloc((u32)cap + 1);
+            if (!buf) { tcp_close(); continue; }
+            int total = 0;
+            char chunk[1024];
+            for (int tries = 0; tries < 80; tries++) {
+                int got = tcp_recv(chunk, sizeof chunk, 800);
+                if (got <= 0) break;
+                if (total + got > cap) {
+                    int ncap = cap * 2;
+                    if (ncap > BR_PAGE_MAX) { kfree(buf); buf = 0; total = 0; break; }
+                    char *nb = (char *)kmalloc((u32)ncap + 1);
+                    if (!nb) { kfree(buf); buf = 0; total = 0; break; }
+                    for (int i = 0; i < total; i++) nb[i] = buf[i];
+                    kfree(buf); buf = nb; cap = ncap;
+                }
+                for (int i = 0; i < got; i++) buf[total + i] = chunk[i];
+                total += got;
+            }
+            tcp_close();
+            if (total <= 0 || !buf) { if (buf) kfree(buf); continue; }
+            int body_off = b_hdr_end(buf, total);
+            int st = body_off > 0 ? b_http_status(buf, total) : 0;
+            if (body_off < 0 || st <= 0) { kfree(buf); continue; }
+            *status = st;
+            final_st = st;
+            if (st >= 300 && st < 400) {
+                char lv[BR_URL_MAX]; lv[0] = 0;
+                if (b_hdr_find(buf, body_off, "location", lv, sizeof lv)) {
+                    b_copy(loc, sizeof loc, lv);
+                    kfree(buf);
+                    redirect = 1;
+                    break;
+                }
+                kfree(buf);
+                return -2;
+            }
+            if (st < 200 || st >= 300) { kfree(buf); return -2; }
+            if (ctcap > 0) {
+                ctype[0] = 0;
+                b_hdr_find(buf, body_off, "content-type", ctype, ctcap);
+            }
+            int blen = total - body_off;
+            for (int i = 0; i < blen; i++) buf[i] = buf[body_off + i];
+            buf[blen] = 0;
+            *body = buf; *len = blen;
+            return 0;
+        }
+        if (redirect) {
+            if (!loc[0] || hop >= 4) return -2;
+            struct br_url nu;
+            if (b_parse_url(loc, &nu, u) != 0 || !nu.http) return -2;
+            *u = nu;
+            continue;
+        }
+        if (final_st > 0) return -2;
+        return -1;
+    }
+    return -2;
 }
 
 /* ---- 目录列表 / 本地文件 ---- */
@@ -601,7 +687,10 @@ int browser_open(const char *input)
     }
     /* 用户在地址栏显式输入 /path 或 file:// 时，一律按本地路径，不受当前 HTTP 页影响 */
     if (input[0] == '/' || b_starti(input, "file://")) b_zero(&base, sizeof base);
-    if (b_parse_url(input, &u, &base) != 0) { g_browser_err = 4; return -1; }
+    g_browser_content_type[0] = 0;
+    g_browser_http_status = 0;
+    g_browser_binary = 0;
+    if (b_parse_url(input, &u, &base) != 0) { g_browser_err = BR_E_URL; return -1; }
     b_format_url(&u, g_browser_url, BR_URL_MAX);
     g_browser_mode = u.http;
     g_browser_err = 0;
@@ -611,12 +700,46 @@ int browser_open(const char *input)
     g_browser_title[0] = 0;
 
     char *raw = g_safari_buf;
+    char note[320];
     int len = 0, is_html = 0, owned = 0;
     if (!u.http) { g_safari_buf[0] = 0; g_safari_len = 0; }
     if (u.http) {
-        if (b_http_get(&u, &raw, &len) != 0) { g_browser_err = 3; g_browser_loading = 0; return -1; }
+        int st = 0;
+        if (b_http_get_ex(&u, &raw, &len, &st, g_browser_content_type,
+                          (int)sizeof g_browser_content_type) != 0) {
+            g_browser_http_status = st;
+            g_browser_err = st ? BR_E_HTTP : BR_E_NET;
+            g_browser_loading = 0;
+            return -1;
+        }
+        g_browser_http_status = st;
+        b_format_url(&u, g_browser_url, BR_URL_MAX);   /* 重定向后显示最终 URL */
         owned = 1;
-        is_html = 1;                   /* HTTP 响应当 HTML 解析（纯文本也能正常显示） */
+        const char *ct = g_browser_content_type;
+        if (!ct[0] || b_starti(ct, "text/html") || b_starti(ct, "application/xhtml")) {
+            is_html = 1;
+        } else if (b_starti(ct, "text/") || b_starti(ct, "application/json") ||
+                   b_starti(ct, "application/xml") || b_starti(ct, "application/javascript")) {
+            is_html = 0;               /* 纯文本/JSON 不走 HTML 标签解析 */
+        } else {
+            /* 二进制资源：不把乱码排版出来，换成下载提示页 */
+            g_browser_binary = 1;
+            int np = 0;
+            const char *a1 = "二进制资源（";
+            while (*a1 && np < 300) note[np++] = *a1++;
+            for (int i = 0; ct[i] && np < 280; i++) note[np++] = ct[i];
+            const char *a2 = "，";
+            while (*a2 && np < 300) note[np++] = *a2++;
+            char d[16]; int dn = 0, v = len;
+            if (v == 0) d[dn++] = '0';
+            while (v > 0 && dn < 15) { d[dn++] = (char)('0' + v % 10); v /= 10; }
+            for (int i = dn - 1; i >= 0 && np < 300; i--) note[np++] = d[i];
+            const char *a3 = " 字节）\n浏览器不直接渲染此类型\n点击工具栏下载按钮保存到 /home/downloads\n";
+            for (const char *q = a3; *q && np < 318; q++) note[np++] = *q;
+            note[np] = 0;
+            if (owned) kfree(raw);
+            raw = note; len = np; owned = 0; is_html = 0;
+        }
     } else {
         int dr = b_load_local(&u);
         if (dr < 0) { g_browser_loading = 0; return -1; }
@@ -635,7 +758,7 @@ int browser_open(const char *input)
             }
         }
     }
-    if (len > BR_PAGE_MAX) { if (owned) kfree(raw); g_browser_err = 5; g_browser_loading = 0; return -1; }
+    if (len > BR_PAGE_MAX) { if (owned) kfree(raw); g_browser_err = BR_E_BIG; g_browser_loading = 0; return -1; }
     b_layout(&u, raw, len, is_html);
     if (owned) kfree(raw);
     g_browser_loading = 0;
@@ -682,7 +805,8 @@ int browser_content_draw(struct gfx_rect c)
     return g_lines_n;
 }
 
-int browser_content_click(struct gfx_rect c, int x, int y, char *out, int cap)
+/* ---- 链接命中（点击与悬停共用） ---- */
+static int b_link_at(struct gfx_rect c, int x, int y, char *out, int cap)
 {
     int bottom = c.y + c.h - 18;
     if (x < c.x + 40 || y < c.y + 104 || y > bottom) return 0;
@@ -694,4 +818,429 @@ int browser_content_click(struct gfx_rect c, int x, int y, char *out, int cap)
     int tw = gfx_text_w(ln->text);
     if (x > c.x + 40 + tw + 4) return 0;
     return b_copy(out, cap, g_links[ln->link].url) > 0 ? 1 : 0;
+}
+
+int browser_content_click(struct gfx_rect c, int x, int y, char *out, int cap)
+{
+    return b_link_at(c, x, y, out, cap);
+}
+
+int browser_hover_link(struct gfx_rect c, int x, int y, char *out, int cap)
+{
+    return b_link_at(c, x, y, out, cap);
+}
+
+/* ============================ 下载 ============================ */
+
+static int b_dirname(const char *path, char *out, int cap)
+{
+    int last = -1;
+    for (int i = 0; path[i]; i++) if (path[i] == '/') last = i;
+    if (last < 0) {
+        if (cap < 2) return -1;
+        out[0] = '.'; out[1] = 0;
+        return 0;
+    }
+    if (last == 0) {
+        if (cap < 2) return -1;
+        out[0] = '/'; out[1] = 0;
+        return 0;
+    }
+    if (last >= cap) return -1;
+    for (int i = 0; i < last; i++) out[i] = path[i];
+    out[last] = 0;
+    return 0;
+}
+
+static int b_ensure_dir(const char *dir)
+{
+    int ino = fs_lookup(dir);
+    if (ino >= 0) return fs_isdir(ino) > 0 ? 0 : -1;
+    ino = fs_mkdir(dir);
+    return ino >= 0 ? 0 : -1;
+}
+
+static void b_sanitize_name(const char *path, char *out, int cap)
+{
+    int end = 0;
+    while (path[end] && path[end] != '?' && path[end] != '#') end++;
+    int slash = -1;
+    for (int i = 0; i < end; i++) if (path[i] == '/') slash = i;
+    int n = 0;
+    for (int i = slash + 1; i < end && n < cap - 8; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c >= 0x80)
+            out[n++] = (char)c;
+        else
+            out[n++] = '_';
+    }
+    while (n > 0 && out[n - 1] == '.') n--;
+    while (n > 0 && out[0] == '.') {
+        for (int k = 0; k + 1 < n; k++) out[k] = out[k + 1];
+        n--;
+    }
+    if (n == 0) { b_copy(out, cap, "index"); return; }
+    out[n] = 0;
+}
+
+static int b_has_ext(const char *name)
+{
+    int dot = -1;
+    for (int i = 0; name[i]; i++) if (name[i] == '.') dot = i;
+    return dot > 0;
+}
+
+static const char *b_ext_for_ctype(const char *ct)
+{
+    if (b_starti(ct, "text/html") || b_starti(ct, "application/xhtml")) return ".html";
+    if (b_starti(ct, "text/plain")) return ".txt";
+    if (b_starti(ct, "text/css")) return ".css";
+    if (b_starti(ct, "text/csv")) return ".csv";
+    if (b_starti(ct, "application/json")) return ".json";
+    if (b_starti(ct, "application/xml") || b_starti(ct, "text/xml")) return ".xml";
+    if (b_starti(ct, "image/png")) return ".png";
+    if (b_starti(ct, "image/jpeg")) return ".jpg";
+    if (b_starti(ct, "image/gif")) return ".gif";
+    if (b_starti(ct, "image/webp")) return ".webp";
+    if (b_starti(ct, "image/bmp")) return ".bmp";
+    if (b_starti(ct, "application/pdf")) return ".pdf";
+    if (b_starti(ct, "application/zip")) return ".zip";
+    return ".bin";
+}
+
+static void b_make_unique(char *path, int cap)
+{
+    if (fs_lookup(path) < 0) return;
+    char dir[140], base[72];
+    int len = 0, last = -1;
+    while (path[len] && len < cap - 1) { if (path[len] == '/') last = len; len++; }
+    int dl = last + 1;
+    if (dl >= (int)sizeof dir) dl = (int)sizeof dir - 1;
+    for (int i = 0; i < dl; i++) dir[i] = path[i];
+    dir[dl] = 0;
+    b_copy(base, (int)sizeof base, path + last + 1);
+    int dot = -1;
+    for (int i = 0; base[i]; i++) if (base[i] == '.') dot = i;
+    char stem[72], ext[16];
+    if (dot > 0) {
+        for (int i = 0; i < dot; i++) stem[i] = base[i];
+        stem[dot] = 0;
+        b_copy(ext, (int)sizeof ext, base + dot);
+    } else {
+        b_copy(stem, (int)sizeof stem, base);
+        ext[0] = 0;
+    }
+    for (int k = 1; k < 1000; k++) {
+        char num[8], rev[8];
+        int nn = 0, v = k;
+        while (v > 0) { rev[nn++] = (char)('0' + v % 10); v /= 10; }
+        for (int i = 0; i < nn; i++) num[i] = rev[nn - 1 - i];
+        num[nn] = 0;
+        char cand[200];
+        int cn = 0;
+        for (int i = 0; dir[i] && cn < (int)sizeof cand - 1; i++) cand[cn++] = dir[i];
+        for (int i = 0; stem[i] && cn < (int)sizeof cand - 1; i++) cand[cn++] = stem[i];
+        cand[cn++] = '-';
+        for (int i = 0; i < nn && cn < (int)sizeof cand - 1; i++) cand[cn++] = num[i];
+        for (int i = 0; ext[i] && cn < (int)sizeof cand - 1; i++) cand[cn++] = ext[i];
+        cand[cn] = 0;
+        if (fs_lookup(cand) < 0) { b_copy(path, cap, cand); return; }
+    }
+}
+
+/* 决定落盘路径：dest 为空/是目录 → 目录内自动命名（*unique=1）；
+ * dest 是完整文件路径 → 直接用它（覆盖）；默认目录 /home/downloads。 */
+static int b_pick_dest(const char *dest, const struct br_url *u, const char *ctype,
+                       char *out, int cap, int *unique)
+{
+    *unique = 0;
+    const char *dir = 0;
+    if (dest && *dest) {
+        int len = 0;
+        while (dest[len]) len++;
+        int di = fs_lookup(dest);
+        if (dest[len - 1] == '/' || (di >= 0 && fs_isdir(di) > 0)) {
+            dir = dest;
+        } else {
+            if (b_copy(out, cap, dest) < 0) return -1;
+            char pdir[160];
+            if (b_dirname(out, pdir, (int)sizeof pdir) == 0 && pdir[0]) (void)b_ensure_dir(pdir);
+            return 0;
+        }
+    } else {
+        dir = BR_DL_DIR;
+    }
+    if (b_ensure_dir(dir) != 0) return -1;
+    char name[64];
+    b_sanitize_name(u->path, name, (int)sizeof name);
+    if (!b_has_ext(name) && u->http) {
+        int nl = 0;
+        while (name[nl]) nl++;
+        b_copy(name + nl, (int)sizeof name - nl, b_ext_for_ctype(ctype));
+    }
+    int n = 0;
+    while (dir[n] && n < cap - 1) { out[n] = dir[n]; n++; }
+    if (n > 0 && out[n - 1] != '/' && n < cap - 1) out[n++] = '/';
+    if (b_copy(out + n, cap - n, name) < 0) return -1;
+    *unique = 1;
+    return 0;
+}
+
+static int b_open_dest(const char *path, int *created)
+{
+    *created = 0;
+    int ino = fs_lookup(path);
+    if (ino >= 0) {
+        if (fs_isdir(ino) > 0) return -1;
+        if (fs_setfile(ino, (const u8 *)"", 0) != 0) return -1;
+        return ino;
+    }
+    ino = fs_createfile(path);
+    if (ino < 0) return -1;
+    *created = 1;
+    return ino;
+}
+
+/* HTTP 流式下载：先读响应头（含重定向/Content-Type/Content-Length），
+ * 建目标文件后边收边 fs_append，不把整个文件放内存。 */
+static int b_http_download(struct br_url *u, const char *dest, int depth)
+{
+    u32 ip = 0;
+    if (net_dns_resolve(u->host, &ip) != 0) return BR_DL_ENET;
+    tcp_close();
+    if (tcp_connect(ip, (unsigned short)u->port, 4000) != 0) return BR_DL_ENET;
+
+    char req[256];
+    int n = 0;
+    const char *pre = "GET ";
+    const char *mid = " HTTP/1.0\r\n";
+    for (const char *p = pre; *p && n < 200; p++) req[n++] = *p;
+    for (const char *p = u->path; *p && n < 200; p++) req[n++] = *p;
+    for (const char *p = mid; *p && n < 220; p++) req[n++] = *p;
+    (void)tcp_send(req, n);
+    const char *hp = "Host: ";
+    char hreq[128];
+    int hn = 0;
+    while (*hp) hreq[hn++] = *hp++;
+    hn += b_copy(hreq + hn, 96, u->host);
+    hreq[hn++] = '\r'; hreq[hn++] = '\n'; hreq[hn++] = '\r'; hreq[hn++] = '\n';
+    (void)tcp_send(hreq, hn);
+
+    char hdr[1536];
+    int hlen = 0, body_off = -1;
+    while (hlen < (int)sizeof hdr) {
+        int got = tcp_recv(hdr + hlen, (int)sizeof hdr - hlen, 2500);
+        if (got <= 0) break;
+        hlen += got;
+        body_off = b_hdr_end(hdr, hlen);
+        if (body_off > 0) break;
+    }
+    if (body_off <= 0) { tcp_close(); return BR_DL_ENET; }
+    int st = b_http_status(hdr, hlen);
+    if (st <= 0) { tcp_close(); return BR_DL_ENET; }
+    g_browser_http_status = st;
+
+    if (st >= 300 && st < 400) {
+        char lv[BR_URL_MAX]; lv[0] = 0;
+        b_hdr_find(hdr, body_off, "location", lv, (int)sizeof lv);
+        tcp_close();
+        if (!lv[0] || depth >= 4) return BR_DL_EHTTP;
+        struct br_url nu;
+        if (b_parse_url(lv, &nu, u) != 0 || !nu.http) return BR_DL_EHTTP;
+        *u = nu;
+        return b_http_download(u, dest, depth + 1);
+    }
+    if (st < 200 || st >= 300) { tcp_close(); return BR_DL_EHTTP; }
+
+    char ctype[48];
+    ctype[0] = 0;
+    b_hdr_find(hdr, body_off, "content-type", ctype, (int)sizeof ctype);
+    b_copy(g_browser_content_type, (int)sizeof g_browser_content_type, ctype);
+
+    int clen = -1;
+    char clv[24];
+    clv[0] = 0;
+    if (b_hdr_find(hdr, body_off, "content-length", clv, (int)sizeof clv)) {
+        int v = 0, d = 0;
+        for (int i = 0; clv[i] >= '0' && clv[i] <= '9' && d < 9; i++, d++) {
+            v = v * 10 + (clv[i] - '0');
+            if (v > BR_DL_MAX) break;
+        }
+        if (d) clen = v;
+    }
+    if (clen > BR_DL_MAX) { tcp_close(); return BR_DL_EBIG; }
+
+    char path[192];
+    int unique = 0;
+    if (b_pick_dest(dest, u, ctype, path, (int)sizeof path, &unique) != 0) {
+        tcp_close();
+        return BR_DL_EIO;
+    }
+    if (unique) b_make_unique(path, (int)sizeof path);
+
+    int created = 0;
+    int ino = b_open_dest(path, &created);
+    if (ino < 0) { tcp_close(); return BR_DL_EIO; }
+
+    int total = 0;
+    int left = hlen - body_off;
+    if (left > 0) {
+        int w = left;
+        if (clen >= 0 && w > clen) w = clen;
+        if (w > BR_DL_MAX) { tcp_close(); if (created) fs_unlink(path); return BR_DL_EBIG; }
+        if (w > 0 && fs_append(ino, (const u8 *)(hdr + body_off), (u32)w) != 0) {
+            tcp_close();
+            if (created) fs_unlink(path);
+            return BR_DL_EIO;
+        }
+        total += w;
+    }
+    char chunk[1024];
+    while (clen < 0 || total < clen) {
+        int want = (int)sizeof chunk;
+        if (clen >= 0 && clen - total < want) want = clen - total;
+        int got = tcp_recv(chunk, want, 2500);
+        if (got <= 0) break;
+        if (total + got > BR_DL_MAX) {
+            tcp_close();
+            if (created) fs_unlink(path);
+            return BR_DL_EBIG;
+        }
+        if (fs_append(ino, (const u8 *)chunk, (u32)got) != 0) {
+            tcp_close();
+            if (created) fs_unlink(path);
+            return BR_DL_EIO;
+        }
+        total += got;
+    }
+    tcp_close();
+    if (clen >= 0 && total < clen) {
+        if (created) fs_unlink(path);
+        return BR_DL_ENET;
+    }
+    b_copy(g_browser_dl_path, (int)sizeof g_browser_dl_path, path);
+    g_browser_dl_size = total;
+    return total;
+}
+
+/* 本地文件复制到下载目录（或指定路径） */
+static int b_local_download(const struct br_url *u, const char *dest)
+{
+    int ino = fs_lookup(u->path);
+    if (ino < 0) return BR_DL_ENOENT;
+    if (fs_isdir(ino) > 0) return BR_DL_EIO;
+    int size = fs_filesize(ino);
+    if (size < 0) return BR_DL_EIO;
+    if (size > BR_DL_MAX) return BR_DL_EBIG;
+    char path[192];
+    int unique = 0;
+    if (b_pick_dest(dest, u, "", path, (int)sizeof path, &unique) != 0) return BR_DL_EIO;
+    if (unique) b_make_unique(path, (int)sizeof path);
+    int created = 0;
+    int dino = b_open_dest(path, &created);
+    if (dino < 0) return BR_DL_EIO;
+    char buf[1024];
+    int total = 0;
+    while (total < size) {
+        int want = size - total;
+        if (want > (int)sizeof buf) want = (int)sizeof buf;
+        int got = fs_readat(ino, (u32)total, (u8 *)buf, (u32)want);
+        if (got <= 0) { if (created) fs_unlink(path); return BR_DL_EIO; }
+        if (fs_append(dino, (const u8 *)buf, (u32)got) != 0) {
+            if (created) fs_unlink(path);
+            return BR_DL_EIO;
+        }
+        total += got;
+    }
+    b_copy(g_browser_dl_path, (int)sizeof g_browser_dl_path, path);
+    g_browser_dl_size = total;
+    return total;
+}
+
+int browser_download_to(const char *url, const char *dest)
+{
+    g_browser_dl_path[0] = 0;
+    g_browser_dl_size = 0;
+    g_browser_dl_status = 0;
+    g_browser_dl_err = 0;
+    g_browser_content_type[0] = 0;
+    g_browser_http_status = 0;
+    if (!url || !*url) {
+        g_browser_dl_status = -1;
+        g_browser_dl_err = BR_DL_EURL;
+        return BR_DL_EURL;
+    }
+    struct br_url u;
+    if (b_parse_url(url, &u, 0) != 0) {
+        g_browser_dl_status = -1;
+        g_browser_dl_err = BR_DL_EURL;
+        return BR_DL_EURL;
+    }
+    int r = u.http ? b_http_download(&u, dest, 0) : b_local_download(&u, dest);
+    if (r < 0) {
+        g_browser_dl_status = -1;
+        g_browser_dl_err = r;
+        return r;
+    }
+    g_browser_dl_status = 1;
+    g_browser_dl_err = 0;
+    return r;
+}
+
+int browser_download(const char *url)
+{
+    return browser_download_to(url, 0);
+}
+
+/* 下载目录列表（供 Safari 下载面板显示） */
+struct br_dl_ctx {
+    struct br_dl_item *out;
+    int n, max;
+};
+static void b_dl_cb(const struct dirent *de, int ino, void *arg)
+{
+    struct br_dl_ctx *c = (struct br_dl_ctx *)arg;
+    if (!de || !de->inum || c->n >= c->max) return;
+    if (b_streq(de->name, ".") || b_streq(de->name, "..")) return;
+    if (fs_isdir(ino) > 0) return;
+    b_copy(c->out[c->n].name, (int)sizeof c->out[c->n].name, de->name);
+    c->out[c->n].size = fs_filesize(ino);
+    c->n++;
+}
+int browser_downloads_list(struct br_dl_item *out, int max)
+{
+    if (!out || max <= 0) return 0;
+    int ino = fs_lookup(BR_DL_DIR);
+    if (ino < 0 || fs_isdir(ino) <= 0) return 0;
+    struct br_dl_ctx c;
+    c.out = out; c.n = 0; c.max = max;
+    fs_list(ino, b_dl_cb, &c);
+    return c.n;
+}
+
+int browser_link_is_download(const char *url)
+{
+    if (!url || !*url) return 0;
+    int end = 0;
+    while (url[end] && url[end] != '?' && url[end] != '#') end++;
+    int slash = -1, dot = -1;
+    for (int i = 0; i < end; i++) {
+        if (url[i] == '/') { slash = i; dot = -1; }
+        else if (url[i] == '.' && i > slash + 1) dot = i;
+    }
+    if (dot < 0) return 0;
+    char ext[12];
+    int n = 0;
+    for (int i = dot; i < end && n < 11; i++) ext[n++] = b_lowerc(url[i]);
+    ext[n] = 0;
+    static const char *const dls[] = {
+        ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".tar",
+        ".bin", ".img", ".iso", ".pdf", ".png", ".jpg", ".jpeg", ".gif",
+        ".webp", ".bmp", ".ico", ".mp3", ".wav", ".ogg", ".mp4", ".webm",
+        ".mkv", ".avi", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+        ".exe", ".deb", ".rpm", ".apk", ".elf", ".o", ".so", ".wasm", 0
+    };
+    for (int i = 0; dls[i]; i++) if (b_streq(ext, dls[i])) return 1;
+    return 0;
 }
