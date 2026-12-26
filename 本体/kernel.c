@@ -5871,7 +5871,7 @@ static void cmd_irqstress(char *args)
  * 环境变量式的静态数据（版本号 / 开机墙钟）用文件内 static 变量，避免
  * 往 loongos.h 塞一堆新 extern。
  */
-#define LOS_VERSION  "LoongOS 70.0-desk2 (aarch64 / armvirt)"
+#define LOS_VERSION  "LoongOS 71.0-smp (aarch64 / armvirt)"
 
 static u64 g_boot_wall = 0;        /* 内核启动瞬间的墙钟 Unix 秒（rtc_init 后记录） */
 
