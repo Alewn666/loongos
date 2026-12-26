@@ -119,12 +119,15 @@ static char g_fhist[10][64];       /* 目录历史：真实路径 */
 static int  g_fhist_n = 1, g_fhist_i = 0;
 
 static int  g_safari_edit;         /* 1=地址栏编辑中 */
-static char g_safari_url[96] = "/home/readme.txt";   /* 地址栏 = 真实路径 */
-static char g_safari_path[96] = "/home/readme.txt";  /* 当前打开的路径 */
+static char g_safari_url[BR_URL_MAX] = "/home/readme.txt";   /* 地址栏编辑缓冲 */
+static char g_safari_path[BR_URL_MAX] = "/home/readme.txt";  /* 当前打开的路径/URL */
 /* g_safari_buf / g_safari_len 定义在 browser.c，保留符号兼容既有判据 */
 static int  g_safari_err;                            /* =g_browser_err，兼容旧判据（非零=打不开） */
-static char g_safari_hist[8][96];
+static char g_safari_hist[8][BR_URL_MAX];
 static int  g_safari_hist_i, g_safari_hist_n;
+static int  g_safari_caret;        /* 地址栏光标字节下标（0..strlen） */
+static int  g_safari_sel;          /* 1=地址栏当前全选（首字符或退格会整体替换） */
+static int  g_safari_scroll;       /* 编辑时地址文本水平滚动像素 */
 static int  g_safari_load;         /* 刷新进度 0=空闲，1..112=载入中 */
 static int  g_safari_dlpanel;      /* 1=下载面板展开 */
 static char g_safari_hover[BR_URL_MAX]; /* 悬停链接目标（底部状态栏显示） */
@@ -956,15 +959,124 @@ static void content_finder(struct gfx_rect c) {
 
 static void scpy(char *d, const char *s, int cap);
 
+/* ---- 地址栏文本编辑：全选、光标移动、插入/退格、水平滚动 ---- */
+static int safari_url_len(void)
+{
+    int n = 0;
+    while (n < BR_URL_MAX - 1 && g_safari_url[n]) n++;
+    return n;
+}
+
+/* 从字节下标 pos 起向前/向后跨过一个 UTF-8 码点（地址栏只按码点移动光标） */
+static int safari_prev_cp(int pos)
+{
+    if (pos <= 0) return 0;
+    pos--;
+    while (pos > 0 && ((unsigned char)g_safari_url[pos] & 0xC0) == 0x80) pos--;
+    return pos;
+}
+static int safari_next_cp(int pos)
+{
+    int n = safari_url_len();
+    if (pos >= n) return n;
+    pos++;
+    while (pos < n && ((unsigned char)g_safari_url[pos] & 0xC0) == 0x80) pos++;
+    return pos;
+}
+
+/* 进入地址栏编辑：保留当前地址并默认全选（直接打字即替换，也可方向键改中间） */
+static void safari_edit_begin(void)
+{
+    scpy(g_safari_url, g_safari_path, (int)sizeof g_safari_url);
+    g_safari_edit = 1;
+    g_text_focus = 1;
+    g_safari_caret = safari_url_len();
+    g_safari_sel = 1;
+    g_safari_scroll = 0;
+}
+
+static void safari_edit_end(void)
+{
+    g_safari_edit = 0;
+    g_text_focus = 0;
+    g_safari_sel = 0;
+    g_safari_scroll = 0;
+}
+
+/* 取消/退出编辑时把编辑缓冲恢复成当前真实地址，避免残留半截输入 */
+static void safari_edit_cancel(void)
+{
+    scpy(g_safari_url, g_safari_path, (int)sizeof g_safari_url);
+    safari_edit_end();
+}
+
+/* 失去文本焦点：地址栏编辑则取消并恢复真实地址；其他文本框只清焦点。
+   点菜单栏/Dock/标题栏/桌面/别的 App 时统一调用，避免按键继续送进隐藏输入框。 */
+static void mac_text_blur(void)
+{
+    if (g_text_focus == 1) {
+        safari_edit_cancel();
+    } else {
+        g_text_focus = 0;
+        g_safari_edit = 0;
+        g_safari_sel = 0;
+        g_safari_scroll = 0;
+    }
+}
+
+static void safari_sel_drop(void)
+{
+    if (g_safari_sel) {
+        g_safari_url[0] = 0;
+        g_safari_caret = 0;
+        g_safari_sel = 0;
+    }
+}
+
+/* 在光标处插入字节串（可多字节 UTF-8），超出缓冲上限的尾部截断 */
+static void safari_url_insert(const char *s, int n)
+{
+    if (!s || n <= 0) return;
+    safari_sel_drop();
+    int len = safari_url_len();
+    int cap = BR_URL_MAX - 1;
+    int room = cap - len;
+    if (room <= 0) return;
+    if (n > room) n = room;
+    if (g_safari_caret < 0) g_safari_caret = 0;
+    if (g_safari_caret > len) g_safari_caret = len;
+    for (int i = len; i >= g_safari_caret; i--) g_safari_url[i + n] = g_safari_url[i];
+    for (int i = 0; i < n; i++) g_safari_url[g_safari_caret + i] = s[i];
+    g_safari_caret += n;
+}
+
+static void safari_url_backspace(void)
+{
+    if (g_safari_sel) { g_safari_url[0] = 0; g_safari_caret = 0; g_safari_sel = 0; return; }
+    int len = safari_url_len();
+    if (g_safari_caret <= 0) return;
+    if (g_safari_caret > len) g_safari_caret = len;
+    int from = safari_prev_cp(g_safari_caret);
+    int cut = g_safari_caret - from;
+    for (int i = g_safari_caret; i <= len; i++) g_safari_url[i - cut] = g_safari_url[i];
+    g_safari_caret = from;
+}
+
+/* 光标处可插入字符过滤：可打印 ASCII 与 UTF-8 非 ASCII，其余控制字节丢弃 */
+static int safari_url_char_ok(unsigned char c)
+{
+    return (c >= 32 && c < 127) || c >= 0x80;
+}
+
 static void safari_history_push(const char *path) {
     if (g_safari_hist_n > 0 && zeq(g_safari_hist[g_safari_hist_i], path)) return;
     if (g_safari_hist_i < g_safari_hist_n - 1) g_safari_hist_n = g_safari_hist_i + 1;
     if (g_safari_hist_n >= 8) {                       /* 满了整体前移一格 */
         for (int i = 1; i < 8; i++)
-            for (int k = 0; k < 96; k++) g_safari_hist[i-1][k] = g_safari_hist[i][k];
+            for (int k = 0; k < BR_URL_MAX; k++) g_safari_hist[i-1][k] = g_safari_hist[i][k];
         g_safari_hist_n = 7;
     }
-    int q = 0; while (path[q] && q < 95) { g_safari_hist[g_safari_hist_n][q] = path[q]; q++; }
+    int q = 0; while (path[q] && q < BR_URL_MAX - 1) { g_safari_hist[g_safari_hist_n][q] = path[q]; q++; }
     g_safari_hist[g_safari_hist_n][q] = 0;
     g_safari_hist_i = g_safari_hist_n++;
 }
@@ -1085,13 +1197,45 @@ static void content_safari(struct gfx_rect c) {
     gfx_roundrect(ur, 0xFFFFFF, 11);
     if (g_safari_edit) {
         gfx_rect_draw(ur, C_ACCENT, 2);
-        if (g_safari_url[0]) gfx_text(ur.x+10,ur.y+3,g_safari_url,C_TEXT,0xFFFFFFFF);
-        else                 gfx_text(ur.x+10,ur.y+3,"输入路径或 http://地址",0xB0B0B5,0xFFFFFFFF);
-        int tw = gfx_text_w(g_safari_url);
-        gfx_fill((struct gfx_rect){ur.x+11+tw,ur.y+4,1,14}, C_ACCENT);
+        struct gfx_rect in = {ur.x+6, ur.y+1, ur.w-12, ur.h-2};
+        int len = safari_url_len();
+        int caret = g_safari_caret;
+        if (caret < 0) caret = 0;
+        if (caret > len) caret = len;
+        int inner_w = ur.w - 20;
+        if (inner_w < 8) inner_w = 8;
+        char pre[BR_URL_MAX];
+        for (int i = 0; i < caret; i++) pre[i] = g_safari_url[i];
+        pre[caret] = 0;
+        int caret_px = gfx_text_w(pre);
+        int total_w = gfx_text_w(g_safari_url);
+        int max_scroll = total_w > inner_w ? total_w - inner_w : 0;
+        if (g_safari_sel) {
+            g_safari_scroll = 0;              /* 全选：从头显示整段选区 */
+        } else {
+            if (caret_px - g_safari_scroll > inner_w) g_safari_scroll = caret_px - inner_w;
+            if (caret_px - g_safari_scroll < 0)        g_safari_scroll = caret_px;
+            if (g_safari_scroll < 0) g_safari_scroll = 0;
+            if (g_safari_scroll > max_scroll) g_safari_scroll = max_scroll;
+        }
+        gfx_clip_push(in);
+        int tx = ur.x + 10 - g_safari_scroll;
+        if (len == 0) {
+            gfx_text(ur.x + 18, ur.y + 3, "输入路径或 http://地址", 0xB0B0B5, 0xFFFFFFFF);
+        } else if (g_safari_sel) {
+            gfx_fill((struct gfx_rect){tx, ur.y + 3, total_w, 16}, C_ACCENT);
+            gfx_text(tx, ur.y + 3, g_safari_url, 0xFFFFFF, 0xFFFFFFFF);
+        } else {
+            gfx_text(tx, ur.y + 3, g_safari_url, C_TEXT, 0xFFFFFFFF);
+        }
+        if (!g_safari_sel || len == 0)
+            gfx_fill((struct gfx_rect){tx + caret_px, ur.y + 4, 1, 14}, C_ACCENT);
+        gfx_clip_pop();
     } else {
         gfx_fill((struct gfx_rect){ur.x+8,ur.y+6,9,10}, 0x8E8E93);      /* 文件图标 */
-        gfx_text(ur.x+22,ur.y+3,g_safari_path,C_TEXT2,0xFFFFFFFF);
+        char fb[BR_URL_MAX + 4];
+        const char *shown = fit_text(g_safari_path, ur.w - 34, fb, (int)sizeof fb);
+        gfx_text(ur.x+22, ur.y+3, shown, C_TEXT2, 0xFFFFFFFF);
     }
     /* 下载当前页圆钮（箭头 + 托盘） */
     {
@@ -2393,7 +2537,6 @@ static void draw_overlays(void) {
 static int top_win_at(int x, int y);   /* 前置声明：mac_redraw 早于命中测试定义 */
 static int mouse_over_text(void) {
     if (g_ms.spotlight_open) return 1;
-    if (g_text_focus==1 || g_text_focus==2) return 1;
     int wi = top_win_at(g_mx,g_my);
     if (wi < 0) return 0;
     struct mac_win *w = &g_ms.wins[wi];
@@ -2688,7 +2831,10 @@ static void content_click(int wi, struct gfx_rect c, int x, int y) {
     g_click_win=wi; g_click_x=x; g_click_y=y; g_click_ct=md_cnt();
     /* 每次点击先清文本焦点，再由实际命中的输入区重新设置，
        避免从 Safari/Notes/Terminal 点到别的 App 时旧焦点残留、按键送错地方 */
+    int was_safari_edit = (app == MA_SAFARI && g_safari_edit && g_text_focus == 1);
+    int old_safari_scroll = g_safari_scroll;
     g_text_focus=0; g_safari_edit=0;
+    g_safari_sel = 0; g_safari_scroll = 0;
     if (app != MA_SAFARI) g_safari_dlpanel = 0;   /* 切走 App 时收起 Safari 下载面板 */
     /* 69.0-desk：经典桌面托管的 App 把内容区点击交给对端（坐标用屏幕绝对坐标，
        与经典 press 的局部坐标口径在 classic_host_click 里换算）。 */
@@ -2828,7 +2974,30 @@ static void content_click(int wi, struct gfx_rect c, int x, int y) {
             g_safari_dlpanel = 0;                       /* 点面板外：先关面板，继续正常点击 */
             gfx_damage(full());
         }
-        if (hit(ur,x,y)) { g_safari_edit=1; g_text_focus=1; g_safari_url[0]=0; return; }
+        if (hit(ur,x,y)) {
+            if (was_safari_edit) {
+                /* 已在编辑中：保留当前输入，按点击位置放光标 */
+                g_safari_edit=1; g_text_focus=1;
+                int len = safari_url_len();
+                int target = x - (ur.x + 10) + old_safari_scroll;
+                int pos = 0, bx = 0;
+                while (pos < len) {
+                    int st = u8_step(g_safari_url + pos);
+                    char ch[8]; int k = 0;
+                    for (int t = 0; t < st && k < 7; t++) ch[k++] = g_safari_url[pos + t];
+                    ch[k] = 0;
+                    int cw = gfx_text_w(ch);
+                    if (target < bx + cw / 2) break;
+                    bx += cw; pos += (st > 0 ? st : 1);
+                }
+                g_safari_caret = pos;
+                g_safari_sel = 0;
+                g_safari_scroll = old_safari_scroll;
+            } else {
+                safari_edit_begin();
+            }
+            return;
+        }
         if (x>=c.x+c.w-76 && x<c.x+c.w-52 && y>=c.y+30 && y<c.y+56) {   /* 下载当前页 */
             safari_download(g_safari_path);
             return;
@@ -2841,7 +3010,7 @@ static void content_click(int wi, struct gfx_rect c, int x, int y) {
             mac_dispatch(&g_ms, ME_NEWWIN, MA_SAFARI, 0);
             return;
         }
-        if (hit((struct gfx_rect){c.x+8, c.y+29, 20, 26}, x, y)) {       /* < 历史后退 */
+        if (hit((struct gfx_rect){c.x+8, c.y+29, 16, 26}, x, y)) {         /* < 历史后退 */
             if (g_safari_hist_i > 0) {
                 g_safari_hist_i--;
                 (void)safari_open(g_safari_hist[g_safari_hist_i]);
@@ -3043,9 +3212,10 @@ static void on_press(int x, int y) {
     g_press_btn = -1; g_press_title = 0; g_press_dbl = 0;
     g_anim_win = -1;      /* 动画中的窗口按完整矩形命中，先收掉动画免得错位 */
     /* 关于本机面板：点任意处关闭 */
-    if (g_about_show) { g_about_show=0; gfx_damage(full()); return; }
+    if (g_about_show) { mac_text_blur(); g_about_show=0; gfx_damage(full()); return; }
     /* 右键上下文菜单优先 */
     if (g_ctx_drawn) {
+        mac_text_blur();
         int cnt = g_ctx_kind ? 3 : 4;
         struct gfx_rect m = {g_ctx_x,g_ctx_y,176,cnt*24+8};
         int inside = hit(m,x,y);
@@ -3068,6 +3238,7 @@ static void on_press(int x, int y) {
     }
     /* Spotlight 打开时：点结果行直接打开该 App，点别处关掉面板 */
     if (g_ms.spotlight_open) {
+        mac_text_blur();
         int W=gfx_width(), pw=420, px=W/2-pw/2, py=88;
         int mask=0,fc=0,cv=0,cval=0;
         mac_spotlight_search(g_spot,&mask,&fc,&cv,&cval);
@@ -3101,6 +3272,7 @@ static void on_press(int x, int y) {
     }
     /* 下拉菜单优先吃点击 */
     if (g_menu_drawn) {
+        mac_text_blur();
         struct gfx_rect oldmenu = menu_rect();  /* 关闭前先记录，供擦除 */
         /* 点菜单栏上的另一项 → 直接切换菜单，不必先关再点（macOS 手感） */
         if (y < MBAR_H) {
@@ -3155,6 +3327,7 @@ static void on_press(int x, int y) {
     }
     /* 菜单栏 */
     if (y < MBAR_H) {
+        mac_text_blur();
         int m=menubar_hit(x);
         if(m){ g_menu_drawn=1; g_menu_kind=m; if(m==2) g_menu_seg=menubar_seg_at(x); mac_dispatch(&g_ms,ME_MENUOPEN,m==1?MMS_APPLE:MMS_APP,0); }
         else if(x>=gfx_width()-150) mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,1);
@@ -3162,6 +3335,7 @@ static void on_press(int x, int y) {
     }
     /* Dock（全屏时不画也不吃点击，底部整条让给全屏窗口） */
     if (!any_fullscreen() && y >= gfx_height()-DOCK_H) {
+        mac_text_blur();
         int wi=dock_win_at(x,y);
         if(wi>=0){ mac_dispatch(&g_ms,ME_DOCKRESTORE,wi,0); damage_ui(); return; }
         int a=dock_app_at(x,y);
@@ -3178,6 +3352,7 @@ static void on_press(int x, int y) {
     }
     /* 桌面图标：双击图片图标 → 解码该文件并打开图片查看器 */
     if (!g_ms.launchpad_open && top_win_at(x,y) < 0 && hit(desk_icon_rect(), x, y)) {
+        mac_text_blur();
         u64 dt = md_cnt() - g_desk_ct, win = md_frq() * 9 / 10;
         int dbl = (dt <= win) &&
                   (x - (int)g_desk_x >= -6) && (x - (int)g_desk_x <= 6) &&
@@ -3192,6 +3367,7 @@ static void on_press(int x, int y) {
     }
     /* 启动台：点图标启动并收起，点空白收起 */
     if (g_ms.launchpad_open) {
+        mac_text_blur();
         int apps[MA_N];
         int n=launchpad_apps(apps);
         for (int k=0;k<n;k++) {
@@ -3205,7 +3381,10 @@ static void on_press(int x, int y) {
     }
     /* 窗口 */
     int wi=top_win_at(x,y);
-    if (wi<0){ g_text_focus=0; g_safari_edit=0; mac_dispatch(&g_ms,ME_CLICKDESKTOP,0,0); damage_ui(); return; }
+    if (wi<0){
+        mac_text_blur();
+        mac_dispatch(&g_ms,ME_CLICKDESKTOP,0,0); damage_ui(); return;
+    }
     struct gfx_rect r={g_ms.wins[wi].b.x,g_ms.wins[wi].b.y,g_ms.wins[wi].b.w,g_ms.wins[wi].b.h};
     if(g_ms.wins[wi].state==MW_FULL){r.x=0;r.y=MBAR_H;r.w=gfx_width();r.h=gfx_height()-MBAR_H;}
     /* 记录旧矩形（含阴影）——关闭/最小化/全屏后该窗口可能消失或变形，
@@ -3213,12 +3392,14 @@ static void on_press(int x, int y) {
     struct gfx_rect oldwin = r;
     /* 右下角缩放热区（18x18）：优先于标题栏/内容判断 */
     if (g_ms.wins[wi].state==MW_NORMAL && x>=r.x+r.w-18 && x<r.x+r.w && y>=r.y+r.h-18 && y<r.y+r.h) {
+        mac_text_blur();
         g_resize_win=wi; g_resize_ox=r.w; g_resize_oy=r.h;
         mac_dispatch(&g_ms,ME_FOCUSWIN,wi,0);
         damage_pad(oldwin,WIN_PAD); damage_ui();
         return;
     }
     if (y < r.y+TITLE_H) {
+        mac_text_blur();
         int tb = traffic_hit(r.x, r.y, x, y);
         if (tb >= 0) {
             /* 交通灯：按下只记状态 + 变暗，松手时才执行（按下去再拖走可以反悔）。
@@ -3287,11 +3468,17 @@ static int mac_clip_key(int c)
     if (c != 3 && c != 22) return 0;
     if (g_text_focus == 1) {
         if (c == 3) { clip_copy(g_safari_url, -1); notice_push("已复制地址栏", 0); }
-        else if (g_clip_len > 0) {
-            int n = 0; while (g_safari_url[n] && n < 41) n++;
-            for (int i = 0; i < g_clip_len && n < 41; i++) g_safari_url[n++] = g_clip_buf[i];
-            g_safari_url[n] = 0;
-            notice_push("已粘贴到地址栏", 0);
+        else if (c == 22) {
+            if (g_clip_len > 0) {
+                char ins[BR_URL_MAX];
+                int n = 0;
+                for (int i = 0; i < g_clip_len && n < BR_URL_MAX - 1; i++) {
+                    unsigned char ch = (unsigned char)g_clip_buf[i];
+                    if (safari_url_char_ok(ch)) ins[n++] = (char)ch;
+                }
+                if (n > 0) safari_url_insert(ins, n);   /* 替换全选/插入光标处 */
+                notice_push("已粘贴到地址栏", 0);
+            }
         }
         return 1;
     }
@@ -3315,23 +3502,77 @@ static int mac_text_key(int c)
 {
     if (mac_clip_key(c)) return 1;
     if (g_text_focus==1) {
-        if (c==27) { g_text_focus=0; g_safari_edit=0; return 1; }
-        if (c==13||c==10) {
-            char path[96]; int n=0;
-            while (g_safari_url[n] && n<95) { path[n]=g_safari_url[n]; n++; }
-            path[n]=0;
-            if (n) safari_go(path);                 /* 地址栏是真实路径 */
-            g_text_focus=0; g_safari_edit=0;
+        if (c == 27) {
+            /* 方向键/Home/End 是 ESC [ X 三字节；USB 报告一次灌入，弹出 ESC 时
+               后两字节已在 ring 里。判断为序列就消费掉，别把方向键当成取消编辑。 */
+            char c1 = 0, c2 = 0;
+            if (desktop_kbd_peek(0, &c1) && c1 == '[' &&
+                desktop_kbd_peek(1, &c2) &&
+                (c2 == 'A' || c2 == 'B' || c2 == 'C' || c2 == 'D' ||
+                 c2 == 'H' || c2 == 'F')) {
+                char drop;
+                desktop_ring_pop_kbd(&drop);
+                desktop_ring_pop_kbd(&drop);
+                if (c2 == 'D') {                 /* ← */
+                    if (g_safari_sel) { g_safari_sel = 0; g_safari_caret = 0; }
+                    else g_safari_caret = safari_prev_cp(g_safari_caret);
+                } else if (c2 == 'C') {          /* → */
+                    if (g_safari_sel) { g_safari_sel = 0; g_safari_caret = safari_url_len(); }
+                    else g_safari_caret = safari_next_cp(g_safari_caret);
+                } else if (c2 == 'H') {           /* Home */
+                    g_safari_sel = 0; g_safari_caret = 0;
+                } else if (c2 == 'F') {           /* End */
+                    g_safari_sel = 0; g_safari_caret = safari_url_len();
+                }
+                /* ↑/↓：地址栏暂不做历史回溯，吞掉即可，绝不退出编辑 */
+                return 1;
+            }
+            safari_edit_cancel();                 /* 单独 Esc：放弃编辑、恢复真实地址 */
             return 1;
         }
-        if (c==8||c==127) {
-            int n=0; while(g_safari_url[n]) n++;
-            if (n>0) g_safari_url[n-1]=0;
+        if (c == 13 || c == 10) {
+            char path[BR_URL_MAX];
+            int n = 0;
+            while (g_safari_url[n] && n < BR_URL_MAX - 1) { path[n] = g_safari_url[n]; n++; }
+            path[n] = 0;
+            int a = 0, b = n;
+            while (a < b && (path[a] == ' ' || path[a] == '\t')) a++;
+            while (b > a && (path[b-1] == ' ' || path[b-1] == '\t')) b--;
+            if (b > a) {
+                char clean[BR_URL_MAX];
+                int k = 0;
+                for (int i = a; i < b; i++) clean[k++] = path[i];
+                clean[k] = 0;
+                safari_go(clean);                 /* 地址栏是真实路径/URL */
+                safari_edit_end();
+            } else {
+                safari_edit_cancel();             /* 空回车：不导航，恢复原地址 */
+            }
             return 1;
         }
-        if (c>=32 && c<127) {
-            int n=0; while(g_safari_url[n]) n++;
-            if (n<42) { g_safari_url[n]=c; g_safari_url[n+1]=0; }
+        if (c == 1) {                             /* Ctrl+A 全选 */
+            g_safari_sel = 1;
+            g_safari_caret = safari_url_len();
+            return 1;
+        }
+        if (c == 5) {                             /* Ctrl+E 光标到行尾 */
+            g_safari_sel = 0;
+            g_safari_caret = safari_url_len();
+            return 1;
+        }
+        if (c == 21) {                            /* Ctrl+U 清空当前输入 */
+            g_safari_url[0] = 0;
+            g_safari_caret = 0;
+            g_safari_sel = 0;
+            return 1;
+        }
+        if (c == 8 || c == 127) {
+            safari_url_backspace();
+            return 1;
+        }
+        if (safari_url_char_ok((unsigned char)c)) {
+            char ch = (char)c;
+            safari_url_insert(&ch, 1);
             return 1;
         }
         return 1;

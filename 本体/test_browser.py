@@ -184,6 +184,11 @@ class Q:
         self.q("send-key", {"keys": [{"type": "qcode", "data": k}]})
         time.sleep(wait)
 
+    def ctrl(self, letter, wait=0.25):
+        # QMP send-key 直接给 "ctrl-x" 会让修饰键状态异常，统一走 HMP sendkey
+        self.q("human-monitor-command", {"command-line": "sendkey ctrl-" + letter})
+        time.sleep(wait)
+
     QMAP = {".": "dot", "/": "slash", "-": "minus", " ": "spc", "=": "equal"}
 
     def typ(self, s):
@@ -402,6 +407,104 @@ def main():
             print("  ❌ Safari 窗口未打开")
             return 1
         sx, sy, sw, sh = wrect(wi)
+
+        # ---- 地址栏输入框：保留原地址 + 全选替换、方向键/退格、长地址滚动、剪贴板、Esc ----
+        A_FOCUS = sym("g_text_focus")
+        A_EDIT = sym("g_safari_edit")
+        A_SEL = sym("g_safari_sel")
+        A_CARET = sym("g_safari_caret")
+        addr_x, addr_y = sx + 200, sy + TITLE_H + 42
+
+        q.click(addr_x, addr_y, wait=0.4)
+        base_url = q.rstr(A_URL, 160)
+        check("点地址栏保留当前地址并全选进入编辑",
+              q.r32(A_FOCUS) == 1 and q.r32(A_EDIT) == 1 and q.r32(A_SEL) == 1
+              and base_url == "/home/readme.txt" and q.r32(A_CARET) == len(base_url),
+              "focus=%d edit=%d sel=%d url=%r caret=%d" %
+              (q.r32(A_FOCUS), q.r32(A_EDIT), q.r32(A_SEL), base_url, q.r32(A_CARET)))
+        q.typ("z")
+        check("全选态键入首字符即替换整段地址",
+              q.rstr(A_URL, 160) == "z" and q.r32(A_SEL) == 0,
+              "url=%r sel=%d" % (q.rstr(A_URL, 160), q.r32(A_SEL)))
+        q.key("esc", wait=0.3)
+        check("Esc 取消编辑恢复真实地址",
+              q.r32(A_FOCUS) == 0 and q.r32(A_EDIT) == 0 and q.rstr(A_URL, 160) == base_url,
+              "focus=%d edit=%d url=%r" %
+              (q.r32(A_FOCUS), q.r32(A_EDIT), q.rstr(A_URL, 160)))
+
+        # 点标题栏（非输入区）应丢失焦点并取消编辑，按键不再送进隐藏地址栏
+        q.click(addr_x, addr_y, wait=0.3)
+        q.typ("/etc")
+        q.click(sx + sw // 2, sy + 10, wait=0.3)
+        check("点标题栏退出地址栏编辑并恢复真实地址",
+              q.r32(A_FOCUS) == 0 and q.r32(A_EDIT) == 0 and q.rstr(A_URL, 160) == base_url,
+              "focus=%d edit=%d url=%r" %
+              (q.r32(A_FOCUS), q.r32(A_EDIT), q.rstr(A_URL, 160)))
+
+        q.click(addr_x, addr_y, wait=0.3)
+        q.typ("/home/readme.tx")
+        q.key("left", wait=0.2)
+        mid_focus = q.r32(A_FOCUS)
+        mid_caret = q.r32(A_CARET)
+        q.typ("x")
+        after_insert = q.rstr(A_URL, 160)
+        q.key("backspace", wait=0.2)
+        after_bs = q.rstr(A_URL, 160)
+        check("方向键移动光标且不退出编辑，可在中间插入/退格",
+              mid_focus == 1 and q.r32(A_FOCUS) == 1
+              and mid_caret == len("/home/readme.tx") - 1
+              and after_insert == "/home/readme.txx" and after_bs == "/home/readme.tx",
+              "focus=%d caret=%d ins=%r bs=%r" % (mid_focus, mid_caret, after_insert, after_bs))
+        q.key("esc", wait=0.3)             # 退出编辑，下一轮点击重新进入全选态
+
+        # 长地址：编辑缓冲不再截断在 42 字符；超出输入框时水平滚动、裁剪不压右侧按钮
+        q.click(addr_x, addr_y, wait=0.3)
+        longp = ("/home/downloads/some/very/long/path/that/exceeds/the/address/bar/"
+                 "width/and/keeps/going/readme.txt")
+        q.typ(longp)
+        time.sleep(0.6)
+        im_addr = None
+        for _ in range(3):
+            im_addr = q.shot("b0_addr_long")
+            if sum(im_addr.getpixel((sx + 300, sy + 40))[:3]) > 500:
+                break
+            time.sleep(0.3)
+        gap_dark = 0
+        for yy in range(sy + 58, sy + 78):
+            if sum(im_addr.getpixel((sx + sw - 78, yy))[:3]) < 600:
+                gap_dark += 1
+        longgot = q.rstr(A_URL, 160)
+        check("长地址完整输入并水平滚动不越界",
+              longgot == longp and q.r32(A_FOCUS) == 1 and gap_dark == 0,
+              "len=%d/%d focus=%d gap_dark=%d" %
+              (len(longgot), len(longp), q.r32(A_FOCUS), gap_dark))
+        q.key("esc", wait=0.3)
+        check("长地址 Esc 还原当前地址",
+              q.r32(A_FOCUS) == 0 and q.rstr(A_URL, 160) == base_url,
+              "focus=%d url=%r" % (q.r32(A_FOCUS), q.rstr(A_URL, 160)))
+
+        # 地址栏剪贴板：Ctrl+C 复制全地址，Ctrl+V 替换全选内容
+        q.click(addr_x, addr_y, wait=0.3)
+        q.ctrl("c")
+        q.typ("/etc/")
+        mid_after_copy = q.rstr(A_URL, 160)
+        q.ctrl("a")
+        q.ctrl("v")
+        pasted = q.rstr(A_URL, 160)
+        check("地址栏 Ctrl+C 复制 / Ctrl+A 全选 / Ctrl+V 替换粘贴",
+              mid_after_copy == "/etc/" and pasted == base_url,
+              "mid=%r pasted=%r" % (mid_after_copy, pasted))
+        q.key("esc", wait=0.3)
+
+        # 非法地址：错误页与地址栏保留用户实际输入，而不是上一次的旧路径
+        q.click(addr_x, addr_y, wait=0.3)
+        q.typ("https://example.com")
+        q.key("ret", wait=0.4)
+        bad_url = q.rstr(A_URL, 160)
+        check("非法地址回车保留输入并报不支持",
+              q.r32(A_ERR) == 4 and q.r32(A_FOCUS) == 0 and bad_url == "https://example.com",
+              "err=%d focus=%d url=%r" % (q.r32(A_ERR), q.r32(A_FOCUS), bad_url))
+
         nav("http://10.0.2.2:%d/" % port)
         title = q.rstr(A_TITLE, 64)
         body = q.rstr(A_BUF, 200)

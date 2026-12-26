@@ -84,6 +84,7 @@ extern void desktop_hotkey_shot(void);             /* F12：截图并推送通�
 extern int  desktop_exit_requested(void);
 extern int  desktop_ring_peek_uart(void);          /* 串口让位检测 */
 extern int  desktop_ring_pop_kbd(char *c);
+extern int  desktop_kbd_peek(int idx, char *out);  /* 只读前瞻第 idx 个键盘字节 */
 extern void shell_dispatch_line(char *s);          /* 图形终端复用 shell 分发 */
 /* 62.0-ux：串口 shell 与图形终端共用的行编辑能力 */
 extern void shell_hist_push(const char *line);

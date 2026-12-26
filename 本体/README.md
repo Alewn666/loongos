@@ -435,3 +435,22 @@ wget http://10.0.2.2:8000/data.bin /home/my.bin
 ```
 
 判据：`test_browser.py` **29/29 通过**（真实本地 HTTP 服务，QEMU 串口 + QMP 鼠标键盘 + 内核符号/真实像素；覆盖 wget 指定路径与 base64 逐字节校验、302 重定向、text/plain、二进制提示页、工具栏下载、二进制链接自动下载与去重、文本页下载、下载面板打开本地文件、Esc 关闭、悬停状态栏、历史前进/后退、404 状态等）；回归：`sh check.sh -l 0`、`test_behavior.py --compare golden_behavior.txt` 逐字一致、`test_framebuffer.py`、`test_boot_desktop.py` 3/3、`test_desktop_u.py` 25/25、`test_resolution.py` 9/9、`test_iso_boot.py` 12/12；内核上界余量 **240.0 KB（245,760 B）充裕**。
+
+## Safari 地址栏输入框修复（2026-12-26）
+
+上一轮浏览器可用性之后，地址栏输入仍有多处明显问题；本轮重构地址栏编辑模型并修复相关缺陷（默认行为、`help` 与行为黄金基线保持不变）：
+
+| 问题 | 修复 |
+|---|---|
+| 点地址栏直接清空、占位文字与光标重叠 | 点击保留当前地址并全选（蓝色高亮），空输入态占位文字与光标错开；跟随输入水平滚动 |
+| 只能末尾追加、42 字符突然截断 | 160 字节缓冲与 `g_safari_path`/历史一致；支持任意位置光标插入/退格；超长地址按 `gfx_clip_push` 裁剪并自动滚动，不再压住右侧下载/刷新按钮 |
+| 方向键一点就退出编辑 | 编辑态用内核输入环只读前瞻 `desktop_kbd_peek()` 识别 `ESC [ A/B/C/D/H/F`：←/→ 移动光标（UTF-8 码点步进）、Home/End 到首尾，↑/↓ 吞掉不退出编辑；单独 Esc 才取消 |
+| 剪贴板粘贴只能追加且 41 字符上限 | `Ctrl+C` 复制地址，`Ctrl+A` 全选，`Ctrl+E` 行尾，`Ctrl+U` 清空，`Ctrl+V` 按光标/选区替换插入并受缓冲上限约束 |
+| 点击菜单栏/Dock/标题栏/桌面或其他 App 后焦点残留，按键仍送进隐藏地址栏 | 统一失焦入口 `mac_text_blur()`：地址栏编辑态取消并恢复真实地址，其余文本框清焦点 |
+| 非法地址错误页显示旧地址 | `browser_open()` 解析失败时把用户输入写回 `g_browser_url`，错误页与地址栏都显示实际尝试的地址 |
+| 编辑中鼠标移到任何位置都变 I-beam | 光标形状改为只按实际文本区几何判定，不再跟随编辑状态全局生效 |
+| `<` 与 `>` 点击热区重叠 4px | 收紧为互不重叠的 `[8,24)` 与 `[24,44)` |
+
+涉及文件：`macdesktop.c`（编辑状态/绘制/事件/剪贴板/失焦）、`browser.c`（非法 URL 回填）、`kernel.c` + `loongos.h`（`desktop_kbd_peek` 只读前瞻）、`test_browser.py`（新增 9 项地址栏输入判据）。
+
+判据：`test_browser.py` **38/38 通过**；`sh check.sh -l 0` PASS；`test_behavior.py --compare golden_behavior.txt` 逐字一致；`test_iso_boot.py` 12/12；内核上界余量 **188.0 KB（192,512 B）充裕 OK**。

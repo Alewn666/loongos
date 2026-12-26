@@ -1245,6 +1245,25 @@ int desktop_ring_pop_kbd(char *out)
     return 1;
 }
 
+/* 只读前瞻第 idx 个尚未消费的键盘字节（0 = 队首）。地址栏用它区分
+   「单独 Esc」和「Esc [ A/B/C/D 方向键」：方向键三字节由同一次 USB
+   报告一次灌入，所以在弹出 Esc 时后两字节已经在队列里。 */
+int desktop_kbd_peek(int idx, char *out)
+{
+    u32 pos = ring_tail;
+    while (pos != ring_head) {
+        if (ring_src[pos] == 1) {
+            if (idx == 0) {
+                if (out) *out = ring[pos];
+                return 1;
+            }
+            idx--;
+        }
+        pos = (pos + 1) % RING_SZ;
+    }
+    return 0;
+}
+
 /* ---- 阶段6①：给 usb_kbd.c 的几个导出 ----
    kbd_feed 是「两个生产者」版本：UART 中断和键盘轮询都会往同一个 ring 塞字节，
    所以塞之前必须关 IRQ（UART 中断可能在轮询线程塞到一半时插进来，把 head/tail 冲掉）。 */

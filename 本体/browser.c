@@ -690,7 +690,14 @@ int browser_open(const char *input)
     g_browser_content_type[0] = 0;
     g_browser_http_status = 0;
     g_browser_binary = 0;
-    if (b_parse_url(input, &u, &base) != 0) { g_browser_err = BR_E_URL; return -1; }
+    if (b_parse_url(input, &u, &base) != 0) {
+        /* 保留用户输入的非法地址：错误页与地址栏都应显示它，而不是上一次的旧路径 */
+        b_copy(g_browser_url, BR_URL_MAX, input);
+        g_browser_err = BR_E_URL;
+        g_browser_mode = 0;
+        g_browser_title[0] = 0;
+        return -1;
+    }
     b_format_url(&u, g_browser_url, BR_URL_MAX);
     g_browser_mode = u.http;
     g_browser_err = 0;
