@@ -168,7 +168,7 @@ def main():
         check("screendump 截图成功", os.path.getsize(png)>3000, png)
 
         # Dock 项数从 dock_mask 现读（音乐/邮件已从 Dock 摘除，不能再按 11 项写死）
-        dm = q.r32("g_ms", DMASK_OFF) & 0xFFFF
+        dm = q.r32("g_ms", DMASK_OFF) & 0xFFFFFFFF
         dock_n = bin(dm).count("1")              # 只有 App；废纸篓已按「样子货清零」移除
         dock_x0 = (W - (dock_n*45 - 5)) // 2   # 与 dock_x0() 同源
         safari_x = dock_x0 + 2*45 + 20

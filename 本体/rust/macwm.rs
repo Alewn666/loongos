@@ -19,7 +19,7 @@ use core::ptr;
 
 use crate::{KernelCell, RoData};
 
-pub const MA_N: usize = 20;
+pub const MA_N: usize = 21;
 pub const MAC_NWIN: usize = 12;
 pub const MAC_NSPACE: usize = 8;
 pub const MA_DEFW: i16 = 560;
@@ -37,6 +37,7 @@ pub const MA_MUSIC: i32 = 7;
 pub const MA_SETTINGS: i32 = 8;
 pub const MA_MAIL: i32 = 9;
 pub const MA_INSTALL: i32 = 10;
+pub const MA_CL_OFFICE: i32 = 20;   /* 71.0：星办公（经典桌面 A_OFFICE 托管槽位） */
 
 pub const MW_NORMAL: u8 = 1;
 pub const MW_MIN: u8 = 2;
@@ -204,6 +205,7 @@ pub static mac_defs: RoData<[MacAppdef; MA_N]> = RoData([
     MacAppdef { cn: "系统信息\0".as_bytes().as_ptr() as *const c_char, en: b"System Info\0".as_ptr() as *const c_char, menus: M_CL_APP.0.as_ptr(), nmenu: 4, persistent: 0, no_window: 0, dock_zone: 2, defw: 480, defh: 400 },
     MacAppdef { cn: "关于\0".as_bytes().as_ptr() as *const c_char, en: b"About\0".as_ptr() as *const c_char, menus: M_CL_APP.0.as_ptr(), nmenu: 4, persistent: 0, no_window: 0, dock_zone: 2, defw: 400, defh: 340 },
     MacAppdef { cn: "文本编辑器\0".as_bytes().as_ptr() as *const c_char, en: b"TextEdit\0".as_ptr() as *const c_char, menus: M_CL_APP.0.as_ptr(), nmenu: 4, persistent: 0, no_window: 0, dock_zone: 2, defw: 580, defh: 400 },
+    MacAppdef { cn: "星办公\0".as_bytes().as_ptr() as *const c_char, en: b"LoongOffice\0".as_ptr() as *const c_char, menus: M_CL_APP.0.as_ptr(), nmenu: 4, persistent: 0, no_window: 0, dock_zone: 2, defw: 640, defh: 440 },
 ]);
 
 /* ---- 全屏 / Zoom 还原矩形（与 C 版文件级 static 同布局） ---- */
@@ -844,6 +846,7 @@ pub extern "C" fn mac_init(st: *mut MacState) {
     }
     s.dock_mask &= !((1u32 << MA_MUSIC as u32) | (1u32 << MA_MAIL as u32));
     s.dock_mask &= !(1u32 << MA_INSTALL as u32);
+    s.dock_mask |= 1u32 << (MA_CL_OFFICE as u32);   /* 71.0：星办公固定进 Dock，方便直接打开 */
     s.apps[MA_FINDER as usize].running = 1;
     s.apps[MA_FINDER as usize].pid = 100;
     s.mru[0] = MA_FINDER as u8;

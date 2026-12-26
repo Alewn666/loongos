@@ -29,6 +29,7 @@ enum mac_app {
        不占 Dock 位（dock_mask 只保留上面 0..MA_INSTALL），从启动台/聚焦搜索进入。 */
     MA_CL_PAINT, MA_CL_SNAKE, MA_CL_CALENDAR, MA_CL_MONITOR, MA_CL_DEMO,
     MA_CL_HELP, MA_CL_INFO, MA_CL_ABOUT, MA_CL_EDIT,
+    MA_CL_OFFICE,   /* 71.0：星办公（经典桌面 A_OFFICE 的 mac 托管槽位） */
     MA_N
 };
 #define MA_CLASSIC_FIRST MA_CL_PAINT   /* 第一个经典托管 App 编号 */

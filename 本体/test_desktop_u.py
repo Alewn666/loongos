@@ -145,7 +145,7 @@ def main():
         ser=Ser(SER); q=Qmp(QMP); time.sleep(2.0)
         ser.wait("macOS 风格桌面已就绪".encode(), 30); time.sleep(0.8)
 
-        def dock_mask(): return q.words(A["g_ms"] + DMASK, 1)[0] & 0xFFFF
+        def dock_mask(): return q.words(A["g_ms"] + DMASK, 1)[0] & 0xFFFFFFFF
         def dock_n(): return bin(dock_mask()).count("1")       # 只有 App，废纸篓已按「样子货清零」移除
 
         def win(i, off): return q.byte(A["g_ms"] + off + i*WINSZ)

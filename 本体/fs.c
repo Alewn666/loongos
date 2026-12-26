@@ -6,8 +6,18 @@
 #include "fs.h"
 
 
-/* ---------------- 内存盘本体（以后换 virtio-blk 只动 bread/bwrite） ---------------- */
+/* ---------------- 内存盘本体（以后换 virtio-blk 只动 bread/bwrite） ----------------
+ * 71.0：内核里 1MB 内存盘从 kmalloc 堆按需分配（fs_init 时一次 1MB），
+ * 不再常驻 .bss —— 把 1MB 内核上界空间让给应用/字库/词库。
+ * 宿主单测（x86_64 直接编 fs.c）没有 kmalloc，保留静态数组路径。 */
+#if defined(__aarch64__)
+extern void *kzalloc(u32 n);
+static u8 *fs_disk;
+#define FS_DISK_BYTES (FS_BLOCKS * FS_BLOCK)
+#else
 static u8 fs_disk[FS_BLOCKS * FS_BLOCK];
+#define FS_DISK_BYTES (FS_BLOCKS * FS_BLOCK)
+#endif
 
 /* ⚠️ 全 fs 只用这一块 4KB scratch，绝不放栈上——阶段4 第一版把 blk[4096] 放栈上，
    cat→fread_bytes→bmap 三层嵌套直接打爆 16KB 内核栈（表现为各种诡异路径错误）。
@@ -438,7 +448,11 @@ void fs_init(void)
     fs_part_lba = 0;
     fs_nblocks = FS_BLOCKS;
     fs_cache_reset();
-    fs_memset(fs_disk, 0, sizeof(fs_disk));
+#if defined(__aarch64__)
+    if (!fs_disk) fs_disk = (u8 *)kzalloc(FS_DISK_BYTES);
+    if (!fs_disk) return;          /* 堆耗尽：保持未格式化态，后续 fs_* 失败可被上层检出 */
+#endif
+    fs_memset(fs_disk, 0, FS_DISK_BYTES);
     fs_format_now();
 }
 

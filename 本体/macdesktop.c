@@ -360,6 +360,7 @@ static u32 app_tint(int app) {
         case MA_CL_INFO:     return 0x30B0C7;
         case MA_CL_ABOUT:    return 0x007AFF;
         case MA_CL_EDIT:     return 0xF2F2F7;
+        case MA_CL_OFFICE:   return 0x0A84FF;   /* 71.0：星办公蓝 */
         default:             return 0x1E9CFF;
     }
 }
@@ -694,6 +695,11 @@ static void draw_app_icon(int app, int x, int y, int s) {
             gfx_fill((struct gfx_rect){x+5,y+5,s-10,s-10}, 0xFFFFFF);
             gfx_fill((struct gfx_rect){x+5,y+5,s-10,6}, 0xFFCC00);
             for (int i=0;i<3;i++) gfx_fill((struct gfx_rect){x+8,y+16+i*6,s-16,1}, 0xB0B0B5);
+            break;
+        }
+        case MA_CL_OFFICE: {  /* 71.0：蓝底白字 W（Writer 首字母） */
+            gfx_roundrect((struct gfx_rect){x+4,y+4,s-8,s-8}, 0x0A84FF, 5);
+            gfx_text(x+s/2-4, y+s/2-8, "W", 0xFFFFFF, 0xFFFFFFFF);
             break;
         }
         default: gfx_filled_circle(x+s/2,y+s/2,s/4,C_WHITE); break;
@@ -1949,6 +1955,7 @@ static int mac2classic(int app)
         case MA_CL_INFO:     return A_INFO;
         case MA_CL_ABOUT:    return A_ABOUT;
         case MA_CL_EDIT:     return A_EDIT;
+        case MA_CL_OFFICE:   return A_OFFICE;
         default:             return -1;
     }
 }

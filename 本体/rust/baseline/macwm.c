@@ -56,7 +56,8 @@ const struct mac_appdef mac_defs[MA_N] = {
     {"操作说明",   "Help",            M_CL_APP, 4, 0, 0, 2, 540, 400},
     {"系统信息",   "System Info",     M_CL_APP, 4, 0, 0, 2, 480, 400},
     {"关于",       "About",           M_CL_APP, 4, 0, 0, 2, 400, 340},
-    {"文本编辑器", "TextEdit",        M_CL_APP, 4, 0, 0, 2, 580, 400}
+    {"文本编辑器", "TextEdit",        M_CL_APP, 4, 0, 0, 2, 580, 400},
+    {"星办公",     "LoongOffice",     M_CL_APP, 4, 0, 0, 2, 640, 440}
 };
 
 const char *mac_app_cn(int app) { return (app >= 0 && app < MA_N) ? mac_defs[app].cn : ""; }
@@ -167,6 +168,7 @@ void mac_init(struct mac_state *st) {
     /* 第六十二轮：图片查看器接入 stb_image 后恢复 Dock 图标；音乐/邮件仍无实现，继续摘除 */
     st->dock_mask &= ~((1u << MA_MUSIC) | (1u << MA_MAIL));   /* 音乐/邮件已整体下线 */
     st->dock_mask &= ~(1u << MA_INSTALL);   /* 安装系统只在安装盘出现，由渲染层按真实载荷判断后加入 */
+    st->dock_mask |= (1u << MA_CL_OFFICE);  /* 71.0：星办公固定进 Dock，方便直接打开 */
     /* Finder 常驻：开机即运行（桌面是它的画布） */
     st->apps[MA_FINDER].running = 1;
     st->apps[MA_FINDER].pid = 100;

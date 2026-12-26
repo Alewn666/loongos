@@ -270,7 +270,7 @@ def test_classic():
         q.click(49, 579)                    # 收起，后续 open_classic_by_menu 重新展开
         time.sleep(0.25)
         aids = [aid for typ, aid in items if typ == 0]
-        check("开始菜单共 19 项（13 原生 + 4 托管 + 关机/重启）", n == 19, "n=%d" % n)
+        check("开始菜单共 20 项（13 原生 + 4 托管 + 星办公 + 关机/重启）", n == 20, "n=%d" % n)
         check("菜单含 4 个 macOS 应用(14..17)",
               all(a in aids for a in (14, 15, 16, 17)),
               "aids=%s" % aids)

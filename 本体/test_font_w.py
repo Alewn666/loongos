@@ -60,7 +60,7 @@ def parse_font():
 # ---------------- 2. 静态：源码里的中文必须全在字库里 ----------------
 def source_chars():
     txt = ""
-    for f in ("macdesktop.c", "macwm.c"):
+    for f in ("macdesktop.c", "macwm.h", "office.c"):
         s = open(os.path.join(ROOT, f), encoding="utf-8").read()
         s = re.sub(r"/\*.*?\*/", "", s, flags=re.S)
         s = re.sub(r"//[^\n]*", "", s)

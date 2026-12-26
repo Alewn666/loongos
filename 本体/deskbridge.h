@@ -33,6 +33,7 @@ enum {
     A_MAC_SAFARI,            /* 15 Safari 浏览器 */
     A_MAC_NOTES,             /* 16 备忘录 */
     A_MAC_PHOTOS,            /* 17 图片 */
+    A_OFFICE,                /* 18 星办公：文字/表格/演示三件套（office.c） */
     NAPP
 };
 

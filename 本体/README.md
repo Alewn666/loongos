@@ -22,6 +22,7 @@
 | Safari 浏览器 | `browser.c` / `browser.h` / `macdesktop.c` / `net.c` | macOS 桌面的 Safari 已是**可用水准的轻量 Web 浏览器**：HTTP/1.0 GET + DNS + 302 重定向 + Content-Type 判定、轻量 HTML 渲染、超链接点击/悬停状态栏、历史后退/前进、方向键滚动、本地文件与目录列表；**下载**：工具栏按钮 / Ctrl+S 下载当前页，二进制链接点击自动下载，`/home/downloads` 面板可查看/打开下载文件，命令行 `wget <url> [路径]`，流式写盘单文件上限 512KB；不支持 HTTPS/JS/CSS/表单/Cookie，单页上限 64KB |
 | 图形桌面 | `gfx.c` / `gfx.h` / `gfx_draw_h` / `desktop.c` | 裁剪 / 命中 / z 序 / 脏矩形纯函数层 + **注册表驱动 App 框架**（多窗口 / 单实例 / 级联开窗 / 拖标题栏 / 点 × 关闭 / **窗口最小化（标题栏按钮收起，任务栏点击恢复或切换）** / **窗口缩放（拖右下角手柄，第四十九轮）** / 任务栏均分切换）；**开始按钮 = 真正 App 启动器**（点开列出 11 个 App + 关机/重启，点应用即开窗）；内置 **终端 / 安装系统 / 系统信息 / 图形演示 / 操作说明 / 计算器 / 系统监视器 / 设置 / 关于 / 文件管理器 / 文本编辑器**，安装系统向导（二次确认，10 秒超时自动撤销） |
 | 桌面手感 P3 | `desktop.c` / `kernel.c` / `gfxterm.c` / `gfx_draw.h` | 去掉主循环 `wfi`（改连续轮询 + 硬件计数器 60fps 帧节流），键鼠输入不再排队等 100ms 拍子；按钮**边沿事件队列**保证极短快速点击 / 短拖拽不丢；**白色闪烁插入光标**（打字后常亮 500ms，之后 500ms 亮/灭） |
+| 星办公（LoongOffice） | `office.c` / `office.h` / `desktop.c` / `macdesktop.c` / `fs.c` / `font_cjk.h` | 类 Office/WPS 的**三件套骨架**：一个窗口内「文字 / 表格 / 演示」三标签。Writer 多行 UTF-8 文本编辑与文件存取（`/home/office_writer.txt`）；Sheet 6×8 网格 + 公式栏（整数四则/括号/单元格引用/`SUM` 区间、循环与除零保护）+ CSV 存取（`/home/office_sheet.csv`）；Slides 3 页演示 + 缩略图 + 16:9 画布 + 全屏放映。macOS Dock 常驻、经典桌面开始菜单双入口 |
 | 鼠标校准 | `kernel.c` / `desktop.c` | VNC 客户端送坐标带固定偏移时，`开始菜单 → 鼠标校准` 点靶心自动补偿；`mousecal` 命令查询/手设/清零，偏移存 `/etc/mousecal`，装盘重启仍生效 |
 | 图形终端 | `gfxterm.c` | 窗口内可跑**全部** shell 命令（含 `install yes`）；`uart_putc` 输出捕获进 12KB 历史缓冲，中英混排、UTF-8 输入、退格、滚轮翻页、白色闪烁光标 |
 | 文件进出通道 | `b64.h` / `kernel.c` / `test_b64_io.py` | `b64out <路径>` 把文件编成 76 字符折行的 base64 纯文本（复制即可带出系统），`b64in <路径>` 逐行粘贴还原成文件；任意字节 / UTF-8 中文均可往返。**第四十八轮起不再有 4KB 上限**——流式写盘，容量由文件系统决定（≈2MB）；带 `BEGIN/END` 帧标记校验总字节数，失败时目标文件原封不动；输入溢出检测、非法输入拒绝 |
@@ -507,3 +508,62 @@ Safari 浏览器与 `wget` 下载全面支持 `https://host[:port]/path`（默�
 判据：`test_browser.py` **53/53 通过**（原 46 项 + 7 项 HTTPS：自签 CA 加密首页握手与证书验证、相对链接点击沿用 TLS、302 重定向、Host 头带端口、二进制下载、未信任 CA 严格拒绝报 `err=7`、注入测试根证书）；`sh check.sh -l 0` PASS；`test_behavior.py --compare golden_behavior.txt` 逐字一致；`test_boot_desktop.py` 3/3、`test_desktop_u.py` 25/25、`test_resolution.py` 11/11、`test_desktop_apps.py` 22/22、`test_mousecal.py`、`test_framebuffer.py`、`test_iso_boot.py` 12/12 全过；内核上界余量 **20.0 KB（20,480 B）充裕 OK**。
 
 边界：仅 **TLS 1.2**（不含 TLS 1.3 / 0-RTT）；不检查证书有效期与撤销列表（内核未启用 `MBEDTLS_HAVE_TIME`）；网络收发仍在 UI 线程同步阻塞；未加 virtio-rng 时熵源强度有限，仅适合教学/测试；最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（28,125,184 字节，MD5 `0a0f9247740da00e6184ca5c93a2366a`）。
+
+## 内核空间预算整理：`fs_disk` 迁堆，上界余量 20 KB → 1000 KB（2026-12-26）
+
+内核已有 8 MB 堆（`mm.c` 的 `kmalloc/kzalloc/kfree`），但文件系统的 1 MB 内存盘仍以
+`static u8 fs_disk[1MB]` 常驻 `.bss`，把上界余量压到偏紧的 20.0 KB。本轮只改分配位置、
+不改任何文件系统语义：
+
+| 项 | 改动前 | 改动后 |
+| --- | --- | --- |
+| `fs_disk` | 内核构建也放 `.bss` 静态数组 | 内核构建 `#if defined(__aarch64__)` 改 `kzalloc(FS_DISK_BYTES)`，`fs_init()` 首次申请（失败直接返回）；宿主单测仍用静态数组 |
+| `.bss`（含 32 KB 内核栈） | 约 1.50 MB | **501,664 B** |
+| `kernel_upper` | `0x402fb000` | `0x40206000` |
+| 上界余量 | **20.0 KB（20,480 B）偏紧** | **1000.0 KB（1,024,000 B）充裕 OK** |
+
+`fs_init()` 先 `fs_cache_reset()`，堆指针为空才申请，成功后清零再 `fs_format_now()`；
+`fs_disk` 的所有访问都走同一指针，内核与宿主单测共用同一份读写/格式化/持久化代码。
+
+判据：`sh check.sh -l 0` PASS（预算守卫越界/段归属/未登记源文件全过）；`test_stage4_fs.py`
+**28/28**；`test_behavior.py --compare golden_behavior.txt` 启动日志 + 29 条命令输出**逐字一致**。
+
+## 星办公（LoongOffice）三件套骨架（2026-12-26）
+
+在 macOS 桌面 Dock 常驻「星办公」、经典桌面开始菜单也可打开（`A_OFFICE`，窗口 640×440 专属几何）。
+实现为单窗口三标签：顶栏 30px（`文字 / 表格 / 演示`）+ 工具栏（`新建 / 打开 / 保存`）+ 内容区。
+
+| 模块 | 实现与能力 |
+|---|---|
+| Writer（文字） | 8 KB 文档缓冲（`kzalloc`，默认载入的中文示例文档）；按像素宽度 UTF-8 安全折行绘制、末端光标块、滚轮上翻；退格按码点边界删除、回车换行、ASCII 可打印字符追加；`Ctrl+S` 保存 / `Ctrl+O` 打开 `/home/office_writer.txt`，`Ctrl+C`/`Ctrl+V` 走系统剪贴板；`新建` 清空当前文档 |
+| Sheet（表格） | 6 列 × 8 行网格（A–F / 1–8）+ 单元格编辑角标 + 公式栏；点击选中、再点或点公式栏进入编辑，回车提交并下移一行、Esc 取消；递归下降求值支持整数 `+ - * /`、括号、单元格引用（如 `A1`）、`SUM(区间)`（如 `=SUM(A1:A3)`）；`depth>6` 防循环引用、除零/非法公式显示「错误」；预置演示数据 `A1=12,A2=8,A3=4,A4==SUM(A1:A3)`、`B1=2,B2=3,B3=4,B4==SUM(B1:B3)`、`C1==A4+B4` 联动；`保存/打开` 读写 `/home/office_sheet.csv` |
+| Slides（演示） | 3 页固定中文幻灯片（「星办公」「三件套」「下一步」）+ 左侧缩略图列 + 16:9 等比画布；`上一页 / 下一页 / 放映` 按钮，滚轮与空格翻页；放映模式深色底（`0x0F172A`）+ 白卡片 + 大号点阵字（按整数倍放大 `fb_query_glyph` 字形）+ 页码，右上角「退出」按钮或点击画面翻页 |
+
+工程接入：`office.c/office.h` 登记进 `KERN_SRCS`；`deskbridge.h` 枚举末尾追加 `A_OFFICE`
+（`NAPP` 随之增加，开始菜单 20 项）；`macwm.h` / `rust/macwm.rs` / `rust/baseline/macwm.c`
+追加 `MA_CL_OFFICE`（`MA_N=21`，`mac_defs` 末尾登记 640×440 并加入默认 `dock_mask` bit20）；
+`macdesktop.c` 图标/配色与 `mac2classic` 映射；`desktop.c` 修正 `hostmac` 判定范围并给
+`A_OFFICE` 独立 640×440 开窗几何。字库经 `tools/gen_font.py` 重生成至 **1247 字形**（新增
+「将星英衡辨迁颗骨」8 字，`U+2922` 字体无字形未使用）。诊断符号 `g_office_tab/wlen/sr/sc/sedit/slide/playing`
+等仅供测试读取，不进 `help`/菜单。
+
+判据：`test_office.py` **38/38 通过**（macOS 侧按 Dock 掩码动态定位图标打开 → 三标签切换 → Writer
+输入/新建/打开/保存 → Sheet 演示值/编辑联动/CSV 往返 → Slides 翻页/放映/退出，并校验真实像素与内核状态；
+经典桌面侧开始菜单打开、640×440 专属尺寸、切表格、输入与顶栏像素；全程双桌面外壳互不误判）。
+新增 `test_office.py` 进 `check.sh` L2 清单；相关回归 `test_drag_close_open.py` **37/37**
+（同步修正测试内 16 位 dock 掩码与旧 Dock 布局公式、焦点/激活偏移改 `offsetof` 现算）、
+`test_desktop_bridge.py` 26/26、`test_desktop_u.py` 25/25、`test_macdesktop.py` 10/10、
+`test_desktop_apps.py` 22/22、`test_desktop_newapps.py` 20/20、`test_desk_extra.py` 25/25、
+`test_desktop_interact.py` 10/10、`test_font_w.py` 13/13、`test_boot_desktop.py` 3/3、
+`test_resolution.py` 11/11、`test_browser.py` 53/53、`test_iso_boot.py` 12/12 全过；
+`sh check.sh -l 0` PASS；行为基线逐字一致；`test_framebuffer.py`、`test_kbd_desktop_w.py`、
+`test_mousecal.py` 通过。已知历史遗留：`test_desktop_v.py` 依赖已下线的 `g_music_sel` 等符号，
+早于本轮即无法运行（与本次改动无关）。
+
+边界：仍无拼音/中文输入法，键盘输入只支持 ASCII（中文只见于预置示例/界面文案）；字库仅收录当前
+界面与文案用到的 1247 个字形，新增中文文案必须重跑 `tools/gen_font.py`；不兼容/不读写
+`.doc/.docx/.xls/.xlsx/.ppt/.pptx`；Writer 上限 8 KB，Sheet 仅 6×8 格且单元格文本 64 B、
+CSV 缓冲 4 KB（简单逗号换行拼接，不处理引号/逗号转义），Slides 固定 3 页且无导出；公式仅整数
+四则与 `SUM` 区间（无小数/百分比/格式/更多函数）；无撤销重做、富文本、插图与多文档管理；macOS
+桌面下放映模式按 Esc 会被 Safari 转义序列状态机先行消费，需点右上角「退出」按钮（经典桌面 Esc 可退）。
+最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（27,123,712 字节，MD5 `3fd4d0df5ce8b2ba368c32df5086969a`）。

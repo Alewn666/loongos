@@ -30,6 +30,7 @@
 #include "deskbridge.h" /* 69.0-desk：双桌面应用互通桥（编号 + 对端宿主接口） */
 #include "macwm.h"      /* MA_*：经典桌面宿主里托管的 macOS 应用编号 */
 #include "deskextra.h"  /* 70.0-desk2：共享剪贴板 / 统一通知中心 / 窗口吸附 */
+#include "office.h"     /* 71.0：星办公三件套（A_OFFICE） */
 /* P4 桌面拓展：日历 App 读 PL031 墙钟。先立守卫，避免 rtc.h 的 typedef 与本文件重复定义。 */
 #define LOONGOS_RTC_TYPES
 #include "rtc.h"
@@ -361,12 +362,20 @@ static int open_app(int app_id)
             if (G_win[i].z < G_win[slot].z) slot = i;
     }
     int big = (app_id == A_TERM);
-    int hostmac = (app_id >= A_MAC_FINDER);
+    int hostmac = (app_id >= A_MAC_FINDER && app_id <= A_MAC_PHOTOS);
     struct gfx_rect r;
     if (hostmac) {
         /* 69.0-desk：托管的 macOS 应用按它自己的窗口比例开（560x380 居中），
            内容区布局（Finder 侧栏 / Safari 地址栏 / 备忘录列表）才不挤。 */
         r = (struct gfx_rect){(gfx_width() - 560) / 2, TOPBAR_H + 24, 560, 380};
+    } else if (app_id == A_OFFICE) {
+        /* 71.0：星办公套件要摆下三标签 + 工具栏 + 网格/画布，给大一档窗口 */
+        int w = gfx_width() - 160, h = gfx_height() - 160;
+        if (w > 640) w = 640;
+        if (h > 440) h = 440;
+        if (w < 380) w = 380;
+        if (h < 300) h = 300;
+        r = (struct gfx_rect){(gfx_width() - w) / 2, TOPBAR_H + 10, w, h};
     } else {
         r = (struct gfx_rect){40 + (G_open_seq % 6) * 26,
                               TOPBAR_H + 6 + (G_open_seq % 5) * 24,
@@ -1636,6 +1645,7 @@ static const struct gapp G_app_defs[NAPP] = {
     [A_MAC_SAFARI] = {"Safari",   C_TEAL,   1, mapp_init, mapp_draw, mapp_press, mapp_key, mapp_scroll},
     [A_MAC_NOTES]  = {"备忘录",   C_ORANGE, 1, mapp_init, mapp_draw, mapp_press, mapp_key, mapp_scroll},
     [A_MAC_PHOTOS] = {"图片",     C_VIOLET, 1, mapp_init, mapp_draw, mapp_press, mapp_key, mapp_scroll},
+    [A_OFFICE]     = {"星办公",   C_BLUE,   1, office_init, office_draw, office_press, office_key, office_scroll},
 };
 static void apps_register(void)
 {

@@ -83,7 +83,7 @@ class Q:
 
 def build_offsets():
     src = '#include "macwm.h"\n#include <stdio.h>\n#include <stddef.h>\n'
-    src += 'int main(){printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu",'
+    src += 'int main(){printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu %zu %zu",'
     src += 'offsetof(struct mac_state,wins),'
     src += 'offsetof(struct mac_state,wins[0].used),'
     src += 'offsetof(struct mac_state,wins[0].state),'
@@ -92,21 +92,25 @@ def build_offsets():
     src += 'offsetof(struct mac_state,wins[0].b.w),'
     src += 'offsetof(struct mac_state,wins[0].b.h),'
     src += 'offsetof(struct mac_state,dock_mask),'
+    src += 'offsetof(struct mac_state,active_app),'
+    src += 'offsetof(struct mac_state,focused_win),'
     src += 'sizeof(struct mac_win));return 0;}\n'
     open("/tmp/off_x.c", "w").write(src)
     subprocess.check_call(["cc", "-I", ROOT, "/tmp/off_x.c", "-o", "/tmp/off_x"])
     return [int(x) for x in subprocess.check_output(["/tmp/off_x"]).decode().split()]
 
 A_GMS = sym("g_ms")
-WINS_OFF, USED_OFF, ST_OFF, BX_OFF, BY_OFF, BW_OFF, BH_OFF, DOCKMASK_OFF, WINSZ = build_offsets()
+(WINS_OFF, USED_OFF, ST_OFF, BX_OFF, BY_OFF, BW_OFF, BH_OFF,
+ DOCKMASK_OFF, ACT_OFF, FOC_OFF, WINSZ) = build_offsets()
 A_DRAG = sym("g_drag_win")
 A_PBTN = sym("g_press_btn")
 A_PWIN = sym("g_press_win")
 A_ANIM = sym("g_anim_win")
 A_ANIMT = sym("g_anim_t")
 A_MINW = sym("g_min_win")
-A_FOC = A_GMS + 408
-A_ACT = A_GMS + 406
+# 字段偏移一律由 offsetof 现算，避免结构体扩容（如 MA_N 追加 App）后硬编码失准
+A_FOC = A_GMS + FOC_OFF
+A_ACT = A_GMS + ACT_OFF
 
 cmd = ["qemu-system-aarch64","-machine","virt,gic-version=2","-cpu","cortex-a57","-m","256","-smp","1",
        "-kernel",KERNEL,"-display","none","-serial","unix:%s,server=on,wait=off" % SER,
@@ -133,8 +137,8 @@ try:
     def zof(wi):
         return q.r32(A_GMS + WINS_OFF + wi*WINSZ + 21) & 0xFF
     def dock_mask():
-        # dock_mask 是 unsigned short，位于 struct mac_state 内
-        return q.r32(A_GMS + DOCKMASK_OFF) & 0xFFFF
+        # dock_mask 是 unsigned int（MA_N 超过 16，71.0 起含 MA_CL_OFFICE bit20）
+        return q.r32(A_GMS + DOCKMASK_OFF) & 0xFFFFFFFF
 
     def dock_mnc():
         # 最小化窗口数：每个都会在 Dock 里多占一个缩略图位
@@ -145,14 +149,14 @@ try:
         return c
 
     def dock_n():
-        # 与 dock_x0() 同源：App + 缩略图 + 废纸篓
-        return bin(dock_mask()).count("1") + dock_mnc() + 1
+        # 与 dock_x0() 同源：App + 缩略图（废纸篓已移除）
+        return bin(dock_mask()).count("1") + dock_mnc()
 
     def dock_icon_x(app):
         # 与 dock_x0()/dock_items() 同源：DOCK_ICON=40, DOCK_GAP=5，图标总宽 45
         dm = dock_mask()
         n = dock_n()
-        total = n * 45 - 5 + 16
+        total = n * 45 - 5
         x0 = max(4, (W - total) // 2)
         ordinal = sum(1 for a in range(app) if dm & (1 << a))
         return x0 + ordinal * 45 + 20
@@ -293,7 +297,7 @@ try:
     # Dock 右侧应出现缩略图（在废纸篓左侧 45px 处）
     check("最小化后 Dock 出现缩略图", len(wins_of(2)) == 1, "")
     dm0 = dock_mask(); nap = bin(dm0).count("1")
-    ttotal = (nap + 2) * 45 - 5 + 16          # App + 1 个缩略图 + 废纸篓
+    ttotal = (nap + 1) * 45 - 5              # App + 1 个缩略图（无废纸篓）
     tx0 = max(4, (W - ttotal) // 2)
     thumb_x = tx0 + nap * 45 + 20             # 缩略图排在所有 App 之后
     q.click(thumb_x, 568, 0.55)   # 缩略图紧跟 10 个 App 图标
