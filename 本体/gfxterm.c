@@ -44,6 +44,7 @@ static int  G_dirty;                  /* P3.3: 0 无 / 1 仅输入行 / 2 整窗
 static int  G_scroll;                 /* 向上翻了多少行（0 = 贴底） */
 static char G_line[GT_LINE];
 static int  G_llen;
+static int  G_cur;                    /* 输入行插入点（UTF-8 边界） */
 
 /* ---- P3.3 白色闪烁插入光标（Linux / Windows 终端节奏）----------------------
  * 打字时光标常亮；停手 500ms 后开始 500ms 亮 / 500ms 灭地闪。
@@ -109,7 +110,7 @@ void gfxterm_live(int on) { G_live = on ? 1 : 0; }
 void gfxterm_init(void)
 {
     G_len = 0; G_scroll = 0;
-    G_llen = 0; G_line[0] = 0;
+    G_llen = 0; G_cur = 0; G_line[0] = 0;
     G_on = 1;
     G_blink_on = 1; G_key_kick = 1; G_inrect_valid = 0;
     gt_mark_all();
@@ -120,7 +121,7 @@ void gfxterm_init(void)
 void gfxterm_clear(void)
 {
     G_len = 0; G_scroll = 0;
-    G_llen = 0; G_line[0] = 0;
+    G_llen = 0; G_cur = 0; G_line[0] = 0;
     gt_mark_all();
 }
 
@@ -187,92 +188,155 @@ void gfxterm_exec(const char *line)
     gt_mark_all();
 }
 
-/* ---- 输入行编辑 ---- */
-void gfxterm_key(char c)
-{
-    unsigned char uc = (unsigned char)c;
-    static int esc_state = 0;      /* ESC [ A/B：历史上下条 */
-    static int hist_i = -1;
+/* ---- 输入行编辑（消费 kernel.c 的语义按键事件）----
+ * 带插入点的真行编辑：←/→、Home/End、Delete 前向删、↑/↓/PgUp/PgDn 历史、
+ * Ctrl+A/E/U/K/W 行编辑、Ctrl+C/Esc 放弃当前行。ESC 序列已由 kbd_ev_next()
+ * 解析成事件，这里不会再看到未处理的转义字节。 */
+static int  gt_hist_i = -1;
 
-    /* P3.3「正在输入」：任何按键都让光标立刻回到常亮，并从这一刻重新计时。
-       不等下一个空闲帧，避免打字时看到光标忽明忽暗。 */
+static int gt_prev_cp(int pos)
+{
+    if (pos <= 0) return 0;
+    int n = 1;
+    while (n < 4 && n < pos && ((unsigned char)G_line[pos - n] & 0xC0) == 0x80) n++;
+    return pos - n;
+}
+static int gt_next_cp(int pos)
+{
+    if (pos >= G_llen) return G_llen;
+    int n = 1;
+    while (n < 4 && pos + n < G_llen &&
+           ((unsigned char)G_line[pos + n] & 0xC0) == 0x80) n++;
+    return pos + n;
+}
+static void gt_insert(const char *s, int n)
+{
+    if (n <= 0 || G_cur < 0) return;
+    if (G_cur > G_llen) G_cur = G_llen;
+    if (G_llen + n > GT_LINE - 1) n = GT_LINE - 1 - G_llen;
+    if (n <= 0) return;
+    for (int i = G_llen; i >= G_cur; i--) G_line[i + n] = G_line[i];
+    for (int i = 0; i < n; i++) G_line[G_cur + i] = s[i];
+    G_llen += n; G_cur += n;
+}
+static void gt_delete(int from, int to)
+{
+    if (from < 0) from = 0;
+    if (to > G_llen) to = G_llen;
+    if (to <= from) return;
+    int n = to - from;
+    for (int i = to; i <= G_llen; i++) G_line[i - n] = G_line[i];
+    G_llen -= n;
+    if (G_cur > to) G_cur -= n;
+    else if (G_cur > from) G_cur = from;
+}
+static void gt_set_line(const char *s)
+{
+    int n = 0;
+    while (s[n] && n < GT_LINE - 1) { G_line[n] = s[n]; n++; }
+    G_line[n] = 0; G_llen = n; G_cur = n;
+}
+static void gt_hist_recall(int up)
+{
+    G_line[G_llen] = 0;
+    char tmp[GT_LINE];
+    int changed = up
+        ? shell_hist_prev(G_line, tmp, sizeof tmp, &gt_hist_i)
+        : shell_hist_next(G_line, tmp, sizeof tmp, &gt_hist_i);
+    if (changed) gt_set_line(tmp);
+}
+static void gt_cancel_line(void)
+{
+    G_llen = 0; G_line[0] = 0; G_cur = 0; gt_hist_i = -1;
+    gt_mark_input();
+}
+static void gt_submit(void)
+{
+    G_line[G_llen] = 0;
+    int n = G_llen;
+    G_llen = 0; G_cur = 0;
+    if (n) {
+        shell_hist_push(G_line);
+        gfxterm_exec(G_line);
+    } else {
+        gfxterm_putc('\n'); gt_mark_input();
+    }
+    gt_hist_i = -1;
+    G_line[0] = 0;
+}
+static void gt_complete(void)
+{
+    G_line[G_llen] = 0;
+    char out[GT_LINE];
+    int n = shell_complete(G_line, out, sizeof out);
+    if (n == 1) gt_set_line(out);
+    gt_mark_input();
+}
+static void gt_char(int ch)
+{
+    unsigned char uc = (unsigned char)ch;
+    if (ch == 1)  { G_cur = 0; gt_mark_input(); return; }       /* Ctrl+A 行首 */
+    if (ch == 5)  { G_cur = G_llen; gt_mark_input(); return; }  /* Ctrl+E 行尾 */
+    if (ch == 11) { if (G_cur < G_llen) gt_delete(G_cur, G_llen); gt_mark_input(); return; } /* Ctrl+K */
+    if (ch == 21) { if (G_cur > 0) gt_delete(0, G_cur); gt_mark_input(); return; }           /* Ctrl+U */
+    if (ch == 23) {                                             /* Ctrl+W 删前一个词 */
+        int e = G_cur, s = e;
+        while (s > 0 && G_line[s - 1] == ' ') s--;
+        while (s > 0 && G_line[s - 1] != ' ') s--;
+        if (s < e) gt_delete(s, e);
+        gt_mark_input();
+        return;
+    }
+    if (ch == 3) { gt_cancel_line(); return; }                  /* Ctrl+C 放弃当前行 */
+    if ((uc >= 32 && uc < 127) || uc >= 0x80) {
+        char c2 = (char)uc;
+        gt_insert(&c2, 1);
+        gt_mark_input();
+    }
+}
+
+void gfxterm_key_ev(const struct kbd_ev *ev)
+{
+    if (!ev) return;
+    /* P3.3「正在输入」：任何按键都让光标立刻回到常亮，并从这一刻重新计时。 */
     G_key_kick = 1;
     if (!G_blink_on) G_blink_on = 1;
     gt_mark_input();
 
-    if (esc_state == 2) {
-        esc_state = 0;
-        if (c == 'A' || c == 'B') {
-            G_line[G_llen] = 0;
-            char tmp[GT_LINE];
-            int changed = (c == 'A')
-                ? shell_hist_prev(G_line, tmp, sizeof tmp, &hist_i)
-                : shell_hist_next(G_line, tmp, sizeof tmp, &hist_i);
-            if (changed) {
-                int n = 0;
-                while (tmp[n] && n < GT_LINE - 1) { G_line[n] = tmp[n]; n++; }
-                G_line[n] = 0; G_llen = n;
-            }
-            gt_mark_input();
-        }
-        return;
-    }
-    if (esc_state == 1) {
-        esc_state = 0;
-        if (c == '[') { esc_state = 2; return; }
-        /* 非 CSI 后续字节：说明前一个 ESC 是单独按下 → 取消当前输入，
-           再把本次字符当普通输入继续处理（不能在收到 ESC 当刻就清，
-           否则方向键 ESC [ A/B 的 ESC 会把已输入的行清空）。 */
-        G_llen = 0; G_line[0] = 0; hist_i = -1;
+    switch (ev->code) {
+    case KEV_CHAR: gt_char(ev->ch); break;
+    case KEV_ESC: gt_cancel_line(); break;
+    case KEV_ENTER: gt_submit(); break;
+    case KEV_BACKSPACE:
+        if (G_cur > 0) gt_delete(gt_prev_cp(G_cur), G_cur);
         gt_mark_input();
-        if (c == 27) { esc_state = 1; return; }
+        break;
+    case KEV_TAB: gt_complete(); break;
+    case KEV_LEFT: G_cur = gt_prev_cp(G_cur); gt_mark_input(); break;
+    case KEV_RIGHT: G_cur = gt_next_cp(G_cur); gt_mark_input(); break;
+    case KEV_HOME: G_cur = 0; gt_mark_input(); break;
+    case KEV_END: G_cur = G_llen; gt_mark_input(); break;
+    case KEV_DELETE:
+        if (G_cur < G_llen) { gt_delete(G_cur, gt_next_cp(G_cur)); gt_mark_input(); }
+        break;
+    case KEV_UP: case KEV_PGUP: gt_hist_recall(1); gt_mark_input(); break;
+    case KEV_DOWN: case KEV_PGDN: gt_hist_recall(0); gt_mark_input(); break;
+    default: break;
     }
-    if (c == 27) { esc_state = 1; return; }
+}
 
-    if (c == '\r' || c == '\n') {
-        G_line[G_llen] = 0;
-        int n = G_llen;
-        G_llen = 0;
-        if (n) {
-            shell_hist_push(G_line);
-            gfxterm_exec(G_line);
-        }
-        else   { gfxterm_putc('\n'); gt_mark_input(); }
-        hist_i = -1;
-        G_line[0] = 0;
-        return;
-    }
-    if (c == '\t') {
-        G_line[G_llen] = 0;
-        char out[GT_LINE];
-        int n = shell_complete(G_line, out, sizeof out);
-        if (n == 1) {
-            int j = 0;
-            while (out[j] && j < GT_LINE - 1) { G_line[j] = out[j]; j++; }
-            G_line[j] = 0; G_llen = j;
-        }
-        gt_mark_input();
-        return;
-    }
-    if (c == '\b' || c == 127) {
-        if (G_llen > 0) {
-            /* UTF-8 按「字符」退格：末尾续字节一路回退到起始字节 */
-            int n = 1;
-            while (n < 4 && n < G_llen &&
-                   ((unsigned char)G_line[G_llen - n] & 0xC0) == 0x80) n++;
-            G_llen -= n;
-        }
-        G_line[G_llen] = 0;
-        gt_mark_input();
-        return;
-    }
-    if ((uc >= 32 && uc < 127) || uc >= 0x80) {
-        if (G_llen < GT_LINE - 1) {
-            G_line[G_llen++] = c;
-            G_line[G_llen] = 0;
-            gt_mark_input();
-        }
-    }
+/* 兼容单字节调用（无 CSI 语义；桌面主循环走 gfxterm_key_ev） */
+void gfxterm_key(char c)
+{
+    struct kbd_ev ev;
+    unsigned char uc = (unsigned char)c;
+    ev.mods = 0; ev.ch = 0;
+    if (uc == 27) ev.code = KEV_ESC;
+    else if (uc == '\n' || uc == '\r') ev.code = KEV_ENTER;
+    else if (uc == 8 || uc == 127) ev.code = KEV_BACKSPACE;
+    else if (uc == '\t') ev.code = KEV_TAB;
+    else { ev.code = KEV_CHAR; ev.ch = uc; }
+    gfxterm_key_ev(&ev);
 }
 
 /* ---- 绘制 ---- */
@@ -321,8 +385,16 @@ void gfxterm_draw(struct gfx_rect r, int focused)
     gfx_fill((struct gfx_rect){r.x, iy, r.w, 1}, GFX_RGB(40, 62, 92));
     gfx_text(r.x + 6, iy + 2, "> ", C_PROMPT, C_TRANSP);
     int tx = r.x + 6 + gfx_text_w("> ");
-    gfx_text(tx, iy + 2, G_line, C_TEXT, C_TRANSP);
-    int cx = tx + gfx_text_w(G_line);
+    /* 插入点把输入行切成前后两段：光标块占一个 8px 字符格 */
+    char pre[GT_LINE], post[GT_LINE];
+    int pn = G_cur; if (pn > G_llen) pn = G_llen;
+    for (int i = 0; i < pn; i++) pre[i] = G_line[i];
+    pre[pn] = 0;
+    gfx_text(tx, iy + 2, pre, C_TEXT, C_TRANSP);
+    int cx = tx + gfx_text_w(pre);
+    int sn = G_llen - pn;
+    for (int i = 0; i < sn; i++) post[i] = G_line[pn + i];
+    post[sn] = 0;
 
     /* P3.3 白色闪烁插入光标：只画在获得焦点的终端里，避免多个窗口都亮着。
        灭态画成输入行底色（等于擦掉），不再是旧的青绿/灰色实心方块。 */
@@ -330,6 +402,8 @@ void gfxterm_draw(struct gfx_rect r, int focused)
         gfx_draw_caret(cx, iy + 2, G_blink_on, C_WHITE, C_INPUTBG);
     else
         gfx_fill((struct gfx_rect){cx, iy + 2, 8, 16}, C_INPUTBG);
+    if (sn > 0)
+        gfx_text(cx + 8, iy + 2, post, C_TEXT, C_TRANSP);
 
     /* 翻页提示 */
     if (G_scroll > 0)
@@ -342,9 +416,9 @@ const char *gfxterm_line(void) { return G_line; }
 void gfxterm_paste(const char *s)
 {
     if (!s) return;
-    for (int i = 0; s[i] && G_llen < GT_LINE - 1; i++)
-        G_line[G_llen++] = s[i];
-    G_line[G_llen] = 0;
+    int n = 0;
+    while (s[n]) n++;
+    gt_insert(s, n);              /* 在插入点后插入，超长自动截断 */
     G_key_kick = 1;
     gt_mark_input();
 }

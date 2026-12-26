@@ -165,66 +165,6 @@ static void vin_notify(struct vin_dev *d)
         wr32(d->base + VM_QUEUE_NOTIFY, 0);
 }
 
-/* Linux keycode → ASCII（仅常用键；方向键留给桌面快捷键，暂不注入） */
-static char vin_key_ascii(int code, int shift)
-{
-    switch (code) {
-    case 1: return 27;
-    case 2: return shift ? '!' : '1';
-    case 3: return shift ? '@' : '2';
-    case 4: return shift ? '#' : '3';
-    case 5: return shift ? '$' : '4';
-    case 6: return shift ? '%' : '5';
-    case 7: return shift ? '^' : '6';
-    case 8: return shift ? '&' : '7';
-    case 9: return shift ? '*' : '8';
-    case 10: return shift ? '(' : '9';
-    case 11: return shift ? ')' : '0';
-    case 12: return shift ? '_' : '-';
-    case 13: return shift ? '+' : '=';
-    case 14: return 127;
-    case 15: return '\t';
-    case 16: return shift ? 'Q' : 'q';
-    case 17: return shift ? 'W' : 'w';
-    case 18: return shift ? 'E' : 'e';
-    case 19: return shift ? 'R' : 'r';
-    case 20: return shift ? 'T' : 't';
-    case 21: return shift ? 'Y' : 'y';
-    case 22: return shift ? 'U' : 'u';
-    case 23: return shift ? 'I' : 'i';
-    case 24: return shift ? 'O' : 'o';
-    case 25: return shift ? 'P' : 'p';
-    case 26: return shift ? '{' : '[';
-    case 27: return shift ? '}' : ']';
-    case 28: return '\n';
-    case 30: return shift ? 'A' : 'a';
-    case 31: return shift ? 'S' : 's';
-    case 32: return shift ? 'D' : 'd';
-    case 33: return shift ? 'F' : 'f';
-    case 34: return shift ? 'G' : 'g';
-    case 35: return shift ? 'H' : 'h';
-    case 36: return shift ? 'J' : 'j';
-    case 37: return shift ? 'K' : 'k';
-    case 38: return shift ? 'L' : 'l';
-    case 39: return shift ? ':' : ';';
-    case 40: return shift ? '"' : '\'';
-    case 41: return shift ? '~' : '`';
-    case 43: return shift ? '|' : '\\';
-    case 44: return shift ? 'Z' : 'z';
-    case 45: return shift ? 'X' : 'x';
-    case 46: return shift ? 'C' : 'c';
-    case 47: return shift ? 'V' : 'v';
-    case 48: return shift ? 'B' : 'b';
-    case 49: return shift ? 'N' : 'n';
-    case 50: return shift ? 'M' : 'm';
-    case 51: return shift ? '<' : ',';
-    case 52: return shift ? '>' : '.';
-    case 53: return shift ? '?' : '/';
-    case 57: return ' ';
-    default: return 0;
-    }
-}
-
 static int vin_scale(u32 v, u32 lo, u32 hi)
 {
     if (hi <= lo) return 0;
@@ -260,12 +200,8 @@ static void vin_event(struct vin_dev *d, const struct vin_event *e)
             if (e->value) d->btn |= (u16)bit;
             else          d->btn &= (u16)~bit;
         } else if (d->is_kbd) {
-            if (e->code == 42 || e->code == 54) {           /* LEFTSHIFT / RIGHTSHIFT */
-                d->shift = e->value ? 1 : 0;
-            } else if (e->value == 1 || e->value == 2) {
-                char c = vin_key_ascii((int)e->code, d->shift);
-                if (c) kbd_feed(c);
-            }
+            /* 键码/修饰键/CapsLock/重复/方向键统一由 rust/keyboard.rs 处理 */
+            kbd_core_vin_key((int)e->code, (int)e->value);
         }
         return;
     }
@@ -614,6 +550,7 @@ int virtio_input_init(void)
     if (g_vin_inited) return g_vin_n ? 0 : -1;
     g_vin_inited = 1;
     g_vin_n = 0;
+    kbd_core_reset();
     pci_enum();
     /* PCI 输入设备（NAS/libvirt 常见）：逐个初始化，不能只取第一台 */
     for (int nth = 0; nth < VIN_MAX; nth++) {

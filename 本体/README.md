@@ -18,7 +18,7 @@
 | 启动与页表 | `boot.S` / `uefi_stub.c` / `linker.ld` / `BOOTAA64.EFI` | UEFI 引导 + 自研 PE stub；ISO El Torito 卷内 `\payload.img` 承载内核 |
 | 中断与调度 | `kernel.c` / `smp.c` | GICv2/v3 运行时探测（读 PIDR2）、10Hz tick、抢占式多任务；SMP 代码已具备但**默认关闭**（见「诚实的边界」） |
 | 显示 | `kernel.c` / `font8x16.h` / `font_cjk.h` / `gfx.c` | 8×16 英文 + 16×16 中文点阵；UEFI GOP **或** QEMU ramfb（裸 ELF 启动经 fw_cfg DMA 自建 800×600 显示底座）；**启动可配多分辨率**（`-fw_cfg name=opt/loongos.res,string=1280x720`，白名单预设最高 2560×1440，桌面/经典桌面自适应；默认仍 800×600）；渐变壁纸、顶栏、任务栏时钟、脏矩形重画 |
-| 输入 | `usb_kbd.c` | xHCI **多设备** HID：boot 键盘(8B) + 相对鼠标(4B) + 绝对平板(6B) 可同挂一个控制器；报告层识别 Ctrl+Shift+F1 |
+| 输入 | `rust/keyboard.rs` / `usb_kbd.c` / `virtio_input.c` / `kernel.c` | xHCI **多设备** HID：boot 键盘(8B) + 相对鼠标(4B) + 绝对平板(6B) 可同挂一个控制器；**键盘核心已 Rust 化**（统一 HID/virtio 键码、修饰/CapsLock/NumLock、小键盘、导航/功能键、自动重复 500ms/40ms、Ctrl+Shift+F1 退出 / F12 截图）；`kbd_ev_next` 语义按键事件层解析 ESC/CSI/SS3（串口 shell 仍走原字节流） |
 | Safari 浏览器 | `browser.c` / `browser.h` / `macdesktop.c` / `rust/net.rs` | macOS 桌面的 Safari 已是**可用水准的轻量 Web 浏览器**：HTTP/1.0 GET + DNS + 302 重定向 + Content-Type 判定、轻量 HTML 渲染、超链接点击/悬停状态栏、历史后退/前进、方向键滚动、本地文件与目录列表；**下载**：工具栏按钮 / Ctrl+S 下载当前页，二进制链接点击自动下载，`/home/downloads` 面板可查看/打开下载文件，命令行 `wget <url> [路径]`，流式写盘单文件上限 512KB；不支持 HTTPS/JS/CSS/表单/Cookie，单页上限 64KB |
 | 图形桌面 | `gfx.c` / `gfx.h` / `gfx_draw_h` / `desktop.c` | 裁剪 / 命中 / z 序 / 脏矩形纯函数层 + **注册表驱动 App 框架**（多窗口 / 单实例 / 级联开窗 / 拖标题栏 / 点 × 关闭 / **窗口最小化（标题栏按钮收起，任务栏点击恢复或切换）** / **窗口缩放（拖右下角手柄，第四十九轮）** / 任务栏均分切换）；**开始按钮 = 真正 App 启动器**（点开列出 11 个 App + 关机/重启，点应用即开窗）；内置 **终端 / 安装系统 / 系统信息 / 图形演示 / 操作说明 / 计算器 / 系统监视器 / 设置 / 关于 / 文件管理器 / 文本编辑器**，安装系统向导（二次确认，10 秒超时自动撤销） |
 | 桌面手感 P3 | `desktop.c` / `kernel.c` / `gfxterm.c` / `gfx_draw.h` | 去掉主循环 `wfi`（改连续轮询 + 硬件计数器 60fps 帧节流），键鼠输入不再排队等 100ms 拍子；按钮**边沿事件队列**保证极短快速点击 / 短拖拽不丢；**白色闪烁插入光标**（打字后常亮 500ms，之后 500ms 亮/灭） |
@@ -295,7 +295,7 @@ MIT — 见 [LICENSE](LICENSE)。本项目由 NAS 归档包整理后公开发布
 | `history` | `history` | 列出历史，带序号 |
 | `clear` | `clear` | 图形终端清屏（串口下无副作用） |
 | `echo` | `echo 文本` | 输出文本，便于脚本/管道验证 |
-| USB 方向键 | 键盘 `↑↓←→` | HID 报告层转成 `ESC [ A/B/C/D`，左右键暂不处理光标插入点 |
+| USB 方向键 | 键盘 `↑↓←→` | 62.0-ux 时为 `ESC [ A/B/C/D` 原始字节；**71.0-smp 键盘重写后**各输入框均为带插入点的真行编辑（方向/Home/End/Delete/Ctrl 行编辑生效，不再出现 `[D` 乱码），见「键盘输入子系统重写」 |
 
 判据：`test_shell_ux.py` 10/10；`test_behavior.py --compare golden_behavior.txt` 启动日志 + 29 条命令逐字一致；`test_framebuffer.py`、`test_boot_desktop.py`、`test_kbd_desktop_w.py` 全过。
 
@@ -703,3 +703,18 @@ mac 访达打开非关联文件仍用终端 `cat`。
 - **能真正改善观感的做法**（已验证可正常进桌面）：本机有图形界面时用 `-display gtk`（不走 VNC 的 30 ms 轮询）；远程用 SPICE（`-display none -spice port=5930,disable-ticketing=on` + remote-viewer）；宿主是 aarch64 且支持虚拟化时加 `-enable-kvm -cpu host`（历史实测全屏填充 x10 比 TCG 快约 50×）；x86 宿主跑 aarch64 只能 TCG，手机 Termux 同样无 KVM，属硬边界。
 
 完整实测数据、GPU 各路径可行性边界与后续路线图见 [GPU加速可行性评估_报告.md](GPU加速可行性评估_报告.md)。
+
+
+## 键盘输入子系统重写：语义按键事件层 + 各输入框真行编辑（2026-12-26）
+
+用户反馈「把关于键盘的重写吧，太难用了」。旧实现的根因：`usb_kbd.c` 与 `virtio_input.c` 各自把键码直接映射成字节塞进输入 FIFO，方向键 = `ESC [ A/B/C/D` 原始字节；所有输入框只会在末尾追加/退格，于是终端、备忘录、Safari 地址栏、聚焦搜索里按方向键会出现 `[D` 乱码，插入点无法移动，Home/End/Delete/Ctrl+A/E/U/K/W 全部无效；CapsLock、NumLock、小键盘、长按重复、F1–F12 也不完整。本轮整体重写为「Rust 键盘核心 → 语义按键事件 → 各输入框行编辑」三层：
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| Rust 键盘核心 | `rust/keyboard.rs`（675 行，新增） | 统一 USB HID boot 报告与 virtio-input 键盘事件：每设备按键表/修饰、CapsLock、NumLock（默认开）、小键盘（NumLock/Shift 切换数字/导航，`* - + /` 恒为运算符）、F1–F4（SS3）/F5–F12（CSI `~`）、方向/Home/End/Delete/Insert/PgUp/PgDn、带修饰方向键 `ESC[1;<m>X`、Ctrl+字母 → 控制字符；自动重复 **500ms 延迟 / 40ms 间隔**；热键 Ctrl+Shift+F1 退出桌面、F12 截图；同报告多键去重、双设备状态隔离；导出 `kbd_core_reset / kbd_core_hid_report / kbd_core_vin_key / kbd_core_tick` |
+| 语义按键事件层 | `kernel.c` `kbd_ev_next()` + `loongos.h` `enum KEV_*` / `struct kbd_ev` | 从原字节流解析 Esc / CSI / SS3 / `~` 序列为 `KEV_CHAR / ENTER / BACKSPACE / TAB / ESC / LEFT / RIGHT / UP / DOWN / HOME / END / DELETE / INSERT / PGUP / PGDN`（含 Shift/Alt/Ctrl 修饰位）；未知或私有 CSI 整段吞掉，不再漏字节；串口 shell 仍消费同一份原始字节流（行为基线逐字一致） |
+| 输入控件行编辑 | `gfxterm.c`、`macdesktop.c`、`desktop.c`、`office.c` | 终端：`G_cur` 插入点 + 前后段拆分绘制，←/→ 按 UTF-8 码点移动、Home/End/Delete、Ctrl+A/E/B/F/U/K/W、↑/↓/PgUp/PgDn 历史、Tab 补全、Esc 放弃行；备忘录：多行 UTF-8 插入点编辑（↑/↓ 上下行保列、Home/End、Delete、Ctrl+A/E/B/F/U/K/W、PgUp/PgDn 滚动、Tab 插空格、Enter 换行），光标按插入点折行绘制；Safari 地址栏：全选替换、←/→（Alt 按词）、Home/End、Delete、Ctrl+A/B/E/F/K/U/W、Esc 取消恢复原地址；聚焦搜索 Spotlight：插入点编辑 + 回车执行/Esc 关闭；经典文本编辑器：`ed_cur` 行编辑（←/→/Home/End/Delete、↑/↓ 跨行保列、Ctrl+A/E/B/F/K/U），并修复退格未补 `\0` 的缓冲区残留；星办公：`office_key_ev` 映射字符/Enter/Backspace/Tab/Esc，方向/Home/End/Delete/PgUp/PgDn 被吞掉不插转义字节；其它有 `key` 回调的经典 App 导航键同样吞掉；桌面热键仅对无输入焦点时的字符事件生效 |
+
+兼容与边界：旧单字节入口 `gfxterm_key / mac_host_key / classic_host_key / office_key` 保留为单字符事件包装；串口 shell 与启动日志零变化；**仍无中文输入法**（HID 只产 ASCII）；Insert 未绑定功能；编辑器/备忘录不支持选区，Alt+←/→ 按词移动仅 Safari 地址栏支持。
+
+守卫与判据：`test_keyboard_host.c` **52/52**（第 18 组宿主守卫，进 `rust/build_rust.sh` fail fast）；新 QEMU 双桌面脚本 `test_keyboard_ux.py` **114/114**（mac：Spotlight/备忘录/Safari 地址栏/托管终端/CapsLock/长按自动重复 whoami；经典：终端/文本编辑器/星办公/ Ctrl+Shift+F1 退出）；回归全过：`test_behavior.py --compare golden_behavior.txt` 逐字一致、`test_browser.py` 53/53、`test_office.py` 48/48、`test_macdesktop.py` 10/10、`test_desktop_apps.py` 29/29、`test_desktop_interact.py` 10/10、`test_desktop_newapps.py` 20/20、`test_desktop_bridge.py` 26/26、`test_desk_extra.py` 25/25、`test_desktop_u.py` 25/25、`test_kbd.py`、`test_kbd_desktop_w.py`、`test_touch.py` 5/5、`test_mousecal.py`、`test_perf_desktop.py`、`test_boot_desktop.py` 4/4、`test_iso_boot.py` 12/12。内核上界余量 **962,560 B（940.0 KB）充裕 OK**（较上轮少 12 KB，用于键盘状态与行编辑静态缓冲）。完整缺陷清单、迁移内容与文件改动见 [键盘输入重写_阶段报告.md](键盘输入重写_阶段报告.md)。

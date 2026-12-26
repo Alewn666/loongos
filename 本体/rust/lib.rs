@@ -64,3 +64,4 @@ pub extern "C" fn rust_eh_personality() {}
 #[path = "crypto.rs"] mod crypto;
 #[path = "tcp.rs"] mod tcp;
 #[path = "net.rs"] mod net;
+#[path = "keyboard.rs"] mod keyboard;

@@ -482,6 +482,29 @@ static void term_key(char c, int w)
     }
     gfxterm_key(c);
 }
+/* 事件版终端按键：Ctrl+C/V 语义不变，其余（含方向键/Home/End/Delete）交 gfxterm */
+static void term_key_ev(const struct kbd_ev *ev)
+{
+    if (!ev) return;
+    if (ev->code == KEV_CHAR) {
+        if (ev->ch == 3) {
+            clip_copy(gfxterm_line(), -1);
+            notice_push("已复制终端输入行", 0);
+            gfx_damage(full_screen());
+            return;
+        }
+        if (ev->ch == 22) {
+            if (g_clip_len > 0) {
+                gfxterm_paste(g_clip_buf);
+                notice_push("已粘贴到终端", 0);
+                gfx_damage(full_screen());
+            }
+            return;
+        }
+    }
+    gfxterm_key_ev(ev);
+}
+
 static void term_scroll(int dy, int w){ (void)w; gfxterm_scroll(dy > 0 ? 2 : -2); }
 
 /* —— 安装系统（第四十五轮：仅安装盘可见，可选目标硬盘） ——
@@ -1789,6 +1812,7 @@ static void ed_key(char c, int w)
         if (ed_cur > 0) {
             for (int i = ed_cur; i < ed_len; i++) ed_buf[i-1] = ed_buf[i];
             ed_len--; ed_cur--; ed_dirty = 1; ed_set_msg(0);
+            ed_buf[ed_len] = 0;                   /* 补终止符：退格后缓冲区尾部不再残旧字符 */
         }
     } else if (c == '\n' || c == '\r') {
         if (ed_len < (int)sizeof(ed_buf) - 1) {
@@ -1803,6 +1827,81 @@ static void ed_key(char c, int w)
     }
     gfx_damage(full_screen());
 }
+/* 事件版编辑器按键：方向/Home/End/Delete/Ctrl 行编辑（ed_cur 已有插入点） */
+static void ed_key_ev(const struct kbd_ev *ev)
+{
+    if (!ev || ed_readonly) return;
+    switch (ev->code) {
+    case KEV_CHAR: {
+        int c = ev->ch;
+        if (c == 1)  { ed_cur = 0; break; }                                    /* Ctrl+A */
+        if (c == 5)  { ed_cur = ed_len; break; }                               /* Ctrl+E */
+        if (c == 2)  { if (ed_cur > 0) ed_cur--; break; }                      /* Ctrl+B */
+        if (c == 6)  { if (ed_cur < ed_len) ed_cur++; break; }                 /* Ctrl+F */
+        if (c == 11) { ed_len = ed_cur; ed_buf[ed_len] = 0; ed_dirty = 1; ed_set_msg(0); break; } /* Ctrl+K */
+        if (c == 21) {                                                         /* Ctrl+U 删到行首 */
+            int st = ed_cur;
+            while (st > 0 && ed_buf[st - 1] != '\n') st--;
+            if (st < ed_cur) {
+                int cut = ed_cur - st;
+                for (int i = ed_cur; i <= ed_len; i++) ed_buf[i - cut] = ed_buf[i];
+                ed_len -= cut; ed_cur = st; ed_dirty = 1; ed_set_msg(0);
+            }
+            break;
+        }
+        ed_key((char)c, 0);       /* 打印字符与 Ctrl+C/V 沿用原实现 */
+        break;
+    }
+    case KEV_ENTER: ed_key('\n', 0); break;
+    case KEV_BACKSPACE: ed_key('\b', 0); break;
+    case KEV_LEFT: if (ed_cur > 0) ed_cur--; break;
+    case KEV_RIGHT: if (ed_cur < ed_len) ed_cur++; break;
+    case KEV_HOME: {
+        int st = ed_cur;
+        while (st > 0 && ed_buf[st - 1] != '\n') st--;
+        ed_cur = st; break;
+    }
+    case KEV_END: {
+        int e = ed_cur;
+        while (e < ed_len && ed_buf[e] != '\n') e++;
+        ed_cur = e; break;
+    }
+    case KEV_DELETE:
+        if (ed_cur < ed_len) {
+            for (int i = ed_cur; i < ed_len; i++) ed_buf[i] = ed_buf[i + 1];
+            ed_len--; ed_dirty = 1; ed_set_msg(0);
+        }
+        break;
+    case KEV_UP: case KEV_DOWN: {
+        int ls = ed_cur;
+        while (ls > 0 && ed_buf[ls - 1] != '\n') ls--;
+        int col = ed_cur - ls;
+        if (ev->code == KEV_UP) {
+            if (ls > 0) {
+                int pe = ls - 1, pls = pe;
+                while (pls > 0 && ed_buf[pls - 1] != '\n') pls--;
+                int plen = pe - pls;
+                if (col > plen) col = plen;
+                ed_cur = pls + col;
+            }
+        } else {
+            int le = ed_cur;
+            while (le < ed_len && ed_buf[le] != '\n') le++;
+            if (le < ed_len) {
+                int ns = le + 1, ne = ns;
+                while (ne < ed_len && ed_buf[ne] != '\n') ne++;
+                int nlen = ne - ns;
+                if (col > nlen) col = nlen;
+                ed_cur = ns + col;
+            }
+        }
+        break;
+    }
+    default: return;
+    }
+    gfx_damage(full_screen());
+}
+
 static void ed_scroll_h(int dy, int w){ (void)w; ed_scroll += (dy>0?-3:3); if(ed_scroll<0)ed_scroll=0; gfx_damage(full_screen()); }
 static void ed_init(int w){ (void)w; ed_load(); }
 
@@ -2460,12 +2559,18 @@ static void focus_nth_visible(int nth)
             if (++seen == nth) { focus_win(i); return; }
         }
 }
-static void handle_key(char c)
+static void handle_key_ev(const struct kbd_ev *ev)
 {
+    if (!ev) return;
+    int c = (ev->code == KEV_CHAR) ? ev->ch : 0;
     /* 70.0-desk2：Ctrl+N 切换统一通知面板（两套桌面共用） */
-    if (c == 14) { desk_notify_panel_toggle(); gfx_damage(full_screen()); return; }
+    if (ev->code == KEV_CHAR && c == 14) {
+        desk_notify_panel_toggle();
+        gfx_damage(full_screen());
+        return;
+    }
     /* 经典窗口托管 macOS 应用时，Ctrl+C / Ctrl+V 委托 mac 侧文本焦点 */
-    if ((c == 3 || c == 22) && G_focus >= 0) {
+    if (ev->code == KEV_CHAR && (c == 3 || c == 22) && G_focus >= 0) {
         int ma = mapp_of_win(G_focus);
         if (ma >= 0) {
             mac_host_clip_key(ma, c);
@@ -2473,14 +2578,33 @@ static void handle_key(char c)
             return;
         }
     }
-    /* 聚焦"有键盘输入"的 App（终端 / 编辑器 / 计算器，注册了 key 回调）时，
-       所有按键（含 W A S D、数字、Tab）一律原样交给它，绝不被桌面热键抢走。
-       否则像终端里敲 whoami、ls /dev/sda1、Tab 补全 这类输入会被桌面吞掉。 */
-    if (G_focus >= 0 && G_apps[G_win[G_focus].app_id]->key) {
-        G_apps[G_win[G_focus].app_id]->key(c, G_focus);
-        return;
+    if (G_focus >= 0) {
+        int aid = G_win[G_focus].app_id;
+        int ma = mapp_of_win(G_focus);
+        if (ma >= 0) {                       /* 经典桌面里托管的 macOS 应用 */
+            mac_host_key_ev(ma, ev);
+            gfx_damage(full_screen());
+            return;
+        }
+        if (aid == A_TERM)   { term_key_ev(ev); return; }
+        if (aid == A_EDIT)   { ed_key_ev(ev); return; }
+        if (aid == A_OFFICE) { office_key_ev(ev, G_focus); return; }
+        /* 聚焦"有键盘输入"的 App（计算器/画板/贪吃蛇/日历…）时，
+           所有按键一律交给它，绝不被桌面热键抢走；导航键对它无意义，
+           映射成等价字符后交付，其它语义键直接吞掉（不再注入 ESC 序列字节）。 */
+        if (G_apps[aid] && G_apps[aid]->key) {
+            int ch = -1;
+            if (ev->code == KEV_CHAR) ch = ev->ch;
+            else if (ev->code == KEV_ENTER) ch = '\n';
+            else if (ev->code == KEV_BACKSPACE) ch = '\b';
+            else if (ev->code == KEV_TAB) ch = '\t';
+            else if (ev->code == KEV_ESC) ch = 27;
+            if (ch >= 0) G_apps[aid]->key((char)ch, G_focus);
+            return;
+        }
     }
-    /* 以下桌面级热键只在聚焦"无键盘输入"的窗口（信息/演示/说明/监视器等）时生效 */
+    /* 以下桌面级热键只在聚焦"无键盘输入"的窗口时生效，且只认字符事件 */
+    if (ev->code != KEV_CHAR) return;
     if (c == '\t') { cycle_focus(); return; }
     if (c >= '1' && c <= '9') { focus_nth_visible(c - '0'); return; }
     if (c == 'w' || c == 'W') { move_focus(0, -STEP); return; }
@@ -2548,9 +2672,9 @@ void desktop_run(void)
         if (g_switch_mac) break;
 
         int input = 0, real_input = 0;
-        char c;
-        while (desktop_ring_pop_kbd(&c)) {
-            handle_key(c);
+        struct kbd_ev ev;
+        while (kbd_ev_next(&ev)) {
+            handle_key_ev(&ev);
             input = 1; real_input = 1;
         }
         if (poll_mouse()) { input = 1; real_input = 1; }
@@ -2710,6 +2834,24 @@ int classic_host_key(int app, int ch)
 {
     classic_host_ensure();
     if (app < 0 || app >= NAPP || !G_apps[app] || !G_apps[app]->key) return 0;
+    G_apps[app]->key((char)ch, 0);
+    return 1;
+}
+/* 事件版入口：mac 桌面里托管的经典 App 共用（终端/编辑器/星办公走语义编辑） */
+int classic_host_key_ev(int app, const struct kbd_ev *ev)
+{
+    classic_host_ensure();
+    if (!ev || app < 0 || app >= NAPP || !G_apps[app] || !G_apps[app]->key) return 0;
+    if (app == A_TERM)   { term_key_ev(ev); return 1; }
+    if (app == A_EDIT)   { ed_key_ev(ev); return 1; }
+    if (app == A_OFFICE) { office_key_ev(ev, 0); return 1; }
+    int ch = -1;
+    if (ev->code == KEV_CHAR) ch = ev->ch;
+    else if (ev->code == KEV_ENTER) ch = '\n';
+    else if (ev->code == KEV_BACKSPACE) ch = '\b';
+    else if (ev->code == KEV_TAB) ch = '\t';
+    else if (ev->code == KEV_ESC) ch = 27;
+    if (ch < 0) return 1;          /* 导航键：消费掉，避免逃逸成桌面热键 */
     G_apps[app]->key((char)ch, 0);
     return 1;
 }

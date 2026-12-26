@@ -5,7 +5,7 @@
 #   rust/libloongrust_aarch64.a  内核用（aarch64-unknown-none，由 build.sh 链入）
 #   rust/libloongrust_host.a     宿主差分与单测用（x86_64-unknown-linux-gnu）
 #
-# 包含 18 个模块（另加统一 crate 根 rust/lib.rs；C 对照基线全部保留在 rust/baseline/）：
+# 包含 19 个模块（另加统一 crate 根 rust/lib.rs；C 对照基线全部保留在 rust/baseline/）：
 #   arch.rs       —— MMIO/屏障唯一 unsafe 边界（read_volatile + dsb sy）
 #   gpt.rs        —— 通用 GPT 分区表驱动
 #   deskgeom.rs   —— Mac + 经典桌面共用几何/脏矩形内核（gfx.h 条件切换）
@@ -24,11 +24,13 @@
 #   crypto.rs     —— SHA-256（aarch64 SHA2 指令加速）/ 迭代哈希 / 常量时间比较
 #   tcp.rs        —— 最小 TCP 状态机与收发缓冲
 #   net.rs        —— 以太网/ARP/IPv4/ICMP/UDP/DHCP/DNS 最小网络栈
+#   keyboard.rs   —— USB HID / virtio 键盘核心：统一键码、修饰/CapsLock/NumLock、
+#                    小键盘、导航/功能键、自动重复、Ctrl+Shift+F1 / F12 热键
 #
 # 设计约束：
 #   - 纯 rustc，无 Cargo.toml / 无外部 crate / 无网络依赖，与 build.sh 风格一致；
 #   - panic=abort、relocation-model=static、target-cpu=cortex-a57 与 CFLAGS 对齐；
-#   - 编译完成立即跑 17 组宿主单测 + 17 组 C vs Rust 逐字节差分守卫，失败即 fail fast；
+#   - 编译完成立即跑 18 组宿主单测 + 17 组 C vs Rust 逐字节差分守卫，失败即 fail fast；
 #   - 宿主差分链接 rust/host_stubs.c 的弱桩，解决块设备/串口/堆门面符号解析。
 set -e
 cd "$(dirname "$0")/.."
@@ -134,4 +136,11 @@ cc -std=gnu11 -O2 -I. -DNET_HOST_RUST test_net_host.c rust/host_stubs.c rust/lib
 "$P/net_r" > "$P/net_r.out"
 diff -u "$P/net_c.out" "$P/net_r.out"
 
-echo '   [RUST GUARD] 17 组宿主单测 + 17 组 C vs Rust 逐字节差分 ALL PASS'
+# ---- 14) 键盘核心：HID/virtio 键位、修饰键、重复、热键 ----
+echo '   test: test_keyboard_host.c 键盘核心单测'
+cc -std=gnu11 -O2 -I. test_keyboard_host.c rust/host_stubs.c rust/libloongrust_host.a -o "$P/kbd"
+"$P/kbd" > "$P/kbd.out"
+tail -1 "$P/kbd.out"
+grep -q 'fail=0' "$P/kbd.out"
+
+echo '   [RUST GUARD] 18 组宿主单测 + 17 组 C vs Rust 逐字节差分 ALL PASS'

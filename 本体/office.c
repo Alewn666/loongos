@@ -1529,4 +1529,19 @@ void office_init(int win) { off_do_init(win); off_sync(); }
 void office_draw(struct gfx_rect cr, int focused, int win) { off_do_draw(cr, focused, win); off_sync(); }
 void office_press(struct gfx_rect cr, int lx, int ly, int win) { off_do_press(cr, lx, ly, win); off_sync(); }
 void office_key(char c, int win) { off_do_key(c, win); off_sync(); }
+
+/* 事件版键盘入口：语义按键 -> 原字符入口；方向/Home/End/Delete 不再把 ESC
+   序列字节当成文本插进 Writer/Sheet/Save 对话框。 */
+void office_key_ev(const struct kbd_ev *ev, int win)
+{
+    if (!ev) return;
+    int ch = -1;
+    if (ev->code == KEV_CHAR) ch = ev->ch;
+    else if (ev->code == KEV_ENTER) ch = '\n';
+    else if (ev->code == KEV_BACKSPACE) ch = '\b';
+    else if (ev->code == KEV_TAB) ch = '\t';
+    else if (ev->code == KEV_ESC) ch = 27;
+    if (ch < 0) return;
+    office_key((char)ch, win);
+}
 void office_scroll(int dy, int win) { off_do_scroll(dy, win); off_sync(); }

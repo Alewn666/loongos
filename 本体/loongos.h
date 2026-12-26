@@ -71,6 +71,25 @@ extern void vgpu_cursor(int x, int y);
 
 /* ===================== 输入（kernel.c / usb_kbd.c / desktop.c） ===================== */
 extern void kbd_feed(char c);                       /* 带临界区塞进输入 ring */
+/* Rust 键盘输入核心（rust/keyboard.rs）：HID 报告 / virtio 键码 / 重复节拍 */
+extern void kbd_core_reset(void);
+extern void kbd_core_hid_report(int dev, const unsigned char *rep);
+extern void kbd_core_vin_key(int code, int value);
+extern void kbd_core_tick(unsigned long long now_us);
+
+/* 统一键盘事件：从 ring 字节流里解析出语义按键（CSI 序列整段吞掉） */
+enum {
+    KEV_CHAR = 1, KEV_ESC, KEV_ENTER, KEV_BACKSPACE, KEV_TAB,
+    KEV_LEFT, KEV_RIGHT, KEV_UP, KEV_DOWN,
+    KEV_HOME, KEV_END, KEV_DELETE, KEV_INSERT, KEV_PGUP, KEV_PGDN
+};
+#define KEV_MOD_SHIFT 1
+#define KEV_MOD_ALT   2
+#define KEV_MOD_CTRL  4
+struct kbd_ev { int code; int mods; int ch; };
+extern int kbd_ev_next(struct kbd_ev *ev);
+extern int classic_host_key_ev(int app, const struct kbd_ev *ev);
+extern void mac_host_key_ev(int app, const struct kbd_ev *ev);
 extern void mouse_feed_abs(int ax, int ay, int btn, int wheel);
 extern void mouse_feed_rel(int dx, int dy, int btn, int wheel);
 extern void mouse_reset(int x, int y);
@@ -100,6 +119,8 @@ extern int  shell_hist_next(const char *cur, char *out, int cap, int *idx);
 extern int  shell_complete(const char *line, char *out, int cap);
 extern void shell_hist_dump(void);
 extern void usb_kbd_poll(void);
+extern void gfxterm_key_ev(const struct kbd_ev *ev);
+extern void office_key_ev(const struct kbd_ev *ev, int win);
 
 /* ===================== 块设备（详见 blkdev.h） =====================
  * 注：vb_* 是历史遗留的「统一块 I/O 门面」，内部会转发到 virtio-scsi / nvme。

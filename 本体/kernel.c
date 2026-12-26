@@ -1274,6 +1274,107 @@ int desktop_kbd_peek(int idx, char *out)
     return 0;
 }
 
+/* ---- 统一键盘事件解析（两套桌面/终端/办公共用的语义层） ----
+ * ring 里仍是与串口 shell 兼容的字节流；这里把 ESC [ ... 序列解析成
+ * 左/右/Home/End/Delete 等事件，未知序列整段吞掉，避免把 "[D" 当字符。
+ * 控制字符（1..26）仍作为 KEV_CHAR 原样交给上层（Ctrl+C/A/E…）。 */
+int kbd_ev_next(struct kbd_ev *ev)
+{
+    if (!ev) return 0;
+    for (;;) {
+        char c;
+        if (!desktop_ring_pop_kbd(&c)) return 0;
+        unsigned char uc = (unsigned char)c;
+        if (uc == 27) {
+            char p0 = 0;
+            if (!desktop_kbd_peek(0, &p0)) {       /* 单独 Esc */
+                ev->code = KEV_ESC; ev->mods = 0; ev->ch = 0;
+                return 1;
+            }
+            if (p0 == '[') {
+                char drop;
+                desktop_ring_pop_kbd(&drop);       /* '[' */
+                char params[16]; int pn = 0;
+                int done = 0;
+                while (!done) {
+                    char p;
+                    if (!desktop_kbd_peek(0, &p)) break;   /* 序列不完整：丢弃 */
+                    unsigned char up = (unsigned char)p;
+                    if (up >= 0x40 && up <= 0x7e) {
+                        desktop_ring_pop_kbd(&drop);
+                        int p1 = 0, p2 = 0, seg = 0, bad = 0;
+                        for (int i = 0; i < pn; i++) {
+                            char x = params[i];
+                            if (x >= '0' && x <= '9') {
+                                if (seg == 0) p1 = p1 * 10 + (x - '0');
+                                else if (seg == 1) p2 = p2 * 10 + (x - '0');
+                            } else if (x == ';') seg++;
+                            else { bad = 1; break; }
+                        }
+                        if (bad) break;            /* 私有序列：整段吞掉 */
+                        int mods = 0;
+                        int mp = (seg >= 1) ? p2 : 0;
+                        if (mp >= 2) {
+                            int mb = mp - 1;
+                            if (mb & 1) mods |= KEV_MOD_SHIFT;
+                            if (mb & 2) mods |= KEV_MOD_ALT;
+                            if (mb & 4) mods |= KEV_MOD_CTRL;
+                        }
+                        ev->code = 0; ev->mods = mods; ev->ch = 0;
+                        switch (up) {
+                        case 'A': ev->code = KEV_UP; break;
+                        case 'B': ev->code = KEV_DOWN; break;
+                        case 'C': ev->code = KEV_RIGHT; break;
+                        case 'D': ev->code = KEV_LEFT; break;
+                        case 'H': ev->code = KEV_HOME; break;
+                        case 'F': ev->code = KEV_END; break;
+                        case 'Z': ev->code = KEV_TAB; ev->mods |= KEV_MOD_SHIFT; break;
+                        case '~':
+                            switch (p1) {
+                            case 1: case 7: ev->code = KEV_HOME; break;
+                            case 2: ev->code = KEV_INSERT; break;
+                            case 3: ev->code = KEV_DELETE; break;
+                            case 4: case 8: ev->code = KEV_END; break;
+                            case 5: ev->code = KEV_PGUP; break;
+                            case 6: ev->code = KEV_PGDN; break;
+                            default: break;
+                            }
+                            break;
+                        default: break;
+                        }
+                        if (ev->code) return 1;
+                        done = 1;              /* 未知 CSI：吞掉后取下一个事件 */
+                        break;
+                    }
+                    if (up >= 0x20 && up <= 0x3f) {
+                        if (pn < (int)sizeof(params) - 1) params[pn++] = p;
+                        desktop_ring_pop_kbd(&drop);
+                        continue;
+                    }
+                    desktop_ring_pop_kbd(&drop);  /* 非法字节：吞掉 */
+                    done = 1;
+                    break;
+                }
+                continue;
+            }
+            if (p0 == 'O') {                   /* SS3：F1..F4 等，暂吞掉 */
+                char drop, f;
+                desktop_ring_pop_kbd(&drop);
+                if (desktop_kbd_peek(0, &f)) desktop_ring_pop_kbd(&drop);
+                continue;
+            }
+            ev->code = KEV_ESC; ev->mods = 0; ev->ch = 0;
+            return 1;
+        }
+        ev->mods = 0;
+        if (uc == '\n' || uc == '\r') { ev->code = KEV_ENTER; ev->ch = 0; return 1; }
+        if (uc == 8 || uc == 127) { ev->code = KEV_BACKSPACE; ev->ch = 0; return 1; }
+        if (uc == '\t') { ev->code = KEV_TAB; ev->ch = 0; return 1; }
+        ev->code = KEV_CHAR; ev->ch = uc;
+        return 1;
+    }
+}
+
 /* ---- 阶段6①：给 usb_kbd.c 的几个导出 ----
    kbd_feed 是「两个生产者」版本：UART 中断和键盘轮询都会往同一个 ring 塞字节，
    所以塞之前必须关 IRQ（UART 中断可能在轮询线程塞到一半时插进来，把 head/tail 冲掉）。 */

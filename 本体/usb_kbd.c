@@ -725,104 +725,17 @@ static int port_reset(int port, int *speed_out)
         return -1;
     return 0;
 }
-/* ---------- 键盘报告 → ASCII ---------- */
-/* HID usage ID (USB HID Usage Tables 10, Keyboard/Keypad) → ASCII */
-static const char hid_map[128] = {
-    /* 0x00-0x03 */ 0, 0, 0, 0,
-    /* 0x04-0x1d: a-z */ 'a','b','c','d','e','f','g','h','i','j','k','l','m',
-                        'n','o','p','q','r','s','t','u','v','w','x','y','z',
-    /* 0x1e-0x27: 1-9,0 */ '1','2','3','4','5','6','7','8','9','0',
-    /* 0x28 Enter */ '\n',
-    /* 0x29 Esc */ 27,
-    /* 0x2a Backspace */ '\b',
-    /* 0x2b Tab */ '\t',
-    /* 0x2c Space */ ' ',
-    /* 0x2d -_ */ '-',
-    /* 0x2e =+ */ '=',
-    /* 0x2f [{ */ '[',
-    /* 0x30 ]} */ ']',
-    /* 0x31 \| */ '\\',
-    /* 0x32 (no shift) */ 0,
-    /* 0x33 ;: */ ';',
-    /* 0x34 '" */ '\'',
-    /* 0x35 `~ */ '`',
-    /* 0x36 ,< */ ',',
-    /* 0x37 .> */ '.',
-    /* 0x38 /? */ '/',
-    /* 0x4c Delete：吞掉太反直觉，当退格用（shell 把 127 也当退格）。
-       ⚠️ 真正的「前向删除」需要行编辑器支持插入点，暂不做。 */
-    [0x4c] = 127,
-};
-/* shift 映射（仅数字和标点） */
-static const char hid_shift_map[128] = {
-    [0x1e]='!',[0x1f]='@',[0x20]='#',[0x21]='$',[0x22]='%',
-    [0x23]='^',[0x24]='&',[0x25]='*',[0x26]='(',[0x27]=')',
-    [0x2d]='_',[0x2e]='+',[0x2f]='{',[0x30]='}',[0x31]='|',
-    [0x33]=':',[0x34]='"',[0x35]='~',[0x36]='<',[0x37]='>',[0x38]='?',
-};
-
-static char hid_to_ascii(int usage, int shift)
+/* ---------- 键盘报告：统一交给 rust/keyboard.rs ----------
+ * 原表驱动的 hid_map/hid_shift_map/hid_to_ascii 与 kbd_report 的键位/热键/
+ * 方向键逻辑已整体迁入 Rust 键盘核心（修掉长按不重复、无 CapsLock、
+ * Delete 当退格、缺小键盘/Home/End 等毛病）。这里只负责把 8 字节 boot
+ * 报告原样递过去，dev 下标用于按设备隔离按键状态。 */
+static void kbd_core_clock(void)
 {
-    if (usage >= 0x04 && usage <= 0x1d) {          /* a-z */
-        char c = (char)('a' + usage - 0x04);
-        return shift ? (char)(c - 'a' + 'A') : c;
-    }
-    if (usage < 128) {
-        if (shift && hid_shift_map[usage])
-            return hid_shift_map[usage];
-        return hid_map[usage];
-    }
-    return 0;
-}
-/* ---------- HID 报告解析 ---------- */
-/* 键盘：Ctrl+Shift+F1 组合键。
-   HID modifier 位：bit0 LCtrl bit1 LShift bit4 RCtrl bit5 RShift；F1 usage = 0x3A。
-   组合键没有 ASCII 字符，直接置「请求退出桌面」标志，由 desktop_run 消费。 */
-static void kbd_report(struct hid_dev *d, const u8 *rep)
-{
-    u8 mod = rep[0];
-    int shift = (mod & 0x22) != 0;
-    int ctrl  = (mod & 0x11) != 0;
-    int cur[6];
-    for (int i = 0; i < 6; i++)
-        cur[i] = rep[2 + i];
-
-    /* 新按下 = 在当前报告里但不在上一份里 */
-    for (int i = 0; i < 6; i++) {
-        int k = cur[i];
-        if (!k || k == 1)             /* 1 = rollover error */
-            continue;
-        int seen = 0;
-        for (int j = 0; j < 6; j++)
-            if (d->prev_keys[j] == k) { seen = 1; break; }
-        if (seen) continue;
-        if (k == 0x3A && ctrl && shift) {
-            desktop_hotkey_exit();
-            continue;
-        }
-        /* 62.0-ux：方向键没有 ASCII，转成终端约定的 ESC [ A/B/C/D。
-           串口 shell 与图形终端都按这套序列解析（↑/↓ 翻历史）。 */
-        if (k == 0x52 || k == 0x51 || k == 0x50 || k == 0x4F) {
-            char dir = (k == 0x52) ? 'A' : (k == 0x51) ? 'B' : (k == 0x4F) ? 'C' : 'D';
-            kbd_feed(27); kbd_feed('['); kbd_feed(dir);
-            continue;
-        }
-        /* 70.0-desk2：F12 截图保存 /home/shotN.bmp 并推送统一通知。
-           Ctrl+字母 → 标准控制字符（Ctrl+C=0x03 复制，Ctrl+V=0x16 粘贴，
-           Ctrl+N=0x0E 通知中心），由桌面文本焦点/外壳层消费。 */
-        if (k == 0x45 && !ctrl && !shift) {
-            desktop_hotkey_shot();
-            continue;
-        }
-        char c = hid_to_ascii(k, shift);
-        if (c && ctrl && c >= 'a' && c <= 'z')
-            c = (char)(c - 'a' + 1);
-        if (c)
-            kbd_feed(c);
-    }
-    for (int i = 0; i < 6; i++)
-        d->prev_keys[i] = (u8)cur[i];
-    d->prev_mod = mod;
+    u64 fq = cntfrq(); if (!fq) fq = 24000000ull;
+    u64 ct = cntpct();
+    u64 us = (ct / fq) * 1000000ull + ((ct % fq) * 1000000ull) / fq;
+    kbd_core_tick(us);
 }
 
 /* 指针设备：QEMU hw/input/hid.c 的 hid_pointer_poll() 报告格式
@@ -875,6 +788,7 @@ static void hid_arm(int idx)
    没有指针事件时 QEMU 的 HID 设备回 NAK，xHCI 不会产生事件，不占 CPU。 */
 void usb_kbd_poll(void)
 {
+    kbd_core_clock();              /* 自动重复节拍（USB/virtio 键盘共用） */
     virtio_input_poll();
     for (;;) {
         u32 type, cc, slot, ep;
@@ -891,7 +805,7 @@ void usb_kbd_poll(void)
             continue;
         struct hid_dev *d = &G_dev[idx];
         if (cc == CC_SUCCESS || cc == CC_SHORT_PKT) {
-            if (d->kind == 1)      kbd_report(d, hid_buf[idx]);
+            if (d->kind == 1)      kbd_core_hid_report(idx, hid_buf[idx]);
             else if (d->kind >= 2) pointer_report(d, hid_buf[idx]);
         }
         hid_arm(idx);               /* 重新投递下一个请求 */
@@ -901,6 +815,7 @@ void usb_kbd_poll(void)
 int usb_kbd_init(void)
 {
     int bus, dev, fn;
+    kbd_core_reset();
 
     /* 1. 找 xHCI */
     if (pci_find_xhci(&bus, &dev, &fn) < 0) {

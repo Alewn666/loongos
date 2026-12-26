@@ -52,3 +52,8 @@ __attribute__((weak)) int  nic_active_send(const unsigned char *f, int l) { (voi
 __attribute__((weak)) int  nic_active_poll(int (*cb)(const unsigned char *, int)) { (void)cb; return 0; }
 __attribute__((weak)) void tcp_rx(const unsigned char *ip, int l) { (void)ip; (void)l; }
 __attribute__((weak)) void tcp_tick(void) {}
+
+/* keyboard.rs 的键盘输入/热键门面弱桩（test_keyboard_host.c 自带强定义覆盖） */
+__attribute__((weak)) void kbd_feed(char c) { (void)c; }
+__attribute__((weak)) void desktop_hotkey_exit(void) {}
+__attribute__((weak)) void desktop_hotkey_shot(void) {}

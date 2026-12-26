@@ -91,6 +91,7 @@ static u32 g_clock_tick;       /* 时钟分频计数：每 64 帧读一次 RTC *
 static int g_menu_seg;         /* 当前展开的菜单栏段下标（下拉菜单 kind==2 用） */
 static char g_spot[24];        /* 聚焦搜索输入缓冲（ASCII） */
 static int  g_spot_n;          /* 已输入字符数 */
+static int  g_spot_cur;        /* 聚焦搜索插入点 */
 static int seg_count(void);    /* 前置声明：menu_rect 需按子项数算下拉框高度 */
 
 /* ============================================================================
@@ -147,6 +148,7 @@ static int  g_note_trunc;                          /* 1=文件超过编辑缓冲
 static char g_note_files[8][40];                   /* /home 下真实文件 */
 static int  g_note_fn;
 static int  g_note_sel = -1;
+static int  g_note_cur;            /* 备忘录插入点（字节下标，UTF-8 边界） */
 static char g_note_msg[40];
 static int  g_note_msg_bad;
 
@@ -1204,6 +1206,47 @@ static void safari_url_backspace(void)
     g_safari_caret = from;
 }
 
+/* 前向删除（光标右侧一个字符；全选时整段清空） */
+static void safari_url_delete(void)
+{
+    if (g_safari_sel) { g_safari_url[0] = 0; g_safari_caret = 0; g_safari_sel = 0; return; }
+    int len = safari_url_len();
+    if (g_safari_caret < 0) g_safari_caret = 0;
+    if (g_safari_caret >= len) return;
+    int to = safari_next_cp(g_safari_caret);
+    int cut = to - g_safari_caret;
+    for (int i = to; i <= len; i++) g_safari_url[i - cut] = g_safari_url[i];
+}
+static int safari_prev_word(int pos)
+{
+    int i = pos;
+    if (i > safari_url_len()) i = safari_url_len();
+    while (i > 0 && g_safari_url[i - 1] == ' ') i--;
+    while (i > 0 && g_safari_url[i - 1] != ' ') i--;
+    return i;
+}
+static int safari_next_word(int pos)
+{
+    int n = safari_url_len();
+    int i = pos;
+    if (i < 0) i = 0;
+    while (i < n && g_safari_url[i] != ' ') i++;
+    while (i < n && g_safari_url[i] == ' ') i++;
+    return i;
+}
+/* Ctrl+W：删光标前一个词 */
+static void safari_delete_word(void)
+{
+    if (g_safari_sel) { g_safari_url[0] = 0; g_safari_caret = 0; g_safari_sel = 0; return; }
+    if (g_safari_caret > safari_url_len()) g_safari_caret = safari_url_len();
+    int from = safari_prev_word(g_safari_caret);
+    if (from >= g_safari_caret) return;
+    int cut = g_safari_caret - from;
+    int len = safari_url_len();
+    for (int i = g_safari_caret; i <= len; i++) g_safari_url[i - cut] = g_safari_url[i];
+    g_safari_caret = from;
+}
+
 /* 光标处可插入字符过滤：可打印 ASCII 与 UTF-8 非 ASCII，其余控制字节丢弃 */
 static int safari_url_char_ok(unsigned char c)
 {
@@ -1646,14 +1689,14 @@ static int note_rescan(void) {
 }
 
 static int note_open(const char *path) {
-    g_note_len = -1; g_note_sel = -1; g_note_trunc = 0; g_note_scroll = 0;
+    g_note_len = -1; g_note_sel = -1; g_note_trunc = 0; g_note_scroll = 0; g_note_cur = 0;
     scpy(g_note_path, path, (int)sizeof g_note_path);
     int ino = fs_lookup(path);
     if (ino < 0) { g_note_len = 0; g_note_buf[0] = 0; return 0; }   /* 新文件：先空着 */
     if (fs_isdir(ino) > 0) { g_note_len = 0; g_note_buf[0] = 0; return -1; }
     int n = fs_readfile(ino, (u8 *)g_note_buf, (u32)sizeof g_note_buf - 1);
     if (n < 0) { g_note_len = 0; g_note_buf[0] = 0; return -1; }
-    g_note_buf[n] = 0; g_note_len = n;
+    g_note_buf[n] = 0; g_note_len = n; g_note_cur = n;
     /* 读满缓冲说明文件可能还有后续字节：标记截断，保存时拒绝覆盖原文件 */
     if (n == (int)sizeof g_note_buf - 1) g_note_trunc = 1;
     return 0;
@@ -1684,26 +1727,87 @@ static void note_save(void) {
     g_note_msg[n++]=' '; g_note_msg[n++]='B'; g_note_msg[n]=0;
 }
 
-/* 键盘：只做「末尾追加 + 退格 + 换行」，够真实但绝不假装有富文本 */
+/* ---- 备忘录编辑：带插入点的多行文本（方向键/Home/End/Delete/Ctrl 行编辑）---- */
+static int note_prev_cp(int pos)
+{
+    if (pos <= 0) return 0;
+    pos--;
+    while (pos > 0 && ((unsigned char)g_note_buf[pos] & 0xC0) == 0x80) pos--;
+    return pos;
+}
+static int note_next_cp(int pos)
+{
+    if (pos >= g_note_len) return g_note_len;
+    pos++;
+    while (pos < g_note_len && ((unsigned char)g_note_buf[pos] & 0xC0) == 0x80) pos++;
+    return pos;
+}
+static void note_insert(const char *s, int n)
+{
+    if (g_note_len < 0 || n <= 0) return;
+    if (g_note_cur < 0) g_note_cur = 0;
+    if (g_note_cur > g_note_len) g_note_cur = g_note_len;
+    int cap = (int)sizeof(g_note_buf) - 1;
+    if (g_note_len + n > cap) n = cap - g_note_len;
+    if (n <= 0) return;
+    for (int i = g_note_len; i >= g_note_cur; i--) g_note_buf[i + n] = g_note_buf[i];
+    for (int i = 0; i < n; i++) g_note_buf[g_note_cur + i] = s[i];
+    g_note_len += n; g_note_cur += n;
+}
+static void note_delete(int from, int to)
+{
+    if (g_note_len <= 0) return;
+    if (from < 0) from = 0;
+    if (to > g_note_len) to = g_note_len;
+    if (to <= from) return;
+    int n = to - from;
+    for (int i = to; i <= g_note_len; i++) g_note_buf[i - n] = g_note_buf[i];
+    g_note_len -= n;
+    if (g_note_cur > to) g_note_cur -= n;
+    else if (g_note_cur > from) g_note_cur = from;
+}
+static int note_line_start(int pos)
+{
+    if (pos > g_note_len) pos = g_note_len;
+    if (pos < 0) pos = 0;
+    while (pos > 0 && g_note_buf[pos - 1] != '\n') pos--;
+    return pos;
+}
+static int note_line_end(int pos)
+{
+    if (pos > g_note_len) pos = g_note_len;
+    if (pos < 0) pos = 0;
+    while (pos < g_note_len && g_note_buf[pos] != '\n') pos++;
+    return pos;
+}
+static void note_move_vert(int dir)
+{
+    int ls = note_line_start(g_note_cur);
+    int col = g_note_cur - ls;
+    if (dir < 0) {
+        if (ls == 0) { g_note_cur = 0; return; }
+        int pe = ls - 1;
+        int pls = note_line_start(pe);
+        int plen = pe - pls;
+        if (col > plen) col = plen;
+        g_note_cur = pls + col;
+    } else {
+        int le = note_line_end(g_note_cur);
+        if (le >= g_note_len) { g_note_cur = g_note_len; return; }
+        int nls = le + 1;
+        int nle = note_line_end(nls);
+        int nlen = nle - nls;
+        if (col > nlen) col = nlen;
+        g_note_cur = nls + col;
+    }
+}
+/* 兼容单字符入口：按插入点编辑（UTF-8 按码点退格） */
 static void note_key(char ch) {
     if (g_note_len < 0) return;
-    if (ch == 8 || ch == 127) {
-        if (g_note_len > 0) {
-            /* 按 UTF-8 字符边界退格，避免把已有中文的末字节删一半留坏序列 */
-            int n = 1;
-            while (n < 4 && n < g_note_len &&
-                   ((unsigned char)g_note_buf[g_note_len - n] & 0xC0) == 0x80) n++;
-            g_note_len -= n;
-            g_note_buf[g_note_len] = 0;
-        }
-        return;
-    }
-    if (ch == 13 || ch == 10) { if (g_note_len < (int)sizeof g_note_buf-2) { g_note_buf[g_note_len++]='\n'; g_note_buf[g_note_len]=0; } return; }
-    if (((unsigned char)ch >= 32 && (unsigned char)ch < 127) || (unsigned char)ch >= 0x80) {
-        if (g_note_len < (int)sizeof g_note_buf-2) {
-            g_note_buf[g_note_len++] = ch; g_note_buf[g_note_len] = 0;
-        }
-    }
+    unsigned char uc = (unsigned char)ch;
+    if (ch == 8 || ch == 127) { note_delete(note_prev_cp(g_note_cur), g_note_cur); return; }
+    if (ch == 13 || ch == 10) { char nl = '\n'; note_insert(&nl, 1); return; }
+    if ((uc >= 32 && uc < 127) || uc >= 0x80) { char c2 = ch; note_insert(&c2, 1); }
 }
 
 static void content_notes(struct gfx_rect c) {
@@ -1728,7 +1832,7 @@ static void content_notes(struct gfx_rect c) {
     char tb[40];
     const char *nm = fit_text(g_note_path, 200, tb, (int)sizeof tb);
     gfx_text(c.x+150,c.y+10,nm,0x1d1d1f,0xFFFFFFFF);
-    gfx_text(c.x+150,c.y+30,"纯文本 · 追加编辑 · 真写入文件",0x8E8E93,0xFFFFFFFF);
+    gfx_text(c.x+150,c.y+30,"纯文本 · 方向键可编辑 · 真写入文件",0x8E8E93,0xFFFFFFFF);
     /* 保存按钮 */
     {
         struct gfx_rect br = {c.x+c.w-84, c.y+8, 64, 22};
@@ -1759,13 +1863,27 @@ static void content_notes(struct gfx_rect c) {
         if ((unsigned char)ch < 32) ch='.';
         ln[ci++]=ch;
     }
-    /* 光标：画在最后一行末尾 */
+    /* 光标：按插入点所在行/列绘制（与上面的自动折行保持一致） */
     {
-        int crow = row - g_note_scroll; if (crow < 0) crow = 0;
-        int yy=c.y+84+crow*18;
-        if (yy < c.y+84) yy=c.y+84;
-        if (yy > bottom) yy=bottom;
-        gfx_fill((struct gfx_rect){c.x+150+ci*8, yy+2, 1, 14}, C_ACCENT);
+        int cur = g_note_cur;
+        if (cur < 0) cur = 0;
+        if (cur > g_note_len) cur = g_note_len;
+        int row2 = 0, ci2 = 0, cro = 0, cco = 0, found = 0;
+        for (int i = 0; i <= g_note_len; i++) {
+            if (i == cur) { cro = row2; cco = ci2; found = 1; break; }
+            char ch = (i < g_note_len) ? g_note_buf[i] : '\n';
+            if (ch == '\n') continue;
+            if (ch == '\n' || ci2 >= maxb || i == g_note_len) {
+                row2++; ci2 = 0;
+                continue;
+            }
+            ci2++;
+        }
+        if (!found) { cro = row2; cco = ci2; }
+        int yy = c.y + 84 + (cro - g_note_scroll) * 18;
+        if (yy < c.y + 84) yy = c.y + 84;
+        if (yy > bottom) yy = bottom;
+        gfx_fill((struct gfx_rect){c.x + 150 + cco * 8, yy + 2, 1, 14}, C_ACCENT);
     }
 }
 
@@ -2746,7 +2864,13 @@ static void draw_overlays(void) {
         gfx_line(fr.x+20, fr.y+17, fr.x+24, fr.y+21, 0x8E8E93);
         if (g_spot_n > 0) {
             gfx_text(fr.x+38, fr.y+7, g_spot, C_TEXT, 0xFFFFFFFF);
-            int tw = gfx_text_w(g_spot);
+            char sp_pre[24];
+            int sc = g_spot_cur;
+            if (sc < 0) sc = 0;
+            if (sc > g_spot_n) sc = g_spot_n;
+            for (int i = 0; i < sc; i++) sp_pre[i] = g_spot[i];
+            sp_pre[sc] = 0;
+            int tw = gfx_text_w(sp_pre);
             gfx_fill((struct gfx_rect){fr.x+39+tw, fr.y+8, 1, 14}, C_ACCENT);
         } else {
             gfx_text(fr.x+38, fr.y+7, "键入以搜索应用、文件或算式", 0xB0B0B5, 0xFFFFFFFF);
@@ -3371,7 +3495,7 @@ static void content_click(int wi, struct gfx_rect c, int x, int y) {
             note_save();
             return;
         }
-        if (y >= c.y+56) { g_text_focus=3; return; }     /* 点正文进入编辑 */
+        if (y >= c.y+56) { g_text_focus=3; g_note_cur = g_note_len < 0 ? 0 : g_note_len; return; }  /* 点正文进入编辑 */
         return;
     }
 
@@ -3809,7 +3933,7 @@ static int mac_clip_key(int c)
     if (g_text_focus == 3) {
         if (c == 3) { clip_copy(g_note_buf, g_note_len); notice_push("已复制备忘录", 0); }
         else if (g_clip_len > 0) {
-            for (int i = 0; i < g_clip_len; i++) note_key(g_clip_buf[i]);
+            note_insert(g_clip_buf, g_clip_len);
             notice_push("已粘贴到备忘录", 0);
         }
         return 1;
@@ -3822,39 +3946,14 @@ static int mac_clip_key(int c)
     return 0;
 }
 
-static int mac_text_key(int c)
+static int mac_text_key(const struct kbd_ev *ev)
 {
-    if (mac_clip_key(c)) return 1;
-    if (g_text_focus==1) {
-        if (c == 27) {
-            /* 方向键/Home/End 是 ESC [ X 三字节；USB 报告一次灌入，弹出 ESC 时
-               后两字节已在 ring 里。判断为序列就消费掉，别把方向键当成取消编辑。 */
-            char c1 = 0, c2 = 0;
-            if (desktop_kbd_peek(0, &c1) && c1 == '[' &&
-                desktop_kbd_peek(1, &c2) &&
-                (c2 == 'A' || c2 == 'B' || c2 == 'C' || c2 == 'D' ||
-                 c2 == 'H' || c2 == 'F')) {
-                char drop;
-                desktop_ring_pop_kbd(&drop);
-                desktop_ring_pop_kbd(&drop);
-                if (c2 == 'D') {                 /* ← */
-                    if (g_safari_sel) { g_safari_sel = 0; g_safari_caret = 0; }
-                    else g_safari_caret = safari_prev_cp(g_safari_caret);
-                } else if (c2 == 'C') {          /* → */
-                    if (g_safari_sel) { g_safari_sel = 0; g_safari_caret = safari_url_len(); }
-                    else g_safari_caret = safari_next_cp(g_safari_caret);
-                } else if (c2 == 'H') {           /* Home */
-                    g_safari_sel = 0; g_safari_caret = 0;
-                } else if (c2 == 'F') {           /* End */
-                    g_safari_sel = 0; g_safari_caret = safari_url_len();
-                }
-                /* ↑/↓：地址栏暂不做历史回溯，吞掉即可，绝不退出编辑 */
-                return 1;
-            }
-            safari_edit_cancel();                 /* 单独 Esc：放弃编辑、恢复真实地址 */
-            return 1;
-        }
-        if (c == 13 || c == 10) {
+    if (!ev) return 0;
+    if (ev->code == KEV_CHAR && mac_clip_key(ev->ch)) return 1;
+    if (g_text_focus == 1) {
+        /* Safari 地址栏 */
+        if (ev->code == KEV_ESC) { safari_edit_cancel(); return 1; }
+        if (ev->code == KEV_ENTER) {
             char path[BR_URL_MAX];
             int n = 0;
             while (g_safari_url[n] && n < BR_URL_MAX - 1) { path[n] = g_safari_url[n]; n++; }
@@ -3874,46 +3973,162 @@ static int mac_text_key(int c)
             }
             return 1;
         }
-        if (c == 1) {                             /* Ctrl+A 全选 */
-            g_safari_sel = 1;
-            g_safari_caret = safari_url_len();
+        if (ev->code == KEV_BACKSPACE) { safari_url_backspace(); return 1; }
+        if (ev->code == KEV_DELETE)    { safari_url_delete(); return 1; }
+        if (ev->code == KEV_LEFT) {
+            if (g_safari_sel) { g_safari_sel = 0; g_safari_caret = 0; }
+            else if (ev->mods & KEV_MOD_ALT) g_safari_caret = safari_prev_word(g_safari_caret);
+            else g_safari_caret = safari_prev_cp(g_safari_caret);
             return 1;
         }
-        if (c == 5) {                             /* Ctrl+E 光标到行尾 */
-            g_safari_sel = 0;
-            g_safari_caret = safari_url_len();
+        if (ev->code == KEV_RIGHT) {
+            if (g_safari_sel) { g_safari_sel = 0; g_safari_caret = safari_url_len(); }
+            else if (ev->mods & KEV_MOD_ALT) g_safari_caret = safari_next_word(g_safari_caret);
+            else g_safari_caret = safari_next_cp(g_safari_caret);
             return 1;
         }
-        if (c == 21) {                            /* Ctrl+U 清空当前输入 */
-            g_safari_url[0] = 0;
-            g_safari_caret = 0;
-            g_safari_sel = 0;
-            return 1;
-        }
-        if (c == 8 || c == 127) {
-            safari_url_backspace();
-            return 1;
-        }
-        if (safari_url_char_ok((unsigned char)c)) {
-            char ch = (char)c;
-            safari_url_insert(&ch, 1);
+        if (ev->code == KEV_HOME) { g_safari_sel = 0; g_safari_caret = 0; return 1; }
+        if (ev->code == KEV_END)  { g_safari_sel = 0; g_safari_caret = safari_url_len(); return 1; }
+        if (ev->code == KEV_UP || ev->code == KEV_DOWN) return 1;  /* 地址栏暂不做历史回溯 */
+        if (ev->code == KEV_CHAR) {
+            int c = ev->ch;
+            if (c == 1) { g_safari_sel = 1; g_safari_caret = safari_url_len(); return 1; }  /* Ctrl+A */
+            if (c == 5) { g_safari_sel = 0; g_safari_caret = safari_url_len(); return 1; }  /* Ctrl+E */
+            if (c == 2) {                                                                  /* Ctrl+B */
+                if (g_safari_sel) { g_safari_sel = 0; g_safari_caret = 0; }
+                else g_safari_caret = safari_prev_cp(g_safari_caret);
+                return 1;
+            }
+            if (c == 6) {                                                                  /* Ctrl+F */
+                if (g_safari_sel) { g_safari_sel = 0; g_safari_caret = safari_url_len(); }
+                else g_safari_caret = safari_next_cp(g_safari_caret);
+                return 1;
+            }
+            if (c == 11) {                                                                 /* Ctrl+K 删到行尾 */
+                if (g_safari_sel) { g_safari_url[0] = 0; g_safari_caret = 0; g_safari_sel = 0; }
+                else g_safari_url[g_safari_caret] = 0;
+                return 1;
+            }
+            if (c == 21) { g_safari_url[0] = 0; g_safari_caret = 0; g_safari_sel = 0; return 1; } /* Ctrl+U */
+            if (c == 23) { safari_delete_word(); return 1; }                                /* Ctrl+W */
+            if (safari_url_char_ok((unsigned char)c)) {
+                char ch = (char)c;
+                safari_url_insert(&ch, 1);
+                return 1;
+            }
             return 1;
         }
         return 1;
     }
-    if (g_text_focus==3) {
-        if (c==27) { g_text_focus=0; return 1; }
-        note_key(c);                              /* 真编辑缓冲 */
-        return 1;
+    if (g_text_focus == 3) {
+        /* 备忘录：多行带插入点编辑 */
+        if (ev->code == KEV_ESC) { g_text_focus = 0; return 1; }
+        switch (ev->code) {
+        case KEV_CHAR: {
+            int c = ev->ch;
+            if (c == 1)  { g_note_cur = 0; return 1; }                                 /* Ctrl+A 行首 */
+            if (c == 5)  { g_note_cur = g_note_len; return 1; }                        /* Ctrl+E 文末 */
+            if (c == 2)  { g_note_cur = note_prev_cp(g_note_cur); return 1; }          /* Ctrl+B */
+            if (c == 6)  { g_note_cur = note_next_cp(g_note_cur); return 1; }          /* Ctrl+F */
+            if (c == 21) { note_delete(note_line_start(g_note_cur), g_note_cur); return 1; } /* Ctrl+U */
+            if (c == 11) { note_delete(g_note_cur, note_line_end(g_note_cur)); return 1; }   /* Ctrl+K */
+            if (c == 23) {                                                              /* Ctrl+W 删前词 */
+                int e = g_note_cur, b2 = e;
+                while (b2 > 0 && g_note_buf[b2-1] == ' ') b2--;
+                while (b2 > 0 && g_note_buf[b2-1] != ' ' && g_note_buf[b2-1] != '\n') b2--;
+                if (b2 < e) note_delete(b2, e);
+                return 1;
+            }
+            note_key((char)c);
+            return 1;
+        }
+        case KEV_ENTER: { char nl = '\n'; note_insert(&nl, 1); return 1; }
+        case KEV_BACKSPACE:
+            if (g_note_cur > 0) note_delete(note_prev_cp(g_note_cur), g_note_cur);
+            return 1;
+        case KEV_DELETE:
+            if (g_note_cur < g_note_len) note_delete(g_note_cur, note_next_cp(g_note_cur));
+            return 1;
+        case KEV_LEFT: g_note_cur = note_prev_cp(g_note_cur); return 1;
+        case KEV_RIGHT: g_note_cur = note_next_cp(g_note_cur); return 1;
+        case KEV_UP: note_move_vert(-1); return 1;
+        case KEV_DOWN: note_move_vert(1); return 1;
+        case KEV_HOME: g_note_cur = note_line_start(g_note_cur); return 1;
+        case KEV_END: g_note_cur = note_line_end(g_note_cur); return 1;
+        case KEV_PGUP: g_note_scroll -= 5; if (g_note_scroll < 0) g_note_scroll = 0; return 1;
+        case KEV_PGDN: g_note_scroll += 5; return 1;
+        case KEV_TAB: { char sp = ' '; note_insert(&sp, 1); return 1; }
+        default: return 1;
+        }
     }
-    if (g_text_focus==2) {
-        /* 真终端输入：字符/退格/回车/Esc/UTF-8 全交给 gfxterm_key，
-           由它调 shell_dispatch_line 执行真实命令（ls/cat/ping/管道…）。 */
-        if (c==27) { g_text_focus=0; return 1; }
-        gfxterm_key(c);
+    if (g_text_focus == 2) {
+        /* 真终端：Esc 退回桌面焦点，其余按键/编辑交给 gfxterm 的行编辑器 */
+        if (ev->code == KEV_ESC) { g_text_focus = 0; return 1; }
+        gfxterm_key_ev(ev);
         return 1;
     }
     return 0;
+}
+
+/* 聚焦搜索（Spotlight）的按键处理：可插入点编辑，不再只能末尾追加 */
+static void mac_spotlight_key(const struct kbd_ev *ev)
+{
+    if (g_spot_cur < 0) g_spot_cur = 0;
+    if (g_spot_cur > g_spot_n) g_spot_cur = g_spot_n;
+    if (ev->code == KEV_ESC) {
+        mac_dispatch(&g_ms, ME_SPOTLIGHT_TOGGLE, 0, 0);
+        gfx_damage(spot_panel_rect());
+        return;
+    }
+    if (ev->code == KEV_ENTER) {
+        int mask = 0, fc = 0, cv = 0, cval = 0;
+        int launched = 0;
+        mac_spotlight_search(g_spot, &mask, &fc, &cv, &cval);
+        if (mask) {
+            int app = 0;
+            while (app < MA_N && !(mask & (1 << app))) app++;
+            if (app < MA_N) { mac_dispatch(&g_ms, ME_LAUNCH, app, 0); launched = 1; }
+        } else if (g_spot_fcnt > 0) {
+            spot_open_file(0); launched = 1;
+        }
+        mac_dispatch(&g_ms, ME_SPOTLIGHT_TOGGLE, 0, 0);
+        g_spot_n = 0; g_spot[0] = 0; g_spot_cur = 0;
+        if (launched) { damage_ui(); gfx_damage(full()); }
+        else gfx_damage(spot_panel_rect());
+        return;
+    }
+    int changed = 1;
+    if (ev->code == KEV_CHAR) {
+        int c = ev->ch;
+        if (c == 1) g_spot_cur = 0;
+        else if (c == 5) g_spot_cur = g_spot_n;
+        else if (c == 2) { if (g_spot_cur > 0) g_spot_cur--; }
+        else if (c == 6) { if (g_spot_cur < g_spot_n) g_spot_cur++; }
+        else if (c == 21) { g_spot_n = 0; g_spot[0] = 0; g_spot_cur = 0; }
+        else if (c == 11) { g_spot[g_spot_cur] = 0; g_spot_n = g_spot_cur; }
+        else if (c >= 32 && c < 127) {
+            if (g_spot_n < 23) {
+                for (int i = g_spot_n; i >= g_spot_cur; i--) g_spot[i + 1] = g_spot[i];
+                g_spot[g_spot_cur++] = (char)c;
+                g_spot_n++;
+            }
+        }
+    } else if (ev->code == KEV_BACKSPACE) {
+        if (g_spot_cur > 0) {
+            for (int i = g_spot_cur; i <= g_spot_n; i++) g_spot[i - 1] = g_spot[i];
+            g_spot_cur--; g_spot_n--;
+        }
+    } else if (ev->code == KEV_DELETE) {
+        if (g_spot_cur < g_spot_n) {
+            for (int i = g_spot_cur + 1; i <= g_spot_n; i++) g_spot[i - 1] = g_spot[i];
+            g_spot_n--;
+        }
+    } else if (ev->code == KEV_LEFT) { if (g_spot_cur > 0) g_spot_cur--; }
+    else if (ev->code == KEV_RIGHT) { if (g_spot_cur < g_spot_n) g_spot_cur++; }
+    else if (ev->code == KEV_HOME) g_spot_cur = 0;
+    else if (ev->code == KEV_END) g_spot_cur = g_spot_n;
+    else changed = 0;
+    if (changed) gfx_damage(spot_panel_rect());
 }
 
 void macdesktop_run(void) {
@@ -4011,79 +4226,66 @@ void macdesktop_run(void) {
                 md_activity = 1;
             }
         }
-        char c;
-        while (desktop_ring_pop_kbd(&c)) {
+        struct kbd_ev ev;
+        while (kbd_ev_next(&ev)) {
             md_activity = 1; md_real_input = 1;
             /* 70.0-desk2：Ctrl+N 切换统一通知面板（与经典桌面共用） */
-            if (c == 14) { desk_notify_panel_toggle(); gfx_damage(notice_panel_rect()); continue; }
+            if (ev.code == KEV_CHAR && ev.ch == 14) {
+                desk_notify_panel_toggle();
+                gfx_damage(notice_panel_rect());
+                continue;
+            }
             if (g_ms.launchpad_open) {
-                if (c==27) { mac_dispatch(&g_ms,ME_LAUNCHPAD,0,0); gfx_damage(full()); }
+                if (ev.code == KEV_ESC) { mac_dispatch(&g_ms, ME_LAUNCHPAD, 0, 0); gfx_damage(full()); }
                 continue;
             }
-            /* 聚焦搜索打开时键盘先喂给它：可输入、退格、回车执行、Esc 关闭。
-               之前只是一个不能输入的装饰面板，用户敲键盘毫无反应。 */
+            /* 聚焦搜索打开时键盘先喂给它：可编辑、退格、方向键、回车执行、Esc 关闭 */
             if (g_ms.spotlight_open) {
-                if (c==27) { mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,0); gfx_damage(spot_panel_rect()); }
-                else if (c==13||c==10) {
-                    int mask=0,fc=0,cv=0,cval=0;
-                    int launched = 0;
-                    mac_spotlight_search(g_spot,&mask,&fc,&cv,&cval);
-                    if (mask) { int app=0; while(app<MA_N && !(mask&(1<<app))) app++;
-                                if(app<MA_N) { mac_dispatch(&g_ms,ME_LAUNCH,app,0); launched = 1; } }
-                    else if (g_spot_fcnt > 0) { spot_open_file(0); launched = 1; }
-                    mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,0);
-                    g_spot_n=0; g_spot[0]=0;
-                    /* 真启动了 App/文件才整屏（新窗+菜单栏+面板一起变）；只是关面板就只重画面板区 */
-                    if (launched) { damage_ui(); gfx_damage(full()); }
-                    else gfx_damage(spot_panel_rect());
-                }
-                else if (c==8||c==127) { if(g_spot_n>0){ g_spot[--g_spot_n]=0; gfx_damage(spot_panel_rect()); } }
-                else if (c>=32 && c<127) { if(g_spot_n<23){ g_spot[g_spot_n++]=c; g_spot[g_spot_n]=0; } gfx_damage(spot_panel_rect()); }
+                mac_spotlight_key(&ev);
                 continue;
             }
-            /* 文本输入焦点：Safari 地址栏 / 备忘录 / 终端（60.0-V）。
-               69.0-desk：统一走 mac_text_key，经典桌面托管时复用同一份逻辑。
-               61.0-perf：只重绘聚焦窗口，不再整屏。 */
-            if (mac_text_key(c)) { damage_focus_win(); continue; }
+            /* 文本输入焦点：Safari 地址栏 / 备忘录 / 终端（统一走 mac_text_key） */
+            if (mac_text_key(&ev)) { damage_focus_win(); continue; }
             /* Safari 快捷键：Ctrl+S / Ctrl+D 下载当前页；Esc 关闭下载面板 */
             if (g_ms.focused_win >= 0 && g_ms.wins[g_ms.focused_win].used &&
                 g_ms.wins[g_ms.focused_win].app == MA_SAFARI && g_text_focus == 0) {
-                if ((c == 19 || c == 4) && !g_safari_edit) {
+                if (ev.code == KEV_CHAR && (ev.ch == 19 || ev.ch == 4) && !g_safari_edit) {
                     safari_download(g_safari_path);
                     continue;
                 }
-                if (c == 27 && g_safari_dlpanel) {
+                if (ev.code == KEV_ESC && g_safari_dlpanel) {
                     g_safari_dlpanel = 0;
                     damage_focus_win();
                     continue;
                 }
             }
-            /* Safari 键盘滚动：方向键 ESC [ A/B 翻页（滚轮之外另一条可靠输入路径） */
-            {
-                static int esc_seq = 0;
-                if (esc_seq == 1 && c == '[') { esc_seq = 2; continue; }
-                if (esc_seq == 2) {
-                    esc_seq = 0;
-                    if ((c == 'A' || c == 'B') && g_ms.focused_win >= 0 &&
-                        g_ms.wins[g_ms.focused_win].used &&
-                        g_ms.wins[g_ms.focused_win].app == MA_SAFARI) {
-                        browser_scroll(c == 'B' ? 6 : -6);
-                        damage_focus_win();
-                    }
+            /* Safari 键盘滚动：方向键/PgUp/PgDn 翻页（滚轮之外另一条可靠输入路径） */
+            if (g_ms.focused_win >= 0 && g_ms.wins[g_ms.focused_win].used &&
+                g_ms.wins[g_ms.focused_win].app == MA_SAFARI) {
+                if (ev.code == KEV_UP || ev.code == KEV_PGUP) {
+                    browser_scroll(ev.code == KEV_PGUP ? -24 : -6);
+                    damage_focus_win();
                     continue;
                 }
-                if (c == 27) { esc_seq = 1; continue; }
+                if (ev.code == KEV_DOWN || ev.code == KEV_PGDN) {
+                    browser_scroll(ev.code == KEV_PGDN ? 24 : 6);
+                    damage_focus_win();
+                    continue;
+                }
             }
             /* 69.0-desk：mac 窗口里托管的经典 App（画板/贪吃蛇/日历/文本编辑器…）
                有键盘回调时，聚焦期间所有键先交给它，桌面热键不抢（与经典桌面一致）。 */
             if (g_ms.focused_win >= 0 && g_ms.wins[g_ms.focused_win].used &&
                 g_ms.wins[g_ms.focused_win].app >= MA_CLASSIC_FIRST) {
                 int ca = mac2classic(g_ms.wins[g_ms.focused_win].app);
-                if (ca >= 0 && classic_host_key(ca, (unsigned char)c)) {
+                if (ca >= 0 && classic_host_key_ev(ca, &ev)) {
                     damage_focus_win();
                     continue;
                 }
             }
+            /* 桌面热键只对普通字符生效 */
+            if (ev.code != KEV_CHAR) continue;
+            int c = ev.ch;
             if (c=='q'||c=='Q'||c==3) goto done;
             if (c=='\t') { mac_dispatch(&g_ms,ME_CMDTAB,0,0); damage_ui(); }
             else if (c==' ') { mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,1); gfx_damage(spot_panel_rect()); }
@@ -4423,25 +4625,38 @@ void mac_host_click(int app, struct gfx_rect c, int x, int y)
     if (wi < 0) return;
     content_click(wi, c, x, y);
 }
-void mac_host_key(int app, int ch)
+void mac_host_key_ev(int app, const struct kbd_ev *ev)
 {
-    if (app < 0 || app >= MA_N) return;
+    if (app < 0 || app >= MA_N || !ev) return;
     if (!g_core_inited) mac_core_init();
-    if (app == MA_SAFARI && g_text_focus == 1) { (void)mac_text_key(ch); return; }
+    if (app == MA_SAFARI && g_text_focus == 1) { (void)mac_text_key(ev); return; }
     if (app == MA_SAFARI && g_text_focus == 0) {
-        if (ch == 27 && g_safari_dlpanel) { g_safari_dlpanel = 0; return; }
-        if (ch == 19 || ch == 4) { safari_download(g_safari_path); return; }
+        if (ev->code == KEV_ESC && g_safari_dlpanel) { g_safari_dlpanel = 0; return; }
+        if (ev->code == KEV_CHAR && (ev->ch == 19 || ev->ch == 4)) { safari_download(g_safari_path); return; }
     }
-    if (app == MA_NOTES  && g_text_focus == 3) { (void)mac_text_key(ch); return; }
-    if (app == MA_TERMINAL && g_text_focus == 2) { (void)mac_text_key(ch); return; }
-    if (app == MA_CALC) {
-        char k = (char)ch, ks[2];
+    if (app == MA_NOTES  && g_text_focus == 3) { (void)mac_text_key(ev); return; }
+    if (app == MA_TERMINAL && g_text_focus == 2) { (void)mac_text_key(ev); return; }
+    if (app == MA_CALC && ev->code == KEV_CHAR) {
+        char k = (char)ev->ch, ks[2];
         if ((k >= '0' && k <= '9') || k == '+' || k == '-' || k == '*' ||
             k == '/' || k == '=') {
             ks[0] = k; ks[1] = 0;
             calc_key(ks);
         }
     }
+}
+/* 兼容单字节入口（经典桌面旧桥）：按单字符构造事件后走同一逻辑 */
+void mac_host_key(int app, int ch)
+{
+    struct kbd_ev ev;
+    unsigned char uc = (unsigned char)ch;
+    ev.mods = 0; ev.ch = 0;
+    if (uc == 27) ev.code = KEV_ESC;
+    else if (uc == '\n' || uc == '\r') ev.code = KEV_ENTER;
+    else if (uc == 8 || uc == 127) ev.code = KEV_BACKSPACE;
+    else if (uc == '\t') ev.code = KEV_TAB;
+    else { ev.code = KEV_CHAR; ev.ch = uc; }
+    mac_host_key_ev(app, &ev);
 }
 void mac_host_scroll(int app, int dy)
 {
