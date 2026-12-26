@@ -24,6 +24,27 @@ struct gfx_point { int x, y; };
 
 #define GFX_MAX_DIRTY 32   /* 脏矩形表固定上限：满了就退化为整屏重绘，绝不动态分配 */
 
+/* ---------------------------------------------------------------------------
+ * Rust 共用几何内核开关（Mac 桌面 + 经典桌面共用）：
+ *   - 定义 LOONGOS_DESKGEOM_RUST 时，下面 10 个函数由 rust/deskgeom.rs 提供，
+ *     此处仅保留与 C 版逐字一致的 extern 声明（build.sh 的 CFLAGS 带此宏）；
+ *   - 不定义时走原 static inline C 实现，供宿主差分与随时回退。
+ * -------------------------------------------------------------------------*/
+#ifdef LOONGOS_DESKGEOM_RUST
+struct gfx_rect gfx_rect_norm(struct gfx_rect r);
+int gfx_rect_valid(struct gfx_rect r);
+int gfx_hit(struct gfx_rect r, int px, int py);
+struct gfx_rect gfx_clip(struct gfx_rect r, int sw, int sh);
+int gfx_overlap(struct gfx_rect a, struct gfx_rect b);
+struct gfx_rect gfx_intersect(struct gfx_rect a, struct gfx_rect b);
+struct gfx_rect gfx_union(struct gfx_rect a, struct gfx_rect b);
+struct gfx_win { struct gfx_rect r; int z; };
+int gfx_pick_top(const struct gfx_win *wins, int n, int px, int py);
+int gfx_top_z(const struct gfx_win *wins, int n);
+int gfx_dirty_add(struct gfx_rect *dirty, int *n, int cap,
+                  struct gfx_rect add, int sw, int sh);
+#else
+
 /* ---- 基础 ---- */
 
 /* 规范化：把负宽高翻正（右/下对齐到左上），零宽高保持零 */
@@ -166,4 +187,5 @@ static inline int gfx_dirty_add(struct gfx_rect *dirty, int *n, int cap,
     return 1;
 }
 
+#endif /* LOONGOS_DESKGEOM_RUST */
 #endif /* LOONGOS_GFX_H */

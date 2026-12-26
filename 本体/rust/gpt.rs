@@ -16,11 +16,10 @@
  *
  * 内存账：1 个 512B 扇区缓冲 + 1 份 80B 头摘要 + 4B 就绪标志，与 C 版同量级。
  * ==========================================================================*/
-#![no_std]
-#![allow(non_snake_case)]
-
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_void};
+
+use crate::KernelCell;
 
 /* ---------------- 与 gpt.h 严格一致的 ABI 类型 ---------------- */
 const SECTOR: usize = 512;
@@ -97,32 +96,11 @@ extern "C" {
     fn blk_read(lba: u64, buf: *mut c_void, nsec: u32) -> c_int;
     fn blk_write(lba: u64, buf: *const c_void, nsec: u32) -> c_int;
     fn fs_mount_disk(part_lba: u64, nblocks: u32) -> c_int;
-    #[cfg(not(target_os = "none"))]
-    fn abort() -> !;
 }
-
-#[cfg(target_os = "none")]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop { core::hint::spin_loop(); }
-}
-#[cfg(not(target_os = "none"))]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    unsafe { abort() }
-}
-/* 宿主 staticlib 的 core 目标文件带 DW.ref.rust_eh_personality 引用；
- * panic=abort 下不会走到 unwind，这里提供空桩让系统 cc 顺利链接。 */
-#[cfg(not(target_os = "none"))]
-#[no_mangle]
-pub extern "C" fn rust_eh_personality() {}
 
 /* ---------------- 内部状态（.bss 极小，与 C 版同布局） ----------------
  * 内核当前只有主核访问 GPT 门面（从核不调用块设备/分区 API），与 C 版
- * 文件级 static 同一并发假设；用显式 Sync 声明表达这一不变式。 */
-struct KernelCell<T>(UnsafeCell<T>);
-unsafe impl<T> Sync for KernelCell<T> {}
-
+ * 文件级 static 同一并发假设；KernelCell 在 lib.rs 中定义。 */
 static SEC: KernelCell<[u8; SECTOR]> = KernelCell(UnsafeCell::new([0; SECTOR]));
 static ST: KernelCell<GptInfo> = KernelCell(UnsafeCell::new(GptInfo::zero()));
 static READY: KernelCell<c_int> = KernelCell(UnsafeCell::new(0));

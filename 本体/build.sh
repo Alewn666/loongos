@@ -9,7 +9,9 @@
 #   * 「未登记源文件检查」会在有 .c 没写进清单时直接 fail fast，杜绝静默漏编译。
 # 新增一个 C 驱动/命令模块：只需要在 KERN_SRCS 里加一个文件名（一处）。
 # Rust no_std 模块走 rust/ 子目录 + rust/build_rust.sh 产出静态库，在链接行追加；
-# 首个试点是 GPT 分区驱动（rust/gpt.rs，C 版对照基线保留在 rust/baseline/gpt.c）。
+# 统一 crate rust/lib.rs 含 GPT 分区驱动（rust/gpt.rs）、Mac+经典桌面共用几何内核
+# （rust/deskgeom.rs）与 Mac 桌面窗口内核（rust/macwm.rs）；C 版基线分别保留在
+# rust/baseline/gpt.c、gfx.h（不定义 LOONGOS_DESKGEOM_RUST 时）与 rust/baseline/macwm.c。
 set -e
 cd "$(dirname "$0")"
 
@@ -18,7 +20,7 @@ CROSS=aarch64-linux-gnu-
 # ARM64 上未对齐访问 Normal 内存通常没事，但访问 Device-nGnRnE 的 MMIO / 配置空间
 # 会直接 data abort（NISV），在真机上是「偶发一次就异常」的典型来源；TCG 不较真所以
 # 以前没暴露。boot.S 只负责开 NEON，这里负责让 C 代码在 ARM 上对齐安全。
-CFLAGS="-nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing -mcpu=cortex-a57 -mstrict-align -O2 -Wall ${EXTRA_CFLAGS:-}"
+CFLAGS="-nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing -mcpu=cortex-a57 -mstrict-align -O2 -Wall -DLOONGOS_DESKGEOM_RUST ${EXTRA_CFLAGS:-}"
 # 用户程序：独立 ELF，链在用户区（kernel.c 的 run 校验 vaddr 必须在 [USER_BASE,USER_END)）
 # ⚠️ USER_BASE 现为 0x40300000（第六十二轮图片解码 + 内嵌 dino.png 后上移），
 #    用户程序链在 -Ttext=0x40308000；该值必须落在 [USER_BASE,USER_END) 内，
@@ -31,7 +33,7 @@ KERN_SRCS="boot.S kernel.c fs.c crypto.c usb_kbd.c \
            blkdev.c virtio_blk.c virtio_blk_legacy.c virtio_scsi.c virtio_net.c \
            net.c tcp.c smp.c nvme.c virtio_rng.c virtio_input.c pci.c \
            nic.c e1000.c rtl8139.c \
-           gfx.c gfxterm.c desktop.c macwm.c macdesktop.c imgdec.c virtio_gpu.c \
+           gfx.c gfxterm.c desktop.c macdesktop.c imgdec.c virtio_gpu.c \
            deskextra.c browser.c"
 # 由源码名派生目标文件名（.S / .c → .o）
 OBJS=""
@@ -129,7 +131,7 @@ sh rust/build_rust.sh
 # 不回收会把 ~176KB 未用格式化/除法代码拖进镜像；C 侧仍按原段布局链接。
 ${CROSS}ld --gc-sections -T linker.ld -o kernel.elf $OBJS \
     build/hello_blob.o build/bad_blob.o build/hang_blob.o build/cat_blob.o build/args_blob.o build/dino_blob.o \
-    rust/libgpt_aarch64.a
+    rust/libloongrust_aarch64.a
 ${CROSS}objdump -h kernel.elf | head -12
 
 # --- 启动期 fw_cfg DMA 缓冲「真实 RAM 归属」守卫（2026-11-11 二次勘误后重写）------
