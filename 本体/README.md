@@ -567,3 +567,49 @@ CSV 缓冲 4 KB（简单逗号换行拼接，不处理引号/逗号转义），S
 四则与 `SUM` 区间（无小数/百分比/格式/更多函数）；无撤销重做、富文本、插图与多文档管理；macOS
 桌面下放映模式按 Esc 会被 Safari 转义序列状态机先行消费，需点右上角「退出」按钮（经典桌面 Esc 可退）。
 最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（27,123,712 字节，MD5 `3fd4d0df5ce8b2ba368c32df5086969a`）。
+
+## 桌面丝滑优化：壁纸缓存 + 局部脏区 + 遮挡剔除 + 阴影裁剪（2026-12-26）
+
+目标：让桌面操作更快、「窗口拖动/输入更丝滑」。先用临时探针在 QEMU TCG（800×600）逐帧实测
+`gfx_present()` 热点：鼠标微动 **43.9 ms/帧**（其中壁纸 43.77 ms）、聚焦搜索输入 **51.5 ms/帧**
+（壁纸 48.18 ms）、拖动 Finder **47.0 ms/帧**（壁纸 44.64 ms）。根因是 `wall_glow()` 不看裁剪区
+对 800×600 全屏固定扫 4 团光晕、逐像素还调 1×1 `gfx_fill()`，加上键盘/Spotlight/通知/滚动等
+大量 `gfx_damage(full())` 整屏脏区、`draw_windows()` 无遮挡剔除、CJK 字形每次重做二分与
+`gfx_blend` 逐像素 `/255`。
+
+| 场景（800×600，周期换算毫秒） | 优化前 | 优化后 | 拆分：壁纸 / 窗口 / 其余 |
+| --- | --- | --- | --- |
+| 鼠标微动 ×20 | 43.9 ms/帧 | **0.134 ms/帧** | 0.010 / 0.109 / 0.012 |
+| 聚焦搜索 +5~6 键 | 51.5 ms/帧 | **2.623 ms/帧** | 0.348 / 0.439 / 1.830 |
+| 拖动 Finder ×6 | 46~47 ms/帧 | **1.156 ms/帧** | 0.408 / 0.633 / 0.112 |
+| 空闲 1.2s | presents 0 | **presents 0 / redraws 0** | — |
+
+改动要点：
+
+| 层面 | 改动 |
+|---|---|
+| 壁纸 | `wall_glow()` 范围先夹到 `gfx_clip_current()`，经 `gfx_fb_ptr()` / `gfx_fb_stride()` 直接写 framebuffer，不再逐像素调 `gfx_fill`；新增离屏壁纸缓存 `g_wcache`（`W*H*4 ≤ 4 MB` 时 `kzalloc`，尺寸/配色变化重建，退出 `wall_cache_drop()` 释放，申请失败回退按脏区直画；图片壁纸仍走 `gfx_image_draw`；渐变+光晕公式未变，像素逐字节一致） |
+| 局部脏区 | 新增 `damage_window / damage_focus_win / spot_panel_rect / notice_panel_rect`；键盘文本输入、Spotlight 开关与输入、通知点击、Safari 链接悬停与下载面板、Safari 方向键滚动、托管经典 App 按键、贪吃蛇 tick 等改只脏对应窗口/面板，不再 `gfx_damage(full())` |
+| 遮挡剔除 | `draw_windows()` 新增 `win_covered_by_higher()`：脏区完全落在更高层窗口不透明内矩形（圆角半径收缩后的内容区）时跳过整窗绘制；打开动画按 `OSC2` 缩放同步计算 |
+| 字形快路径 | `glyph()` 增加 64 槽 CJK 直接映射缓存（命中跳过 `fb_query_glyph` 二分与 4bpp 展开）；`gfx_text()` 对 CJK 也做裁剪外跳过；4bpp 前景 RGB 分量外提 |
+| 混合除法 | `div255(v)=(v+1+(v>>8))>>8`（`v∈[0,65025]` 与 `v/255` 逐值相等）替代逐像素 `/255`；`gfx_blend` 行外预乘 `src*alpha` 与 `ia=255-alpha` |
+| 阴影裁剪 | `shadow_outside_body()`：拖动双层投影与静态单层投影只混合到窗口主体外（右/下两条带 + 4 个 9×9 圆角缺口），主体必盖住的内部像素不再混合；拖动逐帧 11 张截图与改前逐像素完全一致（滤镜/圆角缺口处也一样） |
+| 性能计数 | 只读诊断符号 `g_mac_present_cyc/wall_cyc/win_cyc/rest_cyc`、`g_mac_present_n/redraw_n`、`g_mac_frq`（不写入 `help` / 菜单） |
+| 测试 | 新增 `test_perf_desktop.py`（4 场景 + Spotlight 开/关面板像素恢复判据 + 阈值断言 + `/tmp/loongos_perf_desktop.json`），登记进 `check.sh` L2「桌面性能基准」 |
+
+判据：`test_perf_desktop.py` **ALL PASS**（鼠标 0.134ms <1.2、聚焦输入 2.623ms <8.0、
+拖动 1.156ms <6.0、空闲 presents/redraws=0，Spotlight 关闭后面板区残留差异 0 px）；
+`test_office.py` 38/38、`test_macdesktop.py` 10/10、`test_drag_render.py` ALL PASS（固定 UI 差异 0.0000）、
+`test_drag_close_open.py` 37/37、`test_desktop_u.py` 25/25、`test_kbd_desktop_w.py` ALL PASS、
+`test_desktop_bridge.py` 26/26、`test_desktop_apps.py` 22/22、`test_desktop_interact.py` 10/10、
+`test_desktop_newapps.py` 20/20、`test_desk_extra.py` 25/25、`test_minimize.py` ALL PASS、
+`test_font_w.py` 13/13、`test_framebuffer.py` PASS、`test_boot_desktop.py` 3/3、
+`test_resolution.py` 11/11、`test_mousecal.py` PASS、`test_mousemove.py` ALL PASS、
+`test_stage4_fs.py` 28/28、`test_browser.py` 53/53、`test_behavior.py --compare golden_behavior.txt`
+逐字一致、`sh check.sh -l 0` PASS（余量 1,015,808 B）、新 ISO `test_iso_boot.py` 12/12。
+最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（27,133,952 字节，MD5 `863dffa5ce5a18bbf9f38f5cd70c7ec3`）。
+
+边界：窗口内容仍逐帧重画，未做窗口离屏缓存 / save-under（拖动为旧+新两块矩形并集）；脏区表 32 槽，
+超过会整体退回整屏；无 GPU 合成与垂直同步；性能阈值按 800×600、无外接图片壁纸标定；窗口内
+Finder 文件格等悬停高亮在鼠标快速移出后要等该窗口下次重绘才清除（历史行为，本轮未改以免增加
+鼠标移动重绘量）。

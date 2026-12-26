@@ -109,6 +109,14 @@ static u64  g_click_ct;            /* 上次点击时刻（cntpct_el0，双击�
 static inline u64 md_cnt(void) { u64 v; __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v)); return v; }
 static inline u64 md_frq(void) { u64 v; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v)); return v ? v : 62500000ull; }
 
+/* 61.0-perf：桌面呈现性能计数（诊断符号，只供性能基准/回归读取，不进 help/菜单）。
+ * g_mac_present_cyc/n：有脏区的 gfx_present 总周期/帧数（整帧真实开销）；
+ * g_mac_redraw_n：redraw 回调次数；wall/win/rest 三段累计周期（壁纸/窗口/其它）。
+ * 用 cntpct 物理周期计，换算毫秒除以 md_frq()。 */
+volatile u64 g_mac_present_cyc, g_mac_wall_cyc, g_mac_win_cyc, g_mac_rest_cyc;
+volatile u32 g_mac_present_n, g_mac_redraw_n;
+volatile u32 g_mac_frq;     /* cntfrq 缓存（性能基准换算毫秒；启动时写一次） */
+
 #define FINDER_SW 132
 static int  g_finder_file = -1;    /* 文件网格选中项，-1=无 */
 static int  g_finder_density = 1;  /* 工具栏右侧四格：每行 3/4/5/6 个（默认 4） */
@@ -238,6 +246,39 @@ static void damage_ui(void) {
         if(w->state==MW_FULL){r.x=0;r.y=MBAR_H;r.w=W;r.h=H-MBAR_H;}
         damage_pad(r,WIN_PAD);
     }
+}
+
+/* 61.0-perf：单个窗口（含阴影/圆角）的脏区；全屏态用全屏矩形 */
+static void damage_window(struct mac_win *w) {
+    if (!w || !w->used || w->hidden_by_app || w->state == MW_MIN) return;
+    struct gfx_rect r = (w->state == MW_FULL)
+        ? (struct gfx_rect){0, MBAR_H, gfx_width(), gfx_height() - MBAR_H}
+        : (struct gfx_rect){w->b.x, w->b.y, w->b.w, w->b.h};
+    damage_pad(r, WIN_PAD);
+}
+
+/* 61.0-perf：聚焦窗口脏区（含阴影/圆角）。键盘输入、滚动等「只改当前窗口」
+ * 的操作不再整屏重绘（原实现这些高频输入路径都 gfx_damage(full())，全屏
+ * 48 万像素陪跑）。全屏态窗口占满菜单栏以下，仍按全屏矩形登记。 */
+static void damage_focus_win(void) {
+    int fw = g_ms.focused_win;
+    if (fw >= 0 && g_ms.wins[fw].used && !g_ms.wins[fw].hidden_by_app &&
+        g_ms.wins[fw].state != MW_MIN) {
+        damage_window(&g_ms.wins[fw]);
+        return;
+    }
+    damage_ui();
+}
+
+/* 61.0-perf：聚焦搜索面板（含投影）的脏区。输入/退格/开关只重绘面板这一块，
+ * 不再触发全屏重绘；关面板时同一块脏区会把底下壁纸+窗口重新合成回来。 */
+static struct gfx_rect spot_panel_rect(void) {
+    return (struct gfx_rect){gfx_width()/2 - 218, 80, 436, 352};
+}
+
+/* 61.0-perf：统一通知面板（含气泡与投影）的脏区 */
+static struct gfx_rect notice_panel_rect(void) {
+    return (struct gfx_rect){gfx_width() - 320, MBAR_H, 320, 200};
 }
 
 /* 渲染层字符串等值比较与中文菜单映射。
@@ -398,9 +439,23 @@ static const u32 GLOW_A[3] = {0x2e6fd0, 0x2e9fd0, 0xb04f9e};
 static const u32 GLOW_B[3] = {0x7a4fd0, 0x4f7ad0, 0x6a2fb0};
 static const u32 GLOW_C[3] = {0x1f9e9e, 0x1f9e6a, 0xd06a4f};
 
+/* 光晕定义表：缓存整屏绘制与直写回退共用同一组参数，防止两处布局漂移。 */
+struct wall_glow_def { int cx, cy, rad; u32 rgb; int max_a; };
+static void wall_glow_defs(int W, int H, int k, struct wall_glow_def *g) {
+    g[0] = (struct wall_glow_def){W*72/100, H*26/100, H*2/5,  GLOW_B[k], 120};
+    g[1] = (struct wall_glow_def){W*72/100, H*26/100, H*3/10, GLOW_A[k], 110};
+    g[2] = (struct wall_glow_def){W*14/100, H*74/100, H*2/5,  GLOW_A[k], 100};
+    g[3] = (struct wall_glow_def){W*10/100, H*82/100, H*1/4,  GLOW_C[k], 90};
+}
+
 /* 光晕必须按「渐变底色 + 固定 alpha」算出不透明色再写入，不能拿 framebuffer 当前
  * 像素做混合——否则局部脏区重绘时，同一块光晕会被二次叠加，屏幕上留下比周围更亮
- * 的方形残影（关窗后尤其明显）。这里自己算底色，保证任意次数重绘结果完全一致。 */
+ * 的方形残影（关窗后尤其明显）。这里自己算底色，保证任意次数重绘结果完全一致。
+ *
+ * 61.0-perf：循环范围先按当前裁剪区收紧，且直接写帧缓冲。
+ * 旧实现固定遍历整圆外接框（800x600 下 4 团合计 505,251 次迭代、43 万次圆内
+ * 像素各 4 次整数除法），并且每个像素调一次 1x1 gfx_fill（又做一遍裁剪计算）；
+ * 哪怕只脏一个 20x20 的光标，也要白扫 44ms —— 这正是窗口「不丝滑」的主因。 */
 static void wall_glow(int cx, int cy, int rad, u32 rgb, int max_a) {
     int W = gfx_width(), H = gfx_height();
     int k = g_wall_idx; if (k<0||k>2) k=0;
@@ -410,20 +465,79 @@ static void wall_glow(int cx, int cy, int rad, u32 rgb, int max_a) {
     int rr = rad*rad;
     int x0 = cx-rad < 0 ? 0 : cx-rad, x1 = cx+rad >= W ? W-1 : cx+rad;
     int y0 = cy-rad < 0 ? 0 : cy-rad, y1 = cy+rad >= H ? H-1 : cy+rad;
+    struct gfx_rect c = gfx_clip_current();
+    if (x0 < c.x) x0 = c.x;
+    if (y0 < c.y) y0 = c.y;
+    if (x1 > c.x + c.w - 1) x1 = c.x + c.w - 1;
+    if (y1 > c.y + c.h - 1) y1 = c.y + c.h - 1;
+    if (x0 > x1 || y0 > y1) return;
+    uint32_t *base = gfx_fb_ptr();
+    int stride = gfx_fb_stride();
+    if (!base) return;
     for (int y=y0; y<=y1; y++) {
         int t = H>1 ? (y*255)/(H-1) : 0;
         int dr = tr + (br-tr)*t/255, dg = tg + (bg-tg)*t/255, db = tb + (bb-tb)*t/255;
         int dy = y - cy;
+        uint32_t *row = base + (u64)(u32)y * (u32)stride;
         for (int x=x0; x<=x1; x++) {
             int dx = x - cx, d2 = dx*dx + dy*dy;
             if (d2 >= rr) continue;
             int t2 = (d2*256)/rr;
             int a = max_a - (max_a*t2)/256;
             if (a <= 0) continue;
-            u32 c = GFX_RGB((sr*a + dr*(255-a))/255,
-                            (sg*a + dg*(255-a))/255,
-                            (sb*a + db*(255-a))/255);
-            gfx_fill((struct gfx_rect){x,y,1,1}, c);
+            row[x] = GFX_RGB((sr*a + dr*(255-a))/255,
+                             (sg*a + dg*(255-a))/255,
+                             (sb*a + db*(255-a))/255);
+        }
+    }
+    __asm__ volatile("" ::: "memory");
+}
+
+/* ---- 61.0-perf：壁纸离屏缓存 ------------------------------------------------
+ * 渐变 + 4 团光晕是静态图案（只随配色/分辨率变），旧实现每次重绘都要按脏区重算。
+ * 首次需要时整屏算一次存进堆（800x600 约 1.9MB；上限 4MB 防挤占 8MB 内核堆），
+ * 之后每次重绘只走 gfx_blit 行拷贝。分辨率/配色变化自动重建；图像壁纸、超大
+ * 分辨率或 kzalloc 失败时回退到「裁剪后直写」路径，不依赖缓存也能正确显示。
+ * 像素与旧实现逐字节一致（同一套整数公式，缓存只是把整屏结果记下来）。
+ * 退出桌面时释放，避免长期占用堆影响浏览器/图片解码。 */
+#define WALL_CACHE_MAX_BYTES (4u * 1024u * 1024u)
+static u32 *g_wcache;
+static int  g_wcache_w, g_wcache_h, g_wcache_k = -1;
+
+static void wall_cache_drop(void) {
+    if (g_wcache) { kfree(g_wcache); g_wcache = 0; }
+    g_wcache_k = -1;
+}
+
+/* 整屏生成壁纸像素：渐变底色 → 4 团光晕依序覆盖（与 wall_glow 公式逐字一致） */
+static void wall_paint_buf(u32 *buf, int W, int H, int k) {
+    int tr=(int)((WALL_T[k]>>16)&255), tg=(int)((WALL_T[k]>>8)&255), tb=(int)(WALL_T[k]&255);
+    int br=(int)((WALL_B[k]>>16)&255), bg=(int)((WALL_B[k]>>8)&255), bb=(int)(WALL_B[k]&255);
+    struct wall_glow_def gl[4];
+    wall_glow_defs(W, H, k, gl);
+    for (int y=0; y<H; y++) {
+        int t = H>1 ? (y*255)/(H-1) : 0;
+        int gr = tr + (br-tr)*t/255, gg = tg + (bg-tg)*t/255, gb = tb + (bb-tb)*t/255;
+        u32 *row = buf + (u64)(u32)y * (u32)W;
+        u32 c0 = GFX_RGB(gr, gg, gb);
+        for (int x=0; x<W; x++) row[x] = c0;
+        for (int i=0; i<4; i++) {
+            int dy = y - gl[i].cy, rr = gl[i].rad * gl[i].rad;
+            if (dy*dy >= rr) continue;
+            int xa = gl[i].cx - gl[i].rad, xb = gl[i].cx + gl[i].rad;
+            if (xa < 0) xa = 0;
+            if (xb >= W) xb = W - 1;
+            int sr=(int)((gl[i].rgb>>16)&255), sg=(int)((gl[i].rgb>>8)&255), sb=(int)(gl[i].rgb&255);
+            for (int x=xa; x<=xb; x++) {
+                int dx = x - gl[i].cx, d2 = dx*dx + dy*dy;
+                if (d2 >= rr) continue;
+                int t2 = (d2*256)/rr;
+                int a = gl[i].max_a - (gl[i].max_a*t2)/256;
+                if (a <= 0) continue;
+                row[x] = GFX_RGB((sr*a + gr*(255-a))/255,
+                                 (sg*a + gg*(255-a))/255,
+                                 (sb*a + gb*(255-a))/255);
+            }
         }
     }
 }
@@ -433,26 +547,42 @@ static void draw_wallpaper(void) {
     int k = g_wall_idx; if (k<0||k>2) k=0;
     /* 壁纸如果选了真实图片：等比裁切铺满（没有图片就退回渐变，不留空屏） */
     if (g_wall_img && g_img_px) {
+        if (g_wcache) wall_cache_drop();      /* 图片壁纸期间把堆让给图片解码/浏览器 */
         struct gfx_rect full = {0,0,W,H};
         gfx_image_draw((const unsigned int *)g_img_px, g_img_w, g_img_h, full, 2);
         return;
     }
-    /* 逐行按绝对 y 算色：gfx_vgrad 会按裁剪后的高度重算 t，局部重绘时
-       同一行颜色和全屏时不同，关窗/拖窗后会留下一块明显色差。 */
+    /* 61.0-perf：渐变壁纸走离屏缓存；尺寸/配色变化或首次进入时重建 */
+    if (!g_wcache || g_wcache_w != W || g_wcache_h != H || g_wcache_k != k) {
+        wall_cache_drop();
+        if ((u64)W * (u64)H * 4u <= WALL_CACHE_MAX_BYTES)
+            g_wcache = (u32 *)kzalloc((u32)((u64)W * (u64)H * 4u));
+        if (g_wcache) {
+            wall_paint_buf(g_wcache, W, H, k);
+            g_wcache_w = W; g_wcache_h = H; g_wcache_k = k;
+        }
+    }
+    if (g_wcache) { gfx_blit(g_wcache, W, H, 0, 0); return; }
+
+    /* 回退路径（超大分辨率 / kzalloc 失败）：按当前裁剪直接算，公式同缓存 */
     {
         int tr=(int)((WALL_T[k]>>16)&255), tg=(int)((WALL_T[k]>>8)&255), tb=(int)(WALL_T[k]&255);
         int br=(int)((WALL_B[k]>>16)&255), bg=(int)((WALL_B[k]>>8)&255), bb=(int)(WALL_B[k]&255);
-        for (int y=0; y<H; y++) {
+        struct gfx_rect c = gfx_clip_current();
+        int ya = c.y < 0 ? 0 : c.y;
+        int yb = c.y + c.h - 1; if (yb > H - 1) yb = H - 1;
+        for (int y=ya; y<=yb; y++) {
             int t = H>1 ? (y*255)/(H-1) : 0;
             gfx_fill((struct gfx_rect){0,y,W,1},
                      GFX_RGB(tr+(br-tr)*t/255, tg+(bg-tg)*t/255, tb+(bb-tb)*t/255));
         }
     }
-    /* 柔和径向光晕：边缘二次衰减，无实心圆硬边。几团错落叠出层次。 */
-    wall_glow(W*72/100, H*26/100, H*2/5, GLOW_B[k], 120);
-    wall_glow(W*72/100, H*26/100, H*3/10, GLOW_A[k], 110);
-    wall_glow(W*14/100, H*74/100, H*2/5, GLOW_A[k], 100);
-    wall_glow(W*10/100, H*82/100, H*1/4, GLOW_C[k], 90);
+    {
+        struct wall_glow_def gl[4];
+        wall_glow_defs(W, H, k, gl);
+        for (int i=0; i<4; i++)
+            wall_glow(gl[i].cx, gl[i].cy, gl[i].rad, gl[i].rgb, gl[i].max_a);
+    }
 }
 
 /* 桌面上的图片图标：缩略图直接从解码缓冲缩放绘制，不是贴图占位 */
@@ -1979,8 +2109,78 @@ static void draw_window_content(int app, struct gfx_rect c, int focused) {
     gfx_clip_pop();
 }
 
+/* 61.0-perf：遮挡剔除辅助 —— 判断严格高于 pick（按 (z<<4)|i 键）的窗口
+ * 是否完整盖住当前裁剪区。用「星体收缩圆角半径」后的内矩形作为不透明区：
+ * 该矩形内不会再露出任何圆角/阴影下的背景像素，跳过下层窗口不改一像素。 */
+static int win_covered_by_higher(int pick, long key, struct gfx_rect clip) {
+    for (int i = 0; i < MAC_NWIN; i++) {
+        if (i == pick) continue;
+        struct mac_win *h = &g_ms.wins[i];
+        if (!h->used || h->hidden_by_app) continue;
+        if (h->state != MW_NORMAL && h->state != MW_FULL) continue;
+        long hk = ((long)h->z << 4) | (long)i;
+        if (hk <= key) continue;
+        struct gfx_rect b = (h->state == MW_FULL)
+            ? (struct gfx_rect){0, MBAR_H, gfx_width(), gfx_height() - MBAR_H}
+            : (struct gfx_rect){h->b.x, h->b.y, h->b.w, h->b.h};
+        if (i == g_anim_win && g_anim_t < ANIM_STEPS) {
+            static const unsigned char OSC2[ANIM_STEPS+1] = {0, 88, 96, 99, 100};
+            int pct = OSC2[g_anim_t > ANIM_STEPS ? ANIM_STEPS : g_anim_t];
+            int dw2 = b.w * pct / 100, dh2 = b.h * pct / 100;
+            b.x += (b.w - dw2) / 2; b.y += (b.h - dh2) / 2;
+            b.w = dw2; b.h = dh2;
+        }
+        int cx0 = b.x + WINTITLE_R, cy0 = b.y + WINTITLE_R;
+        int cw = b.w - 2 * WINTITLE_R, ch = b.h - 2 * WINTITLE_R;
+        if (cw <= 0 || ch <= 0) continue;
+        if (clip.x >= cx0 && clip.y >= cy0 &&
+            clip.x + clip.w <= cx0 + cw && clip.y + clip.h <= cy0 + ch)
+            return 1;
+    }
+    return 0;
+}
+
+/* 61.0-perf：窗口阴影只画在主体（不透明白色圆角矩形）之外。
+   旧版对整块 dr.w×dr.h 逐像素混合再被主体全部盖掉；拖动时两层 500×360 阴影
+   多算约 30 万像素混合，是拖动帧剩余的最大热点。这里把阴影裁剪到主体外接框
+   之外的右/下两条带 + 4 个圆角缺口（即主体不覆盖的像素），其余像素最终本就会
+   被主体/外描边整块覆盖，逐像素结果与旧版完全一致。 */
+static void shadow_outside_body(struct gfx_rect body, struct gfx_rect r, u32 rgb, int rad, int alpha) {
+    struct gfx_rect rr[7];
+    int n = 0;
+    int bx2 = body.x + body.w, by2 = body.y + body.h;
+    int sx2 = r.x + r.w, sy2 = r.y + r.h;
+    if (sx2 > bx2) rr[n++] = (struct gfx_rect){bx2, r.y, sx2 - bx2, r.h};
+    if (sy2 > by2) rr[n++] = (struct gfx_rect){r.x, by2, r.w, sy2 - by2};
+    int cr = rad < 0 ? 0 : rad;
+    if (cr > body.w / 2) cr = body.w / 2;
+    if (cr > body.h / 2) cr = body.h / 2;
+    if (cr > 0) {
+        struct gfx_rect cs[4] = {
+            {body.x, body.y, cr, cr},
+            {body.x + body.w - cr, body.y, cr, cr},
+            {body.x, body.y + body.h - cr, cr, cr},
+            {body.x + body.w - cr, body.y + body.h - cr, cr, cr},
+        };
+        for (int i = 0; i < 4; i++) {
+            int ix0 = cs[i].x > r.x ? cs[i].x : r.x;
+            int iy0 = cs[i].y > r.y ? cs[i].y : r.y;
+            int ix1 = cs[i].x + cs[i].w < sx2 ? cs[i].x + cs[i].w : sx2;
+            int iy1 = cs[i].y + cs[i].h < sy2 ? cs[i].y + cs[i].h : sy2;
+            if (ix1 > ix0 && iy1 > iy0)
+                rr[n++] = (struct gfx_rect){ix0, iy0, ix1 - ix0, iy1 - iy0};
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        gfx_clip_push(rr[i]);
+        gfx_blend_roundrect(r, rgb, rad, alpha);
+        gfx_clip_pop();
+    }
+}
+
 static void draw_windows(void) {
     int H = gfx_height();
+    struct gfx_rect clip = gfx_clip_current();
     /* 按 z 从低到高逐层绘制。不假设 z 落在 1..MAC_NWIN：
        逻辑层 z 是单调计数，若按 z==pass+1 取窗口，z 越界后该窗口会整块不画
        ——这正是「拖动时窗口突然消失」的根因（60.0-U）。用 (z<<4)|下标 作唯一
@@ -1999,6 +2199,9 @@ static void draw_windows(void) {
         }
         if (pick < 0) break;
         last = best;
+        /* 61.0-perf：这块脏区被更高层窗口完全盖住 → 下层窗口看不见，跳过整窗。
+           焦点窗口内打字/滚动时不再把下面叠着的所有窗口重画一遍再被盖掉。 */
+        if (win_covered_by_higher(pick, best, clip)) continue;
         struct mac_win *w = &g_ms.wins[pick];
         struct gfx_rect r = {w->b.x, w->b.y, w->b.w, w->b.h};
         if (w->state == MW_FULL) { r.x=0; r.y=MBAR_H; r.w=gfx_width(); r.h=H-MBAR_H; }
@@ -2019,10 +2222,10 @@ static void draw_windows(void) {
         /* 阴影：拖动中窗口「离开桌面」——投影更大更淡，底下再垫一层近影，
            静态时是贴身的一层深影。 */
         if (dragging) {
-            gfx_blend_roundrect((struct gfx_rect){dr.x+3,dr.y+4,dr.w,dr.h}, C_SHADOW, WINTITLE_R, 28);
-            gfx_blend_roundrect((struct gfx_rect){dr.x+9,dr.y+15,dr.w,dr.h}, C_SHADOW, WINTITLE_R, 34);
+            shadow_outside_body(dr, (struct gfx_rect){dr.x+3,dr.y+4,dr.w,dr.h}, C_SHADOW, WINTITLE_R, 28);
+            shadow_outside_body(dr, (struct gfx_rect){dr.x+9,dr.y+15,dr.w,dr.h}, C_SHADOW, WINTITLE_R, 34);
         } else {
-            gfx_blend_roundrect((struct gfx_rect){dr.x+4,dr.y+6,dr.w,dr.h}, C_SHADOW, WINTITLE_R, 55);
+            shadow_outside_body(dr, (struct gfx_rect){dr.x+4,dr.y+6,dr.w,dr.h}, C_SHADOW, WINTITLE_R, 55);
         }
         /* 外描边：1px 深色边把白窗口从壁纸上「切」出来（macOS 窗口都有这圈细边） */
         gfx_roundrect((struct gfx_rect){dr.x-1,dr.y-1,dr.w+2,dr.h+2},
@@ -2744,15 +2947,15 @@ static void mac_draw_notice(void)
 static int mac_notice_click(int x, int y)
 {
     if (g_notice_panel) {
-        if (hit(mac_notice_clear(), x, y)) { notice_clear(); gfx_damage(full()); return 1; }
+        if (hit(mac_notice_clear(), x, y)) { notice_clear(); gfx_damage(notice_panel_rect()); return 1; }
         if (hit(mac_notice_panel(), x, y)) return 1;
         g_notice_panel = 0;
-        gfx_damage(full());
+        gfx_damage(notice_panel_rect());
         return 1;
     }
     if (desk_notice_recent((unsigned int)tick) && hit(mac_notice_bubble(), x, y)) {
         desk_notify_panel_toggle();
-        gfx_damage(full());
+        gfx_damage(notice_panel_rect());
         return 1;
     }
     return 0;
@@ -2763,6 +2966,7 @@ static int md_rect_ov(struct gfx_rect a, struct gfx_rect b) {
            a.y < b.y + b.h && b.y < a.y + a.h;
 }
 static void mac_redraw(struct gfx_rect r) {
+    u64 pf0 = md_cnt();
     int win_hit = 0;
     for (int i = 0; i < MAC_NWIN; i++) {
         struct mac_win *w = &g_ms.wins[i];
@@ -2773,8 +2977,10 @@ static void mac_redraw(struct gfx_rect r) {
         if (md_rect_ov(r, b)) { win_hit = 1; break; }
     }
     draw_wallpaper();
+    u64 pf1 = md_cnt();
     if (md_rect_ov(r, desk_icon_rect())) draw_desktop_icon();
     if (win_hit) draw_windows();
+    u64 pf2 = md_cnt();
     if (g_ms.launchpad_open) draw_launchpad(); /* 盖住窗口，但菜单栏与 Dock 仍在其上（与 macOS 一致） */
     if (r.y < MBAR_H + 8) draw_menubar();
     if (!any_fullscreen() && r.y + r.h >= gfx_height() - DOCK_H - 48) draw_dock();
@@ -2794,6 +3000,11 @@ static void mac_redraw(struct gfx_rect r) {
         if (mouse_over_text()) gfx_cursor_ibeam(g_mx, g_my);
         else                   gfx_cursor(g_mx, g_my);
     }
+    u64 pf3 = md_cnt();
+    g_mac_redraw_n++;
+    g_mac_wall_cyc += pf1 - pf0;
+    g_mac_win_cyc  += pf2 - pf1;
+    g_mac_rest_cyc += pf3 - pf2;
 }
 
 /* =========================================================================
@@ -3240,7 +3451,7 @@ static int menu_row_at(int x, int y) {
 static void on_right_press(int x, int y) {
     if (g_about_show) { g_about_show=0; gfx_damage(full()); return; }
     if (g_ctx_drawn)  { g_ctx_drawn=0;  gfx_damage(full()); return; }
-    if (g_ms.spotlight_open) { mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,0); gfx_damage(full()); return; }
+    if (g_ms.spotlight_open) { mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,0); gfx_damage(spot_panel_rect()); return; }
     if (g_menu_drawn) { g_menu_drawn=0; damage_ui(); gfx_damage(full()); }
     int wi = top_win_at(x,y);
     if (wi >= 0) {
@@ -3367,7 +3578,7 @@ static void on_press(int x, int y) {
             }
         }
         mac_dispatch(&g_ms, ME_SPOTLIGHT_TOGGLE, 0, 0);
-        gfx_damage(full());
+        gfx_damage(spot_panel_rect());
         return;
     }
     /* 下拉菜单优先吃点击 */
@@ -3721,6 +3932,7 @@ void macdesktop_run(void) {
             g_prev_b[i]=g_ms.wins[i].b;
         }        g_inited=1;
     }
+    g_mac_frq = (u32)md_frq();
     gfx_damage(full());
     gfx_present();
     kputs("[macdesktop] macOS 风格桌面已就绪\n");
@@ -3757,7 +3969,7 @@ void macdesktop_run(void) {
                     struct mac_win *w = &g_ms.wins[i];
                     if (!w->used || w->hidden_by_app || w->app != MA_CL_SNAKE) continue;
                     if (w->state != MW_MIN && classic_host_tick(A_SNAKE)) {
-                        gfx_damage(full());
+                        damage_window(w);
                         md_activity = 1;
                     }
                     break;
@@ -3790,7 +4002,7 @@ void macdesktop_run(void) {
         while (desktop_ring_pop_kbd(&c)) {
             md_activity = 1; md_real_input = 1;
             /* 70.0-desk2：Ctrl+N 切换统一通知面板（与经典桌面共用） */
-            if (c == 14) { desk_notify_panel_toggle(); gfx_damage(full()); continue; }
+            if (c == 14) { desk_notify_panel_toggle(); gfx_damage(notice_panel_rect()); continue; }
             if (g_ms.launchpad_open) {
                 if (c==27) { mac_dispatch(&g_ms,ME_LAUNCHPAD,0,0); gfx_damage(full()); }
                 continue;
@@ -3798,24 +4010,28 @@ void macdesktop_run(void) {
             /* 聚焦搜索打开时键盘先喂给它：可输入、退格、回车执行、Esc 关闭。
                之前只是一个不能输入的装饰面板，用户敲键盘毫无反应。 */
             if (g_ms.spotlight_open) {
-                if (c==27) { mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,0); gfx_damage(full()); }
+                if (c==27) { mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,0); gfx_damage(spot_panel_rect()); }
                 else if (c==13||c==10) {
                     int mask=0,fc=0,cv=0,cval=0;
+                    int launched = 0;
                     mac_spotlight_search(g_spot,&mask,&fc,&cv,&cval);
                     if (mask) { int app=0; while(app<MA_N && !(mask&(1<<app))) app++;
-                                if(app<MA_N) mac_dispatch(&g_ms,ME_LAUNCH,app,0); }
-                    else if (g_spot_fcnt > 0) { spot_open_file(0); }
+                                if(app<MA_N) { mac_dispatch(&g_ms,ME_LAUNCH,app,0); launched = 1; } }
+                    else if (g_spot_fcnt > 0) { spot_open_file(0); launched = 1; }
                     mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,0);
                     g_spot_n=0; g_spot[0]=0;
-                    gfx_damage(full());
+                    /* 真启动了 App/文件才整屏（新窗+菜单栏+面板一起变）；只是关面板就只重画面板区 */
+                    if (launched) { damage_ui(); gfx_damage(full()); }
+                    else gfx_damage(spot_panel_rect());
                 }
-                else if (c==8||c==127) { if(g_spot_n>0){ g_spot[--g_spot_n]=0; gfx_damage(full()); } }
-                else if (c>=32 && c<127) { if(g_spot_n<23){ g_spot[g_spot_n++]=c; g_spot[g_spot_n]=0; } gfx_damage(full()); }
+                else if (c==8||c==127) { if(g_spot_n>0){ g_spot[--g_spot_n]=0; gfx_damage(spot_panel_rect()); } }
+                else if (c>=32 && c<127) { if(g_spot_n<23){ g_spot[g_spot_n++]=c; g_spot[g_spot_n]=0; } gfx_damage(spot_panel_rect()); }
                 continue;
             }
             /* 文本输入焦点：Safari 地址栏 / 备忘录 / 终端（60.0-V）。
-               69.0-desk：统一走 mac_text_key，经典桌面托管时复用同一份逻辑。 */
-            if (mac_text_key(c)) { gfx_damage(full()); continue; }
+               69.0-desk：统一走 mac_text_key，经典桌面托管时复用同一份逻辑。
+               61.0-perf：只重绘聚焦窗口，不再整屏。 */
+            if (mac_text_key(c)) { damage_focus_win(); continue; }
             /* Safari 快捷键：Ctrl+S / Ctrl+D 下载当前页；Esc 关闭下载面板 */
             if (g_ms.focused_win >= 0 && g_ms.wins[g_ms.focused_win].used &&
                 g_ms.wins[g_ms.focused_win].app == MA_SAFARI && g_text_focus == 0) {
@@ -3825,7 +4041,7 @@ void macdesktop_run(void) {
                 }
                 if (c == 27 && g_safari_dlpanel) {
                     g_safari_dlpanel = 0;
-                    gfx_damage(full());
+                    damage_focus_win();
                     continue;
                 }
             }
@@ -3839,7 +4055,7 @@ void macdesktop_run(void) {
                         g_ms.wins[g_ms.focused_win].used &&
                         g_ms.wins[g_ms.focused_win].app == MA_SAFARI) {
                         browser_scroll(c == 'B' ? 6 : -6);
-                        gfx_damage(full());
+                        damage_focus_win();
                     }
                     continue;
                 }
@@ -3851,13 +4067,13 @@ void macdesktop_run(void) {
                 g_ms.wins[g_ms.focused_win].app >= MA_CLASSIC_FIRST) {
                 int ca = mac2classic(g_ms.wins[g_ms.focused_win].app);
                 if (ca >= 0 && classic_host_key(ca, (unsigned char)c)) {
-                    gfx_damage(full());
+                    damage_focus_win();
                     continue;
                 }
             }
             if (c=='q'||c=='Q'||c==3) goto done;
             if (c=='\t') { mac_dispatch(&g_ms,ME_CMDTAB,0,0); damage_ui(); }
-            else if (c==' ') { mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,1); gfx_damage(full()); }
+            else if (c==' ') { mac_dispatch(&g_ms,ME_SPOTLIGHT_TOGGLE,0,1); gfx_damage(spot_panel_rect()); }
             else if (c=='w'||c=='W') {
                 if (g_ms.focused_win>=0) {
                     int fw=g_ms.focused_win;
@@ -3907,7 +4123,16 @@ void macdesktop_run(void) {
                         }
                     } else if (g_safari_hover[0]) {
                         g_safari_hover[0] = 0;
-                        gfx_damage(full());
+                        /* 61.0-perf：离开链接只擦 Safari 窗口底部状态条，不整屏 */
+                        for (int si2 = 0; si2 < MAC_NWIN; si2++) {
+                            struct mac_win *sw2 = &g_ms.wins[si2];
+                            if (!sw2->used || sw2->hidden_by_app || sw2->state == MW_MIN ||
+                                sw2->app != MA_SAFARI) continue;
+                            struct gfx_rect sr2 = (sw2->state == MW_FULL)
+                                ? (struct gfx_rect){0,MBAR_H,gfx_width(),gfx_height()-MBAR_H}
+                                : (struct gfx_rect){sw2->b.x,sw2->b.y,sw2->b.w,sw2->b.h};
+                            gfx_damage((struct gfx_rect){sr2.x+1, sr2.y+sr2.h-23, sr2.w-2, 22});
+                        }
                     }
                 }
             } else { g_mx=nx; g_my=ny; }
@@ -4107,7 +4332,14 @@ void macdesktop_run(void) {
         anim_tick();               /* 打开缩放 / 最小化飞入：按真实时间推进 */
         if (gfx_dirty_pending()) md_activity = 1;
         if (g_goto_classic) break;   /* 苹果菜单点 Classic Desktop → 退出，交调用方进原桌面 */
-        gfx_present();
+        {
+            /* 61.0-perf：只统计「真有脏区、确实重绘」的帧，避免把空闲空转算进去 */
+            int pf_pd = gfx_dirty_pending();
+            u64 pf_pt0 = md_cnt();
+            gfx_present();
+            u64 pf_pt1 = md_cnt();
+            if (pf_pd) { g_mac_present_cyc += pf_pt1 - pf_pt0; g_mac_present_n++; }
+        }
         if (md_real_input) md_last_input_tick = tick;
         u64 md_idle_ticks = tick - md_last_input_tick;
         u32 md_want = md_idle_ticks < 2  ? MD_WAKE_ACTIVE_HZ
@@ -4121,6 +4353,7 @@ void macdesktop_run(void) {
     }
 done:
     timer_set_wake_hz(10);
+    wall_cache_drop();           /* 61.0-perf：退出桌面释放壁纸离屏缓存（约 1.9MB 堆） */
     g_desktop_active = 0;
     gfxterm_stop();
     gfx_release_screen();        /* 交还屏幕所有权，串口/fb 控制台恢复接管 */

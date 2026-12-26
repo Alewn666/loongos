@@ -52,6 +52,7 @@ cat > "$MANIFEST" <<'EOF'
 2|新 App 20 项|python3 test_desktop_newapps.py|480
 2|双桌面应用互通|python3 test_desktop_bridge.py|480
 2|星办公三件套骨架|python3 test_office.py|480
+2|桌面性能基准|python3 test_perf_desktop.py|300
 2|桌面体验补齐|python3 test_desk_extra.py|480
 2|字库覆盖|python3 test_font_w.py|300
 2|键盘输入到桌面|python3 test_kbd_desktop_w.py|300

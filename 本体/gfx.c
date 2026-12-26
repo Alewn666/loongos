@@ -366,6 +366,11 @@ void gfx_vgrad(struct gfx_rect r, u32 top, u32 bottom)
     }
 }
 
+/* 61.0-perf：无符号 v/255 的位移等价式（v ∈ [0,65025] 时与整数除法逐值相等，
+   已全范围穷举校验）。gfx_blend/光晕/阴影每像素要算 3 次 /255，AArch64 无硬件
+   整数除法、编译器展开成乘法移位；写成 +1+(v>>8) 再右移 8 少两条指令。 */
+static inline u32 div255(u32 v) { return (v + 1 + (v >> 8)) >> 8; }
+
 /* 半透明矩形混合：out = src*a + dst*(1-a)，alpha 0..255。局部使用。 */
 void gfx_blend(struct gfx_rect r, u32 rgb, int alpha)
 {
@@ -374,16 +379,18 @@ void gfx_blend(struct gfx_rect r, u32 rgb, int alpha)
     r = drawable(r);
     if (!gfx_rect_valid(r)) return;
     uint32_t *base = (uint32_t *)(uintptr_t)G_fb;
-    int sr=(int)((rgb>>16)&255), sg=(int)((rgb>>8)&255), sb=(int)(rgb&255);
-    int ia = 255 - alpha;
+    u32 sr=(u32)((rgb>>16)&255), sg=(u32)((rgb>>8)&255), sb=(u32)(rgb&255);
+    u32 ia = (u32)(255 - alpha);
+    /* 61.0-perf：源色×alpha 与 alpha 的补值按行外提，逐像素只做一次乘加 */
+    u32 srA = sr * (u32)alpha, sgA = sg * (u32)alpha, sbA = sb * (u32)alpha;
     for (int y = r.y; y < r.y + r.h; y++) {
         uint32_t *p = base + (u64)(u32)y * (u32)G_stride + (u32)r.x;
         for (int i = 0; i < r.w; i++, p++) {
             u32 d = *p;
-            int dr=(int)((d>>16)&255), dg=(int)((d>>8)&255), db=(int)(d&255);
-            *p = GFX_RGB((sr*alpha + dr*ia)/255,
-                         (sg*alpha + dg*ia)/255,
-                         (sb*alpha + db*ia)/255);
+            u32 dr = (d >> 16) & 255, dg = (d >> 8) & 255, db = d & 255;
+            *p = GFX_RGB(div255(srA + dr * ia),
+                         div255(sgA + dg * ia),
+                         div255(sbA + db * ia));
         }
     }
     __asm__ volatile("" ::: "memory");
@@ -450,10 +457,31 @@ int gfx_text_w(const char *s)
 /* 画一个码点（含裁剪与背景填充）。返回绘制后的 x。
  * 位深由 fb_query_glyph 的 bpp 出参决定：ASCII 仍 1bpp（VGA 点阵，8px 下最锐），
  * CJK 60.0-W 起是 4bpp（思源黑体 16 级灰度），边缘做 alpha 混合。 */
+/* 61.0-perf：CJK 字形位图 64 槽直接映射缓存。
+ * 每次画中文都要 fb_query_glyph → 1247 项二分（约 11 次比较 + 访存）；
+ * 一屏中文几百字就是几千次二分。字形表是只读常量，缓存只存码点→位图指针，
+ * 命中后连宽度/位深都不必再问（CJK 恒 16×16/4bpp/行宽 8）。 */
+static u32 G_gcache_cp[64];
+static const u8 *G_gcache_bmp[64];
+
 static int glyph(int x, int y, u32 cp, u32 fg, u32 bg)
 {
     const u8 *bmp; int w = 0, h = 0, rb = 0, bpp = 1;
-    if (fb_query_glyph(cp, &bmp, &w, &h, &rb, &bpp) != 0) { w = 8; h = 16; bmp = 0; bpp = 1; }
+    if (cp < 128) {
+        if (fb_query_glyph(cp, &bmp, &w, &h, &rb, &bpp) != 0) { w = 8; h = 16; bmp = 0; bpp = 1; }
+    } else {
+        int ci = (int)((cp ^ (cp >> 5)) & 63u);
+        if (G_gcache_cp[ci] == cp) {
+            bmp = G_gcache_bmp[ci];
+            w = 16; h = 16; rb = 8; bpp = 4;
+        } else {
+            if (fb_query_glyph(cp, &bmp, &w, &h, &rb, &bpp) != 0) { w = 8; h = 16; bmp = 0; bpp = 1; }
+            if (w == 16 && h == 16 && rb == 8 && bpp == 4) {
+                G_gcache_cp[ci] = cp;
+                G_gcache_bmp[ci] = bmp;
+            }
+        }
+    }
     /* 第四十七轮：整个字形只算一次可视范围，不再逐像素 gfx_clip。
        原实现每个亮点都要构造 1x1 矩形 → gfx_clip → gfx_hit，一个 8x16 字形
        最多 128 次裁剪；桌面满屏文字实测 9.5us/字，是渲染最大头。 */
@@ -468,6 +496,8 @@ static int glyph(int x, int y, u32 cp, u32 fg, u32 bg)
         int cx1 = (x + w) < (vis.x + vis.w) ? (x + w) : (vis.x + vis.w);
         int cy1 = (y + h) < (vis.y + vis.h) ? (y + h) : (vis.y + vis.h);
         uint32_t *base = (uint32_t *)(uintptr_t)G_fb;
+        /* 61.0-perf：前景色分量提到循环外（原来 4bpp 混合每像素重算 3 次移位掩码） */
+        u32 fr = (fg >> 16) & 0xFF, fgc = (fg >> 8) & 0xFF, fb = fg & 0xFF;
         for (int yy = cy0; yy < cy1; yy++) {
             const u8 *rowb = bmp + (yy - y) * rb;
             uint32_t *dst = base + (u64)(u32)yy * (u32)G_stride;
@@ -483,9 +513,9 @@ static int glyph(int x, int y, u32 cp, u32 fg, u32 bg)
                     if (a == 15) { dst[xx] = fg; continue; }
                     u32 d = dst[xx];
                     u32 A = (u32)a * 17, IA = 255 - A;
-                    u32 r = ((((fg >> 16) & 0xFF) * A + ((d >> 16) & 0xFF) * IA) >> 8) & 0xFF;
-                    u32 g = ((((fg >>  8) & 0xFF) * A + ((d >>  8) & 0xFF) * IA) >> 8) & 0xFF;
-                    u32 b = ((( fg        & 0xFF) * A + ( d        & 0xFF) * IA) >> 8) & 0xFF;
+                    u32 r = ((fr * A + ((d >> 16) & 0xFF) * IA) >> 8) & 0xFF;
+                    u32 g = ((fgc * A + ((d >>  8) & 0xFF) * IA) >> 8) & 0xFF;
+                    u32 b = ((fb * A + ( d        & 0xFF) * IA) >> 8) & 0xFF;
                     dst[xx] = (r << 16) | (g << 8) | b;
                 }
             } else {
@@ -513,6 +543,15 @@ int gfx_text(int x, int y, const char *s, u32 fg, u32 bg)
             if (x + 8 <= vis.x || x >= vis.x + vis.w ||
                 y + 16 <= vis.y || y >= vis.y + vis.h) {
                 x += 8;
+                continue;
+            }
+        } else {
+            /* 61.0-perf：CJK 双宽同样先做裁剪外跳过 —— 之前中文即使整行在
+               裁剪区外也要走 fb_query_glyph + glyph 边框判断，长中文文档
+               局部重绘时白查上千个字形。 */
+            if (x + 16 <= vis.x || x >= vis.x + vis.w ||
+                y + 16 <= vis.y || y >= vis.y + vis.h) {
+                x += 16;
                 continue;
             }
         }
@@ -563,6 +602,37 @@ void gfx_image_draw(const u32 *src, int sw, int sh, struct gfx_rect dst, int str
     }
     __asm__ volatile("" ::: "memory");
 }
+
+/* 61.0-perf：离屏位图 1:1 贴屏（无缩放、无混合）。
+ * src 为 sw×sh 的 0x00RRGGBB 像素数组，按 (dx,dy) 贴到屏幕，自动按屏幕与
+ * 当前裁剪栈裁剪。壁纸离屏缓存的「整屏算一次、每帧只拷行」走这里：
+ * 行内成对 u64 拷贝（源/目标同相时），比逐像素 gfx_fill 快一个数量级。 */
+void gfx_blit(const u32 *src, int sw, int sh, int dx, int dy)
+{
+    if (!G_fb || !src || sw <= 0 || sh <= 0) return;
+    struct gfx_rect vis = drawable((struct gfx_rect){dx, dy, sw, sh});
+    if (!gfx_rect_valid(vis)) return;
+    uint32_t *base = (uint32_t *)(uintptr_t)G_fb;
+    for (int y = vis.y; y < vis.y + vis.h; y++) {
+        const u32 *s = src + (u64)(u32)(y - dy) * (u32)sw + (u32)(vis.x - dx);
+        u32 *d = base + (u64)(u32)y * (u32)G_stride + (u32)vis.x;
+        int n = vis.w;
+        if ((((uintptr_t)s ^ (uintptr_t)d) & 7) == 0) {
+            while (n > 0 && ((uintptr_t)d & 7)) { *d++ = *s++; n--; }
+            while (n >= 2) {
+                *(u64 *)d = *(const u64 *)s;
+                d += 2; s += 2; n -= 2;
+            }
+        }
+        while (n > 0) { *d++ = *s++; n--; }
+    }
+    __asm__ volatile("" ::: "memory");
+}
+
+/* 61.0-perf：帧缓冲基址/行跨度只读访问（壁纸离屏直写、光晕直写用）。
+ * 调用方必须自己保证不越过当前裁剪区与屏幕范围。 */
+u32 *gfx_fb_ptr(void)   { return (u32 *)(uintptr_t)G_fb; }
+int  gfx_fb_stride(void) { return G_stride; }
 
 void gfx_set_redraw(void (*fn)(struct gfx_rect r)) { G_redraw = fn; }
 

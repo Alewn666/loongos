@@ -39,6 +39,11 @@ void gfx_release_screen(void);
 void gfx_fill(struct gfx_rect r, uint32_t rgb);
 /* 第六十二轮：位图缩放绘制 */
 void gfx_image_draw(const unsigned int *src, int sw, int sh, struct gfx_rect dst, int stretch);
+/* 61.0-perf：离屏位图 1:1 贴屏（无缩放），按屏幕+当前裁剪裁剪；壁纸缓存走这里 */
+void gfx_blit(const unsigned int *src, int sw, int sh, int dx, int dy);
+/* 61.0-perf：帧缓冲基址与行跨度（像素数）只读访问；壁纸/光晕直写用，须自行守裁剪 */
+uint32_t *gfx_fb_ptr(void);
+int gfx_fb_stride(void);
 void gfx_rect_draw(struct gfx_rect r, uint32_t rgb, int thickness);
 void gfx_line(int x0, int y0, int x1, int y1, uint32_t rgb);
 /* 桌面质感图元：圆角矩形/实心圆/垂直渐变/半透明混合（均过裁剪栈） */
