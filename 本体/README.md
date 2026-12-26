@@ -488,5 +488,22 @@ wget http://10.0.2.2:8000/data.bin /home/my.bin
 
 回归：`test_browser.py` 由 38 项扩到 **46/46 通过**（新增相对地址、相对重定向、锚点、Host 端口、HTTP/本地超 64KB 报错、本地 12KB 完整读取等 8 项）；`sh check.sh -l 0` PASS；`test_behavior.py --compare golden_behavior.txt` 逐字一致；`test_boot_desktop.py` 3/3、`test_desktop_u.py` 25/25、`test_resolution.py` 11/11、`test_iso_boot.py` 12/12 全过；内核上界余量 **184.0 KB（188,416 B）充裕 OK**。
 
-仍未改动的既有边界：HTTP 请求/接收仍是 UI 线程同步阻塞（慢站点会卡桌面，单次接收超时 800ms 可能截断慢响应）；HTML 折行按固定 99 字节而非窗口像素宽度重排（窄窗口长 ASCII 行右侧被裁剪）；目录列表 64 项、下载面板前 6 项上限；不支持 HTTPS/JS/CSS/gzip/chunked/IME；本地下载不走 VFS 伪文件（`/proc` 等）。最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（27,918,336 字节，MD5 `c7f84c89b5ad69e907f04d92a6a2093e`）。
+仍未改动的既有边界：HTTP 请求/接收仍是 UI 线程同步阻塞（慢站点会卡桌面，单次接收超时 800ms 可能截断慢响应）；HTML 折行按固定 99 字节而非窗口像素宽度重排（窄窗口长 ASCII 行右侧被裁剪）；目录列表 64 项、下载面板前 6 项上限；不支持 JS/CSS/gzip/chunked/IME（HTTPS 已由下一节补齐）；本地下载不走 VFS 伪文件（`/proc` 等）。
 
+## HTTPS / TLS 1.2 支持（2026-12-26）
+
+Safari 浏览器与 `wget` 下载全面支持 `https://host[:port]/path`（默认端口 443），与 HTTP 共用 URL 解析、相对链接、重定向、Host 头与下载路径，仅在传输层叠加 TLS：
+
+| 组件 | 实现 |
+|---|---|
+| `tls/` | 交叉编译进内核的 mbedTLS 3.6.4 精简库（`-Os`，仅 TLS 1.2 客户端 + ECDHE_RSA/ECDHE_ECDSA + P-256 + AES-GCM/CCM/ChaCha20-Poly1305 + SHA1/256/384/512 + X.509/PEM），全部大对象分配在 8MB 堆，`.bss` 只占指针与计数 |
+| `tls/tls_port.c` | `calloc/free` 直连 `kzalloc/kfree`；熵源优先 virtio-rng 硬件随机数，缺失时回退单调计数器混合；裸机 libc 补齐 `strchr/strstr/inet_pton` 与 fortify 桩 |
+| `tls/tls_api.c` | `mbedtls_ssl` 封装：强制 `MBEDTLS_SSL_VERIFY_REQUIRED` 证书链与主机名验证；BIO 直连 `tcp_send/tcp_recv`（按 MSS 分片、总超时约束）；`g_tls_handshakes/verified_ok/verify_failures/last_err/ca_count` 诊断符号 |
+| `tls/certs/root_ca.h` | 内嵌 13 个主流 RSA 根 CA（Let's Encrypt/ISRG X1、DigiCert、GTS Root R1、GlobalSign、Amazon、COMODO、USERTrust、Sectigo、CFCA、TrustAsia 等），启动时解析进信任链 |
+| `browser.c` | `struct br_url` 新增 `https`；统一 `b_net_connect/send/recv/close`；证书验证失败报 `BR_E_TLS=7`（错误页有独立文案），不重试；下载同样走 TLS |
+
+额外信任根：把自签 CA 的 PEM 写入 `/home/ca.pem`，TLS 初始化时自动追加到信任链（便于内网/测试环境，无需重编内核）。文本焦点与地址栏行为不变。
+
+判据：`test_browser.py` **53/53 通过**（原 46 项 + 7 项 HTTPS：自签 CA 加密首页握手与证书验证、相对链接点击沿用 TLS、302 重定向、Host 头带端口、二进制下载、未信任 CA 严格拒绝报 `err=7`、注入测试根证书）；`sh check.sh -l 0` PASS；`test_behavior.py --compare golden_behavior.txt` 逐字一致；`test_boot_desktop.py` 3/3、`test_desktop_u.py` 25/25、`test_resolution.py` 11/11、`test_desktop_apps.py` 22/22、`test_mousecal.py`、`test_framebuffer.py`、`test_iso_boot.py` 12/12 全过；内核上界余量 **20.0 KB（20,480 B）充裕 OK**。
+
+边界：仅 **TLS 1.2**（不含 TLS 1.3 / 0-RTT）；不检查证书有效期与撤销列表（内核未启用 `MBEDTLS_HAVE_TIME`）；网络收发仍在 UI 线程同步阻塞；未加 virtio-rng 时熵源强度有限，仅适合教学/测试；最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（28,125,184 字节，MD5 `0a0f9247740da00e6184ca5c93a2366a`）。

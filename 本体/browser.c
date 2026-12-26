@@ -2,9 +2,9 @@
  * browser.c —— LoongOS Safari 浏览器内核（HTTP + 轻量 HTML + 本地文件/目录 + 下载）
  * ----------------------------------------------------------------------------
  * 「可用水准」的边界（诚实说明）：
- *   - 支持 http://host[:port]/path（含 DNS A 记录、HTTP/1.0 GET、2xx 响应、
- *     301/302/303/307/308 重定向最多 4 跳、Content-Type 判定）、
- *     file:// 与 /path 本地文件/目录；不支持 HTTPS / JS / CSS / Cookie。
+ *   - 支持 http:// 与 https://host[:port]/path（TLS 1.2 + X.509 证书链验证，
+ *     DNS A 记录、HTTP/1.0 GET、2xx 响应、301/302/303/307/308 重定向最多 4 跳、
+ *     Content-Type 判定）、file:// 与 /path 本地文件/目录；不支持 JS / CSS / Cookie。
  *   - HTML 只解析正文：标题、段落、换行、标题 h1..h3、列表 li、超链接 a[href]、
  *     img[alt]、注释与 script/style/head 跳过；UTF-8 中文原样走点阵字库。
  *   - 链接是一行一个的可点区域（命中后由 macdesktop.c 压历史并重新导航），
@@ -23,6 +23,7 @@
 #include "fs.h"
 #include "vfs.h"
 #include "path.h"
+#include "tls_api.h"
 
 /* ---- 对外状态（g_safari_buf / g_safari_len 兼容旧桌面测试符号） ---- */
 char g_safari_buf[BR_BUF_MAX];
@@ -58,7 +59,8 @@ static int g_scroll;
 static int g_view_rows = 8;    /* 当前正文区可见行数（绘制时按窗口高度更新） */
 
 struct br_url {
-    int  http;
+    int  http;                 /* 1=网络 URL（http 或 https） */
+    int  https;                /* 1=TLS 加密，默认端口 443 */
     char host[96];
     int  port;
     char path[128];
@@ -116,21 +118,24 @@ static int b_parse_url(const char *in, struct br_url *u, const struct br_url *ba
         return 0;
     }
 
-    u->http = 1; u->port = 80;
-    if (b_starti(s, "http://")) {
-        s += 7;
+    u->http = 1; u->https = 0; u->port = 80;
+    if (base && base->http) { u->https = base->https; u->port = base->port; }
+    if (b_starti(s, "https://")) {
+        s += 8; u->https = 1; u->port = 443;
+    } else if (b_starti(s, "http://")) {
+        s += 7; u->https = 0; u->port = 80;
     } else if (b_starti(s, "file://")) {
-        s += 7; u->http = 0;
+        s += 7; u->http = 0; u->https = 0;
     } else if (*s == '/') {
         /* 以 / 开头：HTTP 页面上是「主机根相对路径」，本地页面才是文件系统绝对路径 */
         if (base && base->http) {
-            u->http = 1;
+            u->http = 1; u->https = base->https;
             b_copy(u->host, (int)sizeof u->host, base->host);
             u->port = base->port;
             if (b_copy(u->path, (int)sizeof u->path, s) < 0) return -1;
             goto path_done;
-        } else u->http = 0;
-    } else if (b_starti(s, "https://") || s[0] == ':' || b_streq(s, "about:blank")) {
+        } else u->http = 0; u->https = 0;
+    } else if (s[0] == ':' || b_streq(s, "about:blank")) {
         return -1;                       /* 暂不支持的 scheme */
     } else {
         /* 无 scheme：先判是不是 host[:port]/path；带冒号一定是 host，
@@ -146,7 +151,7 @@ static int b_parse_url(const char *in, struct br_url *u, const struct br_url *ba
             /* 形如 "page2.html" 或 "dir/page.html"：相对当前页面「所在目录」，
                而不是把新路径接在页面文件名后面（/dir/index.html + page2.html
                → /dir/page2.html，旧实现会得到 /dir/index.html/page2.html）。 */
-            u->http = 1;
+            u->http = 1; u->https = base->https;
             b_copy(u->host, (int)sizeof u->host, base->host);
             u->port = base->port;
             int n = 0, cut = 0;
@@ -238,10 +243,10 @@ static void b_format_url(const struct br_url *u, char *out, int cap)
 {
     if (u->http) {
         int n = 0;
-        const char *pre = "http://";
+        const char *pre = u->https ? "https://" : "http://";
         while (*pre && n < cap - 1) out[n++] = *pre++;
         n += b_copy(out + n, cap - n, u->host);
-        if (out[n] == 0 && u->port != 80 && n + 8 < cap) {
+        if (out[n] == 0 && u->port != (u->https ? 443 : 80) && n + 8 < cap) {
             out[n++] = ':';
             int v = u->port, t[5], k = 0;
             do { t[k++] = v % 10; v /= 10; } while (v);
@@ -323,7 +328,7 @@ static int b_host_header(char *out, int cap, const struct br_url *u)
     const char *p = "Host: ";
     while (*p && n < cap - 1) out[n++] = *p++;
     for (int i = 0; u->host[i] && n < cap - 1; i++) out[n++] = u->host[i];
-    if (u->port != 80 && n < cap - 8) {
+    if (u->port != (u->https ? 443 : 80) && n < cap - 8) {
         out[n++] = ':';
         char d[6];
         int k = 0, v = u->port;
@@ -337,11 +342,37 @@ static int b_host_header(char *out, int cap, const struct br_url *u)
     return n;
 }
 
+/* ---- 统一传输层：http 直连 tcp.c，https 在 tcp 上叠加 TLS 1.2 ---- */
+/* 返回 0 成功；-1 连接失败；-2 TLS 握手失败；-3 证书验证失败 */
+static int b_net_connect(const struct br_url *u, u32 ip)
+{
+    tcp_close();
+    if (tcp_connect(ip, (unsigned short)u->port, 4000) != 0) return -1;
+    if (u->https) {
+        int r = loongos_tls_open(u->host, u->port, 8000);
+        if (r != 0) { tcp_close(); return (r == TLS_E_VERIFY) ? -3 : -2; }
+    }
+    return 0;
+}
+static int b_net_send(const struct br_url *u, const void *buf, int len)
+{
+    return u->https ? loongos_tls_write(buf, len) : tcp_send(buf, len);
+}
+static int b_net_recv(const struct br_url *u, void *buf, int max, int timeout_ms)
+{
+    return u->https ? loongos_tls_read(buf, max, timeout_ms) : tcp_recv(buf, max, timeout_ms);
+}
+static void b_net_close(const struct br_url *u)
+{
+    if (u->https) loongos_tls_close();
+    tcp_close();
+}
+
 /* ---- HTTP GET（复用 tcp.c；HTTP/1.0 + 短首段，避开 SLIRP 首段 >64B 偶发丢 ACK）
- * 支持 301/302/303/307/308 重定向（最多 4 跳，Location 支持相对地址），
+ * 支持 301/302/303/307/308 重定向（最多 4 跳，Location 支持相对地址，可跨 http/https），
  * 输出最终 URL 到 *u、状态码到 *status、Content-Type 到 ctype。
  * 返回 0 成功；-1 网络/解析失败；-2 HTTP 状态非 2xx / 重定向异常；
- * -3 响应超过 BR_PAGE_MAX（调用方应报 BR_E_BIG）。 ---- */
+ * -3 响应超过 BR_PAGE_MAX（调用方应报 BR_E_BIG）；-4 TLS 证书验证失败。 ---- */
 static int b_http_get_ex(struct br_url *u, char **body, int *len, int *status,
                          char *ctype, int ctcap)
 {
@@ -353,8 +384,9 @@ static int b_http_get_ex(struct br_url *u, char **body, int *len, int *status,
         int final_st = 0, redirect = 0, too_big = 0;
 
         for (int attempt = 0; attempt < 2; attempt++) {
-            tcp_close();
-            if (tcp_connect(ip, (unsigned short)u->port, 4000) != 0) continue;
+            int cr = b_net_connect(u, ip);
+            if (cr == -3) return -4;         /* 证书验证失败：不重试 */
+            if (cr != 0) continue;
 
             char req[256];
             int n = 0;
@@ -363,18 +395,18 @@ static int b_http_get_ex(struct br_url *u, char **body, int *len, int *status,
             for (const char *p = u->path; *p; p++) { if (n >= 200) break; req[n++] = *p; }
             for (const char *p = mid; *p; p++) { if (n >= 200) break; req[n++] = *p; }
             req[n] = 0;
-            (void)tcp_send(req, n);          /* 首段通常 <= 64B */
+            if (b_net_send(u, req, n) != n) { b_net_close(u); continue; }
             char hreq[128];
             int hn = b_host_header(hreq, (int)sizeof hreq, u);
-            (void)tcp_send(hreq, hn);
+            if (b_net_send(u, hreq, hn) != hn) { b_net_close(u); continue; }
 
             int cap = 4096;
             char *buf = (char *)kmalloc((u32)cap + 1);
-            if (!buf) { tcp_close(); continue; }
+            if (!buf) { b_net_close(u); continue; }
             int total = 0;
             char chunk[1024];
             for (int tries = 0; tries < 80; tries++) {
-                int got = tcp_recv(chunk, sizeof chunk, 800);
+                int got = b_net_recv(u, chunk, sizeof chunk, 800);
                 if (got <= 0) break;
                 if (total + got > cap) {
                     int ncap = cap * 2;
@@ -387,7 +419,7 @@ static int b_http_get_ex(struct br_url *u, char **body, int *len, int *status,
                 for (int i = 0; i < got; i++) buf[total + i] = chunk[i];
                 total += got;
             }
-            tcp_close();
+            b_net_close(u);
             if (too_big) return -3;
             if (total <= 0 || !buf) { if (buf) kfree(buf); continue; }
             int body_off = b_hdr_end(buf, total);
@@ -795,7 +827,8 @@ int browser_open(const char *input)
                                (int)sizeof g_browser_content_type);
         if (gr != 0) {
             g_browser_http_status = st;
-            g_browser_err = (gr == -3) ? BR_E_BIG : (st ? BR_E_HTTP : BR_E_NET);
+            g_browser_err = (gr == -3) ? BR_E_BIG :
+                            (gr == -4) ? BR_E_TLS : (st ? BR_E_HTTP : BR_E_NET);
             g_browser_loading = 0;
             return -1;
         }
@@ -1103,8 +1136,8 @@ static int b_http_download(struct br_url *u, const char *dest, int depth)
 {
     u32 ip = 0;
     if (net_dns_resolve(u->host, &ip) != 0) return BR_DL_ENET;
-    tcp_close();
-    if (tcp_connect(ip, (unsigned short)u->port, 4000) != 0) return BR_DL_ENET;
+    int cr = b_net_connect(u, ip);
+    if (cr != 0) return BR_DL_ENET;
 
     char req[256];
     int n = 0;
@@ -1113,36 +1146,36 @@ static int b_http_download(struct br_url *u, const char *dest, int depth)
     for (const char *p = pre; *p && n < 200; p++) req[n++] = *p;
     for (const char *p = u->path; *p && n < 200; p++) req[n++] = *p;
     for (const char *p = mid; *p && n < 220; p++) req[n++] = *p;
-    (void)tcp_send(req, n);
+    if (b_net_send(u, req, n) != n) { b_net_close(u); return BR_DL_ENET; }
     char hreq[128];
     int hn = b_host_header(hreq, (int)sizeof hreq, u);
-    (void)tcp_send(hreq, hn);
+    if (b_net_send(u, hreq, hn) != hn) { b_net_close(u); return BR_DL_ENET; }
 
     char hdr[1536];
     int hlen = 0, body_off = -1;
     while (hlen < (int)sizeof hdr) {
-        int got = tcp_recv(hdr + hlen, (int)sizeof hdr - hlen, 2500);
+        int got = b_net_recv(u, hdr + hlen, (int)sizeof hdr - hlen, 2500);
         if (got <= 0) break;
         hlen += got;
         body_off = b_hdr_end(hdr, hlen);
         if (body_off > 0) break;
     }
-    if (body_off <= 0) { tcp_close(); return BR_DL_ENET; }
+    if (body_off <= 0) { b_net_close(u); return BR_DL_ENET; }
     int st = b_http_status(hdr, hlen);
-    if (st <= 0) { tcp_close(); return BR_DL_ENET; }
+    if (st <= 0) { b_net_close(u); return BR_DL_ENET; }
     g_browser_http_status = st;
 
     if (st >= 300 && st < 400) {
         char lv[BR_URL_MAX]; lv[0] = 0;
         b_hdr_find(hdr, body_off, "location", lv, (int)sizeof lv);
-        tcp_close();
+        b_net_close(u);
         if (!lv[0] || depth >= 4) return BR_DL_EHTTP;
         struct br_url nu;
         if (b_parse_url(lv, &nu, u) != 0 || !nu.http) return BR_DL_EHTTP;
         *u = nu;
         return b_http_download(u, dest, depth + 1);
     }
-    if (st < 200 || st >= 300) { tcp_close(); return BR_DL_EHTTP; }
+    if (st < 200 || st >= 300) { b_net_close(u); return BR_DL_EHTTP; }
 
     char ctype[48];
     ctype[0] = 0;
@@ -1160,28 +1193,28 @@ static int b_http_download(struct br_url *u, const char *dest, int depth)
         }
         if (d) clen = v;
     }
-    if (clen > BR_DL_MAX) { tcp_close(); return BR_DL_EBIG; }
+    if (clen > BR_DL_MAX) { b_net_close(u); return BR_DL_EBIG; }
 
     char path[192];
     int unique = 0;
     if (b_pick_dest(dest, u, ctype, path, (int)sizeof path, &unique) != 0) {
-        tcp_close();
+        b_net_close(u);
         return BR_DL_EIO;
     }
     if (unique) b_make_unique(path, (int)sizeof path);
 
     int created = 0;
     int ino = b_open_dest(path, &created);
-    if (ino < 0) { tcp_close(); return BR_DL_EIO; }
+    if (ino < 0) { b_net_close(u); return BR_DL_EIO; }
 
     int total = 0;
     int left = hlen - body_off;
     if (left > 0) {
         int w = left;
         if (clen >= 0 && w > clen) w = clen;
-        if (w > BR_DL_MAX) { tcp_close(); if (created) fs_unlink(path); return BR_DL_EBIG; }
+        if (w > BR_DL_MAX) { b_net_close(u); if (created) fs_unlink(path); return BR_DL_EBIG; }
         if (w > 0 && fs_append(ino, (const u8 *)(hdr + body_off), (u32)w) != 0) {
-            tcp_close();
+            b_net_close(u);
             if (created) fs_unlink(path);
             return BR_DL_EIO;
         }
@@ -1191,21 +1224,21 @@ static int b_http_download(struct br_url *u, const char *dest, int depth)
     while (clen < 0 || total < clen) {
         int want = (int)sizeof chunk;
         if (clen >= 0 && clen - total < want) want = clen - total;
-        int got = tcp_recv(chunk, want, 2500);
+        int got = b_net_recv(u, chunk, want, 2500);
         if (got <= 0) break;
         if (total + got > BR_DL_MAX) {
-            tcp_close();
+            b_net_close(u);
             if (created) fs_unlink(path);
             return BR_DL_EBIG;
         }
         if (fs_append(ino, (const u8 *)chunk, (u32)got) != 0) {
-            tcp_close();
+            b_net_close(u);
             if (created) fs_unlink(path);
             return BR_DL_EIO;
         }
         total += got;
     }
-    tcp_close();
+    b_net_close(u);
     if (clen >= 0 && total < clen) {
         if (created) fs_unlink(path);
         return BR_DL_ENET;

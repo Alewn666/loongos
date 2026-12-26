@@ -1081,7 +1081,7 @@ static void safari_history_push(const char *path) {
 }
 
 /* Safari = 真实浏览器（HTTP/HTML + 本地文件/目录）。
- * 地址栏接受 /path、file://、http://host[:port]/path 或裸域名；
+ * 地址栏接受 /path、file://、http(s)://host[:port]/path 或裸域名；
  * 内核层（browser.c）负责取内容与排版，这里只维护历史与地址栏外壳。 */
 static void safari_open(const char *path) {
     g_safari_err = 0;
@@ -1220,7 +1220,7 @@ static void content_safari(struct gfx_rect c) {
         gfx_clip_push(in);
         int tx = ur.x + 10 - g_safari_scroll;
         if (len == 0) {
-            gfx_text(ur.x + 18, ur.y + 3, "输入路径或 http://地址", 0xB0B0B5, 0xFFFFFFFF);
+            gfx_text(ur.x + 18, ur.y + 3, "输入路径或 http(s)://地址", 0xB0B0B5, 0xFFFFFFFF);
         } else if (g_safari_sel) {
             gfx_fill((struct gfx_rect){tx, ur.y + 3, total_w, 16}, C_ACCENT);
             gfx_text(tx, ur.y + 3, g_safari_url, 0xFFFFFF, 0xFFFFFFFF);
@@ -1264,9 +1264,10 @@ static void content_safari(struct gfx_rect c) {
         const char *msg = (g_browser_err==1) ? "文件不存在" :
                           (g_browser_err==2) ? "读取失败（文件系统返回错误）" :
                           (g_browser_err==3) ? "网络连接失败 / 超时（先 net dhcp）" :
-                          (g_browser_err==4) ? "不支持的地址（仅 http:// 与本地路径）" :
+                          (g_browser_err==4) ? "不支持的地址（仅 http/https 与本地路径）" :
                           (g_browser_err==5) ? "页面超过 64KB 上限" :
                           (g_browser_err==6) ? "服务器返回 HTTP 错误（非 2xx）" :
+                          (g_browser_err==7) ? "HTTPS 证书验证失败 / TLS 握手失败" :
                                                "路径不存在";
         gfx_text(c.x+40,c.y+76,"打不开：",0x1d1d1f,0xFFFFFFFF);
         gfx_text(c.x+40,c.y+100,g_safari_path,C_ACCENT,0xFFFFFFFF);

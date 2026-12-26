@@ -19,7 +19,7 @@ CROSS=aarch64-linux-gnu-
 # ARM64 上未对齐访问 Normal 内存通常没事，但访问 Device-nGnRnE 的 MMIO / 配置空间
 # 会直接 data abort（NISV），在真机上是「偶发一次就异常」的典型来源；TCG 不较真所以
 # 以前没暴露。boot.S 只负责开 NEON，这里负责让 C 代码在 ARM 上对齐安全。
-CFLAGS="-nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing -mcpu=cortex-a57 -mstrict-align -O2 -Wall -DLOONGOS_DESKGEOM_RUST ${EXTRA_CFLAGS:-}"
+CFLAGS="-nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing -mcpu=cortex-a57 -mstrict-align -O2 -Wall -Itls -DLOONGOS_DESKGEOM_RUST ${EXTRA_CFLAGS:-}"
 # 用户程序：独立 ELF，链在用户区（kernel.c 的 run 校验 vaddr 必须在 [USER_BASE,USER_END)）
 # ⚠️ USER_BASE 现为 0x40300000（第六十二轮图片解码 + 内嵌 dino.png 后上移），
 #    用户程序链在 -Ttext=0x40308000；该值必须落在 [USER_BASE,USER_END) 内，
@@ -111,6 +111,28 @@ ${CROSS}gcc -nostdlib -ffreestanding -static -fno-stack-protector -fno-pie \
   ${CROSS}objcopy -I binary -O elf64-littleaarch64 -B aarch64 dino.png dino_blob.o )
 ${CROSS}objdump -h build/hello.elf | head -8
 
+# --- mbedTLS 3.6.4 裸机精简库（HTTPS/TLS 1.2，源码在 tls/，不占内核 .bss 预算）---
+# 单独归档：避免把 40+ 个第三方 .c 混进 KERN_SRCS 的「未登记源文件检查」，
+# 也便于 --gc-sections 只回收真正用到的密码/协议代码。
+TLS_SRCS="aes.c asn1parse.c asn1write.c base64.c bignum.c bignum_core.c bignum_mod.c \
+          bignum_mod_raw.c block_cipher.c ccm.c chacha20.c chachapoly.c cipher.c \
+          cipher_wrap.c constant_time.c ctr_drbg.c debug.c ecdh.c ecdsa.c ecp.c \
+          ecp_curves.c entropy.c error.c gcm.c md.c oid.c pem.c pk.c pk_wrap.c \
+          pkparse.c pk_ecc.c rsa_alt_helpers.c platform.c platform_util.c poly1305.c rsa.c sha1.c \
+          sha256.c sha512.c ssl_ciphersuites.c ssl_client.c ssl_msg.c ssl_tls.c \
+          ssl_tls12_client.c threading.c version.c x509.c x509_crt.c"
+rm -f build/libloongtls.a build/tls_*.o
+for s in $TLS_SRCS; do
+    ${CROSS}gcc $CFLAGS -Os -Itls/include -Itls -Itls/library \
+        -DMBEDTLS_CONFIG_FILE='"tls_config.h"' -c "tls/library/$s" -o "build/tls_$s.o"
+done
+for s in tls_port.c tls_api.c; do
+    ${CROSS}gcc $CFLAGS -Os -I. -Itls/include -Itls -Itls/library \
+        -DMBEDTLS_CONFIG_FILE='"tls_config.h"' -c "tls/$s" -o "build/tls_$s.o"
+done
+${CROSS}ar rcs build/libloongtls.a build/tls_*.o
+echo "   ar build/libloongtls.a ($(echo $TLS_SRCS | wc -w) mbedTLS + 2 port units)"
+
 # --- 内核（构建前清 .o，别让陈旧目标文件混进来）---
 rm -f $OBJS kernel.elf
 for s in $KERN_SRCS; do
@@ -129,6 +151,7 @@ sh rust/build_rust.sh
 # --gc-sections：Rust staticlib 的 core/compiler_builtins 以「每函数一段」打包，
 # 不回收会把 ~176KB 未用格式化/除法代码拖进镜像；C 侧仍按原段布局链接。
 ${CROSS}ld --gc-sections -T linker.ld -o kernel.elf $OBJS \
+    build/libloongtls.a \
     build/hello_blob.o build/bad_blob.o build/hang_blob.o build/cat_blob.o build/args_blob.o build/dino_blob.o \
     rust/libloongrust_aarch64.a
 ${CROSS}objdump -h kernel.elf | head -12

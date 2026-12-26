@@ -29,6 +29,7 @@
 #define BR_E_URL       4
 #define BR_E_BIG       5
 #define BR_E_HTTP      6
+#define BR_E_TLS       7
 
 /* browser_download* 负返回值 */
 #define BR_DL_EURL   (-10)

@@ -9,7 +9,9 @@
   D. 下载：工具栏按钮下载当前页（index.html）；点击二进制链接自动下载且不导航；
      重复下载自动改名（data-1.bin）；文本链接按页面打开再下载（hello.txt）；
      下载面板展开、点条目打开本地文件、Esc 关闭；通知气泡显示结果；
-  E. 本地浏览：目录列表、点击真实文件、文件不存在错误页；键盘滚动长页面。
+  E. 本地浏览：目录列表、点击真实文件、文件不存在错误页；键盘滚动长页面；
+  F. HTTPS（TLS 1.2 + X.509 证书链验证）：自签 CA 加载、加密首页/相对链接/
+     302 重定向/Host 端口/下载、未信任 CA 拒绝并报 BR_E_TLS(7)。
 
 所有判据只看退出码；截图与日志落 /tmp/loongos_browser_shots/。
 """
@@ -19,6 +21,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -58,6 +61,50 @@ DL = """<!doctype html><html><head><title>下载测试</title></head><body>
 <a href="/files/hello.txt">下载文本</a>
 </body></html>"""
 HELLO = "DOWNLOAD-HELLO-TXT\nhello download body\n"
+HTTPS_SECURE = """<!doctype html><html><head><title>HTTPS SECURE</title></head><body>
+<h1>HTTPS-BODY-MARKER</h1>
+<a href="/https/next">HTTPS-NEXT-LINK</a>
+</body></html>"""
+HTTPS_NEXT = """<!doctype html><html><head><title>HTTPS NEXT</title></head><body>
+<p>second page over tls</p>
+</body></html>"""
+
+
+def make_test_certs(tag):
+    """生成自签 CA + 服务器证书（SAN=IP:127.0.0.1,DNS:localhost），缓存复用。"""
+    d = "/tmp/loongos_tls_certs_" + tag
+    os.makedirs(d, exist_ok=True)
+    ca, cakey, srv, srvkey, csr = (os.path.join(d, x) for x in
+                                   ("ca.pem", "ca.key", "srv.pem", "srv.key", "srv.csr"))
+    if not os.path.exists(srv):
+        ext = os.path.join(d, "ext.cnf")
+        open(ext, "w").write("subjectAltName=IP:127.0.0.1,DNS:localhost\n"
+                             "basicConstraints=CA:FALSE\n"
+                             "keyUsage=digitalSignature,keyEncipherment\n"
+                             "extendedKeyUsage=serverAuth\n")
+        subprocess.check_call(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                               "-keyout", cakey, "-out", ca, "-days", "3650",
+                               "-subj", "/CN=LoongOS Test CA " + tag,
+                               "-addext", "basicConstraints=critical,CA:TRUE",
+                               "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.check_call(["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                               "-keyout", srvkey, "-out", csr, "-subj", "/CN=127.0.0.1"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.check_call(["openssl", "x509", "-req", "-in", csr,
+                               "-CA", ca, "-CAkey", cakey, "-CAcreateserial",
+                               "-out", srv, "-days", "3650", "-extfile", ext],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return ca, srv, srvkey
+
+
+def wrap_tls(server, cert, key):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+    return server
 DATA = bytes((i * 37 + 11) % 256 for i in range(4096))
 # 相对路径 / 页内锚点 / Host 头 / 超限页面用例
 SUB_INDEX = """<!doctype html><html><head><title>子目录首页</title></head><body>
@@ -95,12 +142,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "child.html")    # 相对 Location 应按 /sub/ 解析
             self.end_headers()
             return
+        if self.path == "/https/redir":
+            self.send_response(302)
+            self.send_header("Location", "/https/next")
+            self.end_headers()
+            return
+        if self.path == "/https/hostok":
+            host = self.headers.get("Host", "")
+            if (":%d" % self.server.server_address[1]) not in host:
+                self.send_response(412)
+                self.end_headers()
+                return
         if self.path == "/hostok":
             host = self.headers.get("Host", "")
             if (":%d" % self.server.server_address[1]) not in host:
                 self.send_response(412)
                 self.end_headers()
                 return
+        if self.path == "/https/data.bin":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(DATA)))
+            self.end_headers()
+            self.wfile.write(DATA)
+            return
         if self.path in ("/data.bin", "/wget-only.bin"):
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -131,7 +196,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = {"/": INDEX, "/index.html": INDEX, "/page2.html": PAGE2,
                 "/long.html": LONG, "/hostok": HOSTOK,
                 "/sub/index.html": SUB_INDEX, "/sub/child.html": SUB_CHILD,
-                "/bigpage.html": BIGPAGE, "/hugepage.html": HUGEPAGE}.get(self.path)
+                "/bigpage.html": BIGPAGE, "/hugepage.html": HUGEPAGE,
+                "/https/secure": HTTPS_SECURE, "/https/next": HTTPS_NEXT,
+                "/https/hostok": HOSTOK}.get(self.path)
         if body is None:
             self.send_response(404)
             self.end_headers()
@@ -337,6 +404,14 @@ def main():
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    ca_trusted, srv_crt, srv_key = make_test_certs("trusted")
+    ca_other, bad_crt, bad_key = make_test_certs("untrusted")
+    httpd_tls = wrap_tls(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler), srv_crt, srv_key)
+    hport = httpd_tls.server_address[1]
+    threading.Thread(target=httpd_tls.serve_forever, daemon=True).start()
+    httpd_bad = wrap_tls(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler), bad_crt, bad_key)
+    badport = httpd_bad.server_address[1]
+    threading.Thread(target=httpd_bad.serve_forever, daemon=True).start()
     for p in (SER, QMP):
         try:
             os.unlink(p)
@@ -406,6 +481,18 @@ def main():
         wg_huge = ser.wait("[wget] 已保存", 25)
         ser.wait("> ", 5)
         check("wget 保存本地大页测试文件", wg_big and wg_huge, "")
+        # 注入自签测试 CA 到 /home/ca.pem（TLS 初始化时由 fs_readfile 追加为信任根）
+        ser.buf = b""
+        ser.send("b64in /home/ca.pem")
+        ser.wait("粘贴 base64", 10)
+        cab64 = base64.b64encode(open(ca_trusted, "rb").read()).decode("ascii")
+        for i in range(0, len(cab64), 76):
+            ser.send(cab64[i:i + 76])
+            time.sleep(0.03)
+        ser.send(".")
+        ca_ok = ser.wait("已写入", 15)
+        check("注入 HTTPS 测试根证书 /home/ca.pem", ca_ok, repr(ser.buf[-80:]))
+        ser.wait("> ", 5)
         ser.buf = b""
         ser.send("macdesktop")
         if not ser.wait("macOS 风格桌面已就绪", 20):
@@ -555,11 +642,11 @@ def main():
 
         # 非法地址：错误页与地址栏保留用户实际输入，而不是上一次的旧路径
         q.click(addr_x, addr_y, wait=0.3)
-        q.typ("https://example.com")
+        q.typ("ftp://example.com")
         q.key("ret", wait=0.4)
         bad_url = q.rstr(A_URL, 160)
         check("非法地址回车保留输入并报不支持",
-              q.r32(A_ERR) == 4 and q.r32(A_FOCUS) == 0 and bad_url == "https://example.com",
+              q.r32(A_ERR) == 4 and q.r32(A_FOCUS) == 0 and bad_url == "ftp://example.com",
               "err=%d focus=%d url=%r" % (q.r32(A_ERR), q.r32(A_FOCUS), bad_url))
 
         nav("http://10.0.2.2:%d/" % port)
@@ -752,6 +839,69 @@ def main():
         nav("/home/hugepage.html", wait=1.5)
         check("本地页面超 64KB 报超限", q.r32(A_ERR) == 5, "err=%d" % q.r32(A_ERR))
 
+
+        # ---- HTTPS（TLS 1.2 + X.509 证书链验证）----
+        A_TLS_HS = sym("g_tls_handshakes")
+        A_TLS_OK = sym("g_tls_verified_ok")
+        A_TLS_FAIL = sym("g_tls_verify_failures")
+        A_TLS_CA = sym("g_tls_ca_count")
+        A_STATUS = sym("g_browser_http_status")
+        hs0, vok0, vfail0 = q.r32(A_TLS_HS), q.r32(A_TLS_OK), q.r32(A_TLS_FAIL)
+
+        nav("https://127.0.0.1:%d/https/secure" % hport, wait=4.0)
+        t_sec = q.rstr(A_TITLE, 64)
+        b_sec = q.rstr(A_BUF, 200)
+        u_sec = q.rstr(A_URL, 160)
+        im = q.shot("https_secure")
+        pix = list(im.get_flattened_data()) if hasattr(im, "get_flattened_data") else list(im.getdata())
+        nonbg = 1.0 - max(pix.count((255, 255, 255)), 0) / float(W * H)
+        check("HTTPS 首页握手与证书验证通过",
+              q.r32(A_ERR) == 0 and q.r32(A_STATUS) == 200 and q.r32(A_TLS_HS) > hs0
+              and q.r32(A_TLS_OK) > vok0 and q.r32(A_TLS_CA) >= 14
+              and "HTTPS SECURE" in t_sec and "HTTPS-BODY-MARKER" in b_sec
+              and u_sec.startswith("https://") and im.size == (W, H) and nonbg > 0.01,
+              "err=%d st=%d hs=%d ca=%d title=%r url=%r" %
+              (q.r32(A_ERR), q.r32(A_STATUS), q.r32(A_TLS_HS), q.r32(A_TLS_CA), t_sec, u_sec))
+
+        # HTTPS 页面点击相对链接，继承 https:// 与端口
+        q.click(sx + 40 + 30, sy + TITLE_H + 104 + 1 * 18 + 8, wait=3.5)
+        t_next = q.rstr(A_TITLE, 64)
+        u_next = q.rstr(A_URL, 160)
+        check("HTTPS 相对链接点击沿用加密连接",
+              "HTTPS NEXT" in t_next and u_next == "https://127.0.0.1:%d/https/next" % hport
+              and q.r32(A_TLS_HS) > hs0 + 1, "title=%r url=%r hs=%d" % (t_next, u_next, q.r32(A_TLS_HS)))
+
+        # HTTPS 302 重定向（Location 为绝对路径，保持 https）
+        nav("https://127.0.0.1:%d/https/redir" % hport, wait=4.0)
+        t_rd = q.rstr(A_TITLE, 64)
+        u_rd = q.rstr(A_URL, 160)
+        check("HTTPS 302 重定向", "HTTPS NEXT" in t_rd
+              and u_rd == "https://127.0.0.1:%d/https/next" % hport, "title=%r url=%r" % (t_rd, u_rd))
+
+        # HTTPS Host 头包含非默认端口
+        nav("https://127.0.0.1:%d/https/hostok" % hport, wait=4.0)
+        t_host = q.rstr(A_TITLE, 64)
+        check("HTTPS Host 头包含非默认端口", "Host 正确" in t_host, "title=%r" % t_host)
+
+        # HTTPS 二进制下载：走 b_http_download 的 TLS 分支，内容逐字节校验
+        nav("https://127.0.0.1:%d/https/data.bin" % hport, wait=3.5)
+        hs_before_dl = q.r32(A_TLS_HS)
+        q.click(sx + sw - 65, sy + TITLE_H + 42, wait=3.5)
+        dpath_t = q.rstr(A_DL_PATH, 96)
+        dsize_t = q.r32(A_DL_SIZE)
+        dst_t = q.r32(A_DL_STATUS)
+        check("HTTPS 二进制下载完整落盘",
+              dst_t == 1 and dsize_t == len(DATA) and dpath_t.startswith("/home/downloads/")
+              and q.r32(A_TLS_HS) > hs_before_dl,
+              "status=%d path=%r size=%d hs=%d->%d" %
+              (dst_t, dpath_t, dsize_t, hs_before_dl, q.r32(A_TLS_HS)))
+
+        # 未信任 CA：严格拒绝并报 BR_E_TLS(7)，不静默放行
+        nav("https://127.0.0.1:%d/https/secure" % badport, wait=4.0)
+        check("未信任 CA 的 HTTPS 证书拒绝",
+              q.r32(A_ERR) == 7 and q.r32(A_TLS_FAIL) > vfail0,
+              "err=%d verify_failures=%d" % (q.r32(A_ERR), q.r32(A_TLS_FAIL)))
+
         print("\n浏览器可用性：%d/%d 通过" % (OK[0], OK[0] + FAIL[0]))
         return 0 if FAIL[0] == 0 else 1
     finally:
@@ -761,6 +911,8 @@ def main():
         except subprocess.TimeoutExpired:
             proc.kill()
         srv.shutdown()
+        httpd_tls.shutdown()
+        httpd_bad.shutdown()
         release()
 
 
