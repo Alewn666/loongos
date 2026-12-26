@@ -11,10 +11,10 @@
 #define BR_URL_MAX     160
 #define BR_TITLE_MAX   64
 #define BR_BUF_MAX     4096    /* 兼容 macdesktop.c 的 g_safari_buf 符号 */
-#define BR_PAGE_MAX    65536   /* 单页上限：kmalloc 动态分配，不占 BSS */
-#define BR_LINE_MAX    256
+#define BR_PAGE_MAX    524288  /* 单页上限 512KB：kmalloc 动态分配，不占 BSS（真实大站 HTML 可达数百 KB） */
+#define BR_LINE_MAX    2048
 #define BR_LINE_CHARS  100
-#define BR_LINK_MAX    64
+#define BR_LINK_MAX    512
 
 /* 下载边界：内存盘总容量 1MB，单文件上限 512KB；落盘走 fs_append 流式写 */
 #define BR_DL_DIR      "/home/downloads"

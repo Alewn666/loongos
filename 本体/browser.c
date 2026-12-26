@@ -24,6 +24,7 @@
 #include "vfs.h"
 #include "path.h"
 #include "tls_api.h"
+#include "inflate.h"
 
 /* ---- 对外状态（g_safari_buf / g_safari_len 兼容旧桌面测试符号） ---- */
 char g_safari_buf[BR_BUF_MAX];
@@ -41,6 +42,20 @@ char g_browser_dl_path[160];
 int  g_browser_dl_size;
 int  g_browser_dl_status;
 int  g_browser_dl_err;
+
+/* 最近一次 HTTP 取回的分阶段诊断（仅观察，不参与决策） */
+int  g_http_dbg_stage;      /* 100=DNS失败 101=连接失败 102=无收包 103=头无效
+                               104=重定向异常 105=非2xx 106=明确超限
+                               107=dechunk失败 108=解压失败 109=成功 */
+int  g_http_dbg_total;      /* 含响应头的原始收包字节数 */
+int  g_http_dbg_off;        /* 响应头结束偏移 */
+int  g_http_dbg_blen;       /* 去头后 body 字节数（dechunk 前） */
+int  g_http_dbg_dechunk;    /* b_dechunk 返回值 */
+int  g_http_dbg_dr;         /* b_decompress 返回值 */
+int  g_http_dbg_ilen;       /* 压缩输入长度 */
+int  g_http_dbg_dlen;       /* 解压输出长度 */
+int  g_http_dbg_idle;       /* 收包循环最终连续空闲次数 */
+int  g_http_dbg_tries;      /* 收包循环实际迭代次数 */
 
 /* ---- 排版结果（kmalloc 动态分配） ---- */
 struct br_line {
@@ -321,27 +336,6 @@ static int b_hdr_find(const char *buf, int hlen, const char *name, char *out, in
     return 0;
 }
 
-/* 构造 HTTP/1.0 请求的 Host 头（非默认端口必须带 :port，否则虚拟主机/严格服务端可能拒绝） */
-static int b_host_header(char *out, int cap, const struct br_url *u)
-{
-    int n = 0;
-    const char *p = "Host: ";
-    while (*p && n < cap - 1) out[n++] = *p++;
-    for (int i = 0; u->host[i] && n < cap - 1; i++) out[n++] = u->host[i];
-    if (u->port != (u->https ? 443 : 80) && n < cap - 8) {
-        out[n++] = ':';
-        char d[6];
-        int k = 0, v = u->port;
-        do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 5);
-        while (k > 0 && n < cap - 1) out[n++] = d[--k];
-    }
-    if (n < cap - 4) {
-        out[n++] = '\r'; out[n++] = '\n'; out[n++] = '\r'; out[n++] = '\n';
-    }
-    out[n] = 0;
-    return n;
-}
-
 /* ---- 统一传输层：http 直连 tcp.c，https 在 tcp 上叠加 TLS 1.2 ---- */
 /* 返回 0 成功；-1 连接失败；-2 TLS 握手失败；-3 证书验证失败 */
 static int b_net_connect(const struct br_url *u, u32 ip)
@@ -367,86 +361,294 @@ static void b_net_close(const struct br_url *u)
     if (u->https) loongos_tls_close();
     tcp_close();
 }
+/* 当前连接是否已收到对端关闭（EOF）：用于无 Content-Length 的响应及时收尾 */
+static int b_net_eof(const struct br_url *u)
+{
+    if (u->https) return g_tls_eof;
+    int ts = tcp_state();
+    return ts == 0 || ts == 6;      /* CLOSED / CLOSE_WAIT */
+}
 
-/* ---- HTTP GET（复用 tcp.c；HTTP/1.0 + 短首段，避开 SLIRP 首段 >64B 偶发丢 ACK）
+/* ---- HTTP/1.1 GET（tcp.c 之上；chunked + gzip/deflate + 重定向 + TLS）
  * 支持 301/302/303/307/308 重定向（最多 4 跳，Location 支持相对地址，可跨 http/https），
- * 输出最终 URL 到 *u、状态码到 *status、Content-Type 到 ctype。
+ * 输出最终 URL 到 *u、状态码到 *status、Content-Type 到 ctype；响应体已解码：
+ * Transfer-Encoding: chunked 已拆块，Content-Encoding: gzip/deflate 已解压。
+ * maxbody: 解码后主体上限（超过截断；Content-Length 明确超限且未压缩 → -3）。
  * 返回 0 成功；-1 网络/解析失败；-2 HTTP 状态非 2xx / 重定向异常；
- * -3 响应超过 BR_PAGE_MAX（调用方应报 BR_E_BIG）；-4 TLS 证书验证失败。 ---- */
-static int b_http_get_ex(struct br_url *u, char **body, int *len, int *status,
-                         char *ctype, int ctcap)
+ * -3 响应超过上限（调用方应报 BR_E_BIG）；-4 TLS 证书验证失败。 ---- */
+static int b_hdr_has_token(const char *val, const char *tok)
+{
+    int tl = 0;
+    while (tok[tl]) tl++;
+    for (int i = 0; val[i]; i++) {
+        int k = 0;
+        while (val[i + k] && k < tl && b_lowerc(val[i + k]) == b_lowerc(tok[k])) k++;
+        if (k == tl) {
+            char before = i > 0 ? val[i - 1] : ',';
+            char after = val[i + tl];
+            if ((before == ',' || before == ' ' || before == '\t') &&
+                (after == 0 || after == ',' || after == ' ' || after == '\t'))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+/* chunked 解码（原地）。返回解码后长度；-1 格式错误。末尾不完整时保留已解出的整块。 */
+static int b_dechunk(char *buf, int len)
+{
+    int r = 0, w = 0;
+    while (r < len) {
+        int sz = 0, dig = 0;
+        while (r < len) {
+            char c = buf[r];
+            int v = (c >= '0' && c <= '9') ? c - '0' :
+                    (c >= 'a' && c <= 'f') ? c - 'a' + 10 :
+                    (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
+            if (v < 0) break;
+            if (sz > 0x100000) return -1;
+            sz = sz * 16 + v;
+            dig++;
+            r++;
+        }
+        if (!dig) return -1;
+        while (r < len && buf[r] != '\n') r++;      /* 跳过 chunk 扩展 / CR */
+        if (r >= len) break;
+        r++;
+        if (sz == 0) break;                          /* 终止块 */
+        int avail = len - r;
+        int n = sz < avail ? sz : avail;
+        for (int i = 0; i < n; i++) buf[w++] = buf[r + i];
+        r += n;
+        if (n < sz) break;                           /* 半截连接：留已解部分 */
+        if (r < len && buf[r] == '\r') r++;
+        if (r < len && buf[r] == '\n') r++;
+    }
+    return w;
+}
+
+/* Content-Encoding 解码：成功且换缓冲返回 1；不需要解码返回 0；失败 -1。 */
+static int b_decompress(const char *in, int inlen, const char *enc, int maxout,
+                        char **out, int *outlen)
+{
+    if (!enc[0] || b_starti(enc, "identity")) return 0;
+    int is_gzip = b_starti(enc, "gzip") || b_starti(enc, "x-gzip");
+    int is_deflate = b_starti(enc, "deflate");
+    if (!is_gzip && !is_deflate) return -1;
+    char *dst = (char *)kmalloc((u32)maxout + 1);
+    if (!dst) return -1;
+    int r;
+    if (is_gzip) {
+        r = los_gzip_inflate((const unsigned char *)in, inlen,
+                             (unsigned char *)dst, maxout);
+    } else {
+        r = los_zlib_inflate((const unsigned char *)in, inlen,
+                             (unsigned char *)dst, maxout);
+        if (r < 0 && r != LOS_INFLATE_TRUNC)
+            r = los_deflate_inflate((const unsigned char *)in, inlen,
+                                    (unsigned char *)dst, maxout);
+    }
+    if (r < 0 && r != LOS_INFLATE_TRUNC) { kfree(dst); return -1; }
+    if (r == LOS_INFLATE_TRUNC) r = maxout;
+    dst[r] = 0;
+    *out = dst;
+    *outlen = r;
+    return 1;
+}
+
+static int b_build_get(char *out, int cap, const struct br_url *u)
+{
+    int n = 0;
+    const char *a = "GET ";
+    while (*a && n < cap - 1) out[n++] = *a++;
+    for (int i = 0; u->path[i] && n < cap - 1; i++) out[n++] = u->path[i];
+    const char *b = " HTTP/1.1\r\nHost: ";
+    while (*b && n < cap - 1) out[n++] = *b++;
+    for (int i = 0; u->host[i] && n < cap - 1; i++) out[n++] = u->host[i];
+    if (u->port != (u->https ? 443 : 80) && n < cap - 10) {
+        char d[8];
+        int k = 0, v = u->port;
+        out[n++] = ':';
+        do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v && k < 6);
+        while (k > 0 && n < cap - 1) out[n++] = d[--k];
+    }
+    const char *c = "\r\nUser-Agent: LoongOS-Safari/71.0\r\nAccept: */*\r\n"
+                    "Accept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n";
+    while (*c && n < cap - 1) out[n++] = *c++;
+    out[n] = 0;
+    return n;
+}
+
+/* 已收全响应体？（按 Content-Length / chunked 终止标记；都没有则靠对端关闭） */
+static int b_http_body_done(const char *buf, int total)
+{
+    int off = b_hdr_end(buf, total);
+    if (off <= 0) return 0;
+    char clv[24];
+    clv[0] = 0;
+    if (b_hdr_find(buf, off, "content-length", clv, (int)sizeof clv)) {
+        int v = 0, d = 0;
+        for (int i = 0; clv[i] >= '0' && clv[i] <= '9' && d < 9; i++, d++)
+            v = v * 10 + (clv[i] - '0');
+        if (d && total >= off + v) return 1;
+    }
+    char te[64];
+    te[0] = 0;
+    if (b_hdr_find(buf, off, "transfer-encoding", te, (int)sizeof te) &&
+        b_hdr_has_token(te, "chunked")) {
+        if (total >= off + 5) {
+            const char *e = buf + total - 5;
+            if (e[0] == '0' && e[1] == '\r' && e[2] == '\n' && e[3] == '\r' && e[4] == '\n')
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int b_http_get_max(struct br_url *u, char **body, int *len, int *status,
+                          char *ctype, int ctcap, int maxbody)
 {
     *status = 0;
+    if (maxbody < 1024) maxbody = 1024;
+    int maxraw = maxbody + 32768;
+    g_http_dbg_stage = 0;
+    g_http_dbg_total = 0;
+    g_http_dbg_off = 0;
+    g_http_dbg_blen = 0;
+    g_http_dbg_dechunk = 0;
+    g_http_dbg_dr = 0;
+    g_http_dbg_ilen = 0;
+    g_http_dbg_dlen = 0;
+    g_http_dbg_idle = 0;
+    g_http_dbg_tries = 0;
     for (int hop = 0; hop < 5; hop++) {
         u32 ip = 0;
-        if (net_dns_resolve(u->host, &ip) != 0) return -1;
-        char loc[BR_URL_MAX]; loc[0] = 0;
-        int final_st = 0, redirect = 0, too_big = 0;
+        if (net_dns_resolve(u->host, &ip) != 0) { g_http_dbg_stage = 100; return -1; }
+        char loc[BR_URL_MAX];
+        loc[0] = 0;
+        int final_st = 0, redirect = 0;
 
         for (int attempt = 0; attempt < 2; attempt++) {
             int cr = b_net_connect(u, ip);
             if (cr == -3) return -4;         /* 证书验证失败：不重试 */
             if (cr != 0) continue;
 
-            char req[256];
-            int n = 0;
-            const char *pre = "GET ", *mid = " HTTP/1.0\r\n";
-            for (const char *p = pre; *p; p++) { if (n >= 200) break; req[n++] = *p; }
-            for (const char *p = u->path; *p; p++) { if (n >= 200) break; req[n++] = *p; }
-            for (const char *p = mid; *p; p++) { if (n >= 200) break; req[n++] = *p; }
-            req[n] = 0;
-            if (b_net_send(u, req, n) != n) { b_net_close(u); continue; }
-            char hreq[128];
-            int hn = b_host_header(hreq, (int)sizeof hreq, u);
-            if (b_net_send(u, hreq, hn) != hn) { b_net_close(u); continue; }
+            char req[768];
+            int rn = b_build_get(req, (int)sizeof req, u);
+            if (b_net_send(u, req, rn) != rn) { b_net_close(u); continue; }
 
-            int cap = 4096;
+            int cap = 8192;
+            if (cap > maxraw) cap = maxraw;
             char *buf = (char *)kmalloc((u32)cap + 1);
             if (!buf) { b_net_close(u); continue; }
-            int total = 0;
+            int total = 0, idle = 0, tries = 0;
             char chunk[1024];
-            for (int tries = 0; tries < 80; tries++) {
-                int got = b_net_recv(u, chunk, sizeof chunk, 800);
+            for (; tries < 16384; tries++) {
+                if (total > 0 && b_http_body_done(buf, total)) break;
+                int got = b_net_recv(u, chunk, (int)sizeof chunk, 4000);
+                if (got <= 0) {
+                    if (total == 0) break;
+                    if (b_http_body_done(buf, total)) break;
+                    if (b_net_eof(u)) break;     /* 对端已关闭：body 到此为止 */
+                    if (++idle >= 6) break;      /* 连续约 24 秒无新数据 */
+                    continue;
+                }
+                idle = 0;
+                if (total + got > maxraw) got = maxraw - total;
                 if (got <= 0) break;
                 if (total + got > cap) {
                     int ncap = cap * 2;
-                    if (ncap > BR_PAGE_MAX) { too_big = 1; kfree(buf); buf = 0; total = 0; break; }
+                    while (ncap < total + got) ncap *= 2;
+                    if (ncap > maxraw) ncap = maxraw;
                     char *nb = (char *)kmalloc((u32)ncap + 1);
-                    if (!nb) { kfree(buf); buf = 0; total = 0; break; }
+                    if (!nb) break;
                     for (int i = 0; i < total; i++) nb[i] = buf[i];
-                    kfree(buf); buf = nb; cap = ncap;
+                    kfree(buf);
+                    buf = nb;
+                    cap = ncap;
                 }
                 for (int i = 0; i < got; i++) buf[total + i] = chunk[i];
                 total += got;
+                if (total >= maxraw) break;
             }
+            g_http_dbg_total = total;
+            g_http_dbg_idle = idle;
+            g_http_dbg_tries = tries;
             b_net_close(u);
-            if (too_big) return -3;
-            if (total <= 0 || !buf) { if (buf) kfree(buf); continue; }
+            if (total <= 0) { g_http_dbg_stage = 102; kfree(buf); continue; }
+
             int body_off = b_hdr_end(buf, total);
+            g_http_dbg_off = body_off;
             int st = body_off > 0 ? b_http_status(buf, total) : 0;
-            if (body_off < 0 || st <= 0) { kfree(buf); continue; }
+            if (body_off < 0 || st <= 0) { g_http_dbg_stage = 103; kfree(buf); continue; }
             *status = st;
             final_st = st;
             if (st >= 300 && st < 400) {
-                char lv[BR_URL_MAX]; lv[0] = 0;
-                if (b_hdr_find(buf, body_off, "location", lv, sizeof lv)) {
+                char lv[BR_URL_MAX];
+                lv[0] = 0;
+                if (b_hdr_find(buf, body_off, "location", lv, (int)sizeof lv)) {
                     b_copy(loc, sizeof loc, lv);
                     kfree(buf);
                     redirect = 1;
                     break;
                 }
                 kfree(buf);
+                g_http_dbg_stage = 104;
                 return -2;
             }
-            if (st < 200 || st >= 300) { kfree(buf); return -2; }
+            if (st < 200 || st >= 300) { kfree(buf); g_http_dbg_stage = 105; return -2; }
             if (ctcap > 0) {
                 ctype[0] = 0;
                 b_hdr_find(buf, body_off, "content-type", ctype, ctcap);
             }
+
+            char te[64], ce[48], clv[24];
+            te[0] = 0; ce[0] = 0; clv[0] = 0;
+            int chunked = b_hdr_find(buf, body_off, "transfer-encoding", te, (int)sizeof te) &&
+                          b_hdr_has_token(te, "chunked");
+            int has_ce = b_hdr_find(buf, body_off, "content-encoding", ce, (int)sizeof ce) && ce[0];
+            if (b_hdr_find(buf, body_off, "content-length", clv, (int)sizeof clv)) {
+                int v = 0, d = 0;
+                for (int i = 0; clv[i] >= '0' && clv[i] <= '9' && d < 9; i++, d++)
+                    v = v * 10 + (clv[i] - '0');
+                if (d && v > maxbody && !has_ce && !chunked) {
+                    kfree(buf);
+                    g_http_dbg_stage = 106;
+                    return -3;
+                }
+            }
+
             int blen = total - body_off;
+            if (blen < 0) blen = 0;
+            g_http_dbg_blen = blen;
             for (int i = 0; i < blen; i++) buf[i] = buf[body_off + i];
             buf[blen] = 0;
-            *body = buf; *len = blen;
+            if (chunked) {
+                int w = b_dechunk(buf, blen);
+                g_http_dbg_dechunk = w;
+                if (w < 0) { kfree(buf); g_http_dbg_stage = 107; return -2; }
+                blen = w;
+                buf[blen] = 0;
+            }
+            g_http_dbg_ilen = blen;
+            if (has_ce) {
+                char *dv = 0;
+                int dl = 0;
+                int dr = b_decompress(buf, blen, ce, maxbody, &dv, &dl);
+                g_http_dbg_dr = dr;
+                g_http_dbg_dlen = dl;
+                if (dr < 0) { kfree(buf); g_http_dbg_stage = 108; return -2; }
+                if (dr == 1) {
+                    kfree(buf);
+                    buf = dv;
+                    blen = dl;
+                }
+            }
+            g_http_dbg_stage = 109;
+            if (blen > maxbody) blen = maxbody;
+            buf[blen] = 0;
+            *body = buf;
+            *len = blen;
             return 0;
         }
         if (redirect) {
@@ -457,9 +659,16 @@ static int b_http_get_ex(struct br_url *u, char **body, int *len, int *status,
             continue;
         }
         if (final_st > 0) return -2;
+        g_http_dbg_stage = 101;
         return -1;
     }
     return -2;
+}
+
+static int b_http_get_ex(struct br_url *u, char **body, int *len, int *status,
+                         char *ctype, int ctcap)
+{
+    return b_http_get_max(u, body, len, status, ctype, ctcap, BR_PAGE_MAX);
 }
 
 /* ---- 目录列表 / 本地文件 ---- */
@@ -1130,122 +1339,41 @@ static int b_open_dest(const char *path, int *created)
     return ino;
 }
 
-/* HTTP 流式下载：先读响应头（含重定向/Content-Type/Content-Length），
- * 建目标文件后边收边 fs_append，不把整个文件放内存。 */
+/* HTTP 下载：读完整响应体（已解 chunked/gzip、已跟重定向）→ 落盘；
+ * 单文件上限 BR_DL_MAX（512KB），目标路径按 b_pick_dest 规则命名。 */
 static int b_http_download(struct br_url *u, const char *dest, int depth)
 {
-    u32 ip = 0;
-    if (net_dns_resolve(u->host, &ip) != 0) return BR_DL_ENET;
-    int cr = b_net_connect(u, ip);
-    if (cr != 0) return BR_DL_ENET;
-
-    char req[256];
-    int n = 0;
-    const char *pre = "GET ";
-    const char *mid = " HTTP/1.0\r\n";
-    for (const char *p = pre; *p && n < 200; p++) req[n++] = *p;
-    for (const char *p = u->path; *p && n < 200; p++) req[n++] = *p;
-    for (const char *p = mid; *p && n < 220; p++) req[n++] = *p;
-    if (b_net_send(u, req, n) != n) { b_net_close(u); return BR_DL_ENET; }
-    char hreq[128];
-    int hn = b_host_header(hreq, (int)sizeof hreq, u);
-    if (b_net_send(u, hreq, hn) != hn) { b_net_close(u); return BR_DL_ENET; }
-
-    char hdr[1536];
-    int hlen = 0, body_off = -1;
-    while (hlen < (int)sizeof hdr) {
-        int got = b_net_recv(u, hdr + hlen, (int)sizeof hdr - hlen, 2500);
-        if (got <= 0) break;
-        hlen += got;
-        body_off = b_hdr_end(hdr, hlen);
-        if (body_off > 0) break;
-    }
-    if (body_off <= 0) { b_net_close(u); return BR_DL_ENET; }
-    int st = b_http_status(hdr, hlen);
-    if (st <= 0) { b_net_close(u); return BR_DL_ENET; }
-    g_browser_http_status = st;
-
-    if (st >= 300 && st < 400) {
-        char lv[BR_URL_MAX]; lv[0] = 0;
-        b_hdr_find(hdr, body_off, "location", lv, (int)sizeof lv);
-        b_net_close(u);
-        if (!lv[0] || depth >= 4) return BR_DL_EHTTP;
-        struct br_url nu;
-        if (b_parse_url(lv, &nu, u) != 0 || !nu.http) return BR_DL_EHTTP;
-        *u = nu;
-        return b_http_download(u, dest, depth + 1);
-    }
-    if (st < 200 || st >= 300) { b_net_close(u); return BR_DL_EHTTP; }
-
+    (void)depth;
+    char *body = 0;
+    int len = 0, st = 0;
     char ctype[48];
     ctype[0] = 0;
-    b_hdr_find(hdr, body_off, "content-type", ctype, (int)sizeof ctype);
+    int gr = b_http_get_max(u, &body, &len, &st, ctype, (int)sizeof ctype, BR_DL_MAX);
+    g_browser_http_status = st;
+    if (gr != 0)
+        return (gr == -3) ? BR_DL_EBIG : (st ? BR_DL_EHTTP : BR_DL_ENET);
     b_copy(g_browser_content_type, (int)sizeof g_browser_content_type, ctype);
-
-    int clen = -1;
-    char clv[24];
-    clv[0] = 0;
-    if (b_hdr_find(hdr, body_off, "content-length", clv, (int)sizeof clv)) {
-        int v = 0, d = 0;
-        for (int i = 0; clv[i] >= '0' && clv[i] <= '9' && d < 9; i++, d++) {
-            v = v * 10 + (clv[i] - '0');
-            if (v > BR_DL_MAX) break;
-        }
-        if (d) clen = v;
-    }
-    if (clen > BR_DL_MAX) { b_net_close(u); return BR_DL_EBIG; }
 
     char path[192];
     int unique = 0;
     if (b_pick_dest(dest, u, ctype, path, (int)sizeof path, &unique) != 0) {
-        b_net_close(u);
+        kfree(body);
         return BR_DL_EIO;
     }
     if (unique) b_make_unique(path, (int)sizeof path);
 
     int created = 0;
     int ino = b_open_dest(path, &created);
-    if (ino < 0) { b_net_close(u); return BR_DL_EIO; }
-
-    int total = 0;
-    int left = hlen - body_off;
-    if (left > 0) {
-        int w = left;
-        if (clen >= 0 && w > clen) w = clen;
-        if (w > BR_DL_MAX) { b_net_close(u); if (created) fs_unlink(path); return BR_DL_EBIG; }
-        if (w > 0 && fs_append(ino, (const u8 *)(hdr + body_off), (u32)w) != 0) {
-            b_net_close(u);
-            if (created) fs_unlink(path);
-            return BR_DL_EIO;
-        }
-        total += w;
-    }
-    char chunk[1024];
-    while (clen < 0 || total < clen) {
-        int want = (int)sizeof chunk;
-        if (clen >= 0 && clen - total < want) want = clen - total;
-        int got = b_net_recv(u, chunk, want, 2500);
-        if (got <= 0) break;
-        if (total + got > BR_DL_MAX) {
-            b_net_close(u);
-            if (created) fs_unlink(path);
-            return BR_DL_EBIG;
-        }
-        if (fs_append(ino, (const u8 *)chunk, (u32)got) != 0) {
-            b_net_close(u);
-            if (created) fs_unlink(path);
-            return BR_DL_EIO;
-        }
-        total += got;
-    }
-    b_net_close(u);
-    if (clen >= 0 && total < clen) {
+    if (ino < 0) { kfree(body); return BR_DL_EIO; }
+    if (len > 0 && fs_append(ino, (const u8 *)body, (u32)len) != 0) {
         if (created) fs_unlink(path);
-        return BR_DL_ENET;
+        kfree(body);
+        return BR_DL_EIO;
     }
+    kfree(body);
     b_copy(g_browser_dl_path, (int)sizeof g_browser_dl_path, path);
-    g_browser_dl_size = total;
-    return total;
+    g_browser_dl_size = len;
+    return len;
 }
 
 /* 本地文件复制到下载目录（或指定路径） */

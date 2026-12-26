@@ -1,0 +1,248 @@
+{
+  "title": "LoongOS 71.0 星办公三件套骨架判据报告",
+  "total": 48,
+  "passed": 48,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "macOS 桌面就绪",
+      "ok": true,
+      "detail": "g_inited=1"
+    },
+    {
+      "name": "Dock 点『星办公』打开 mac 窗口（MA_CL_OFFICE=20）",
+      "ok": true,
+      "detail": "dock_n=9 slot=1 rect=[154, 74, 640, 440]"
+    },
+    {
+      "name": "在 mac 窗口托管，未进入经典桌面外壳",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "星办公初始化：默认中文文档已载入",
+      "ok": true,
+      "detail": "wlen=321"
+    },
+    {
+      "name": "初始标签为「文字」（tab=0）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "Writer 画面：顶栏为深色（真实像素）",
+      "ok": true,
+      "detail": "rgb=(31, 41, 55)"
+    },
+    {
+      "name": "Writer 画面：「文字」标签高亮蓝（真实像素）",
+      "ok": true,
+      "detail": "rgb=(10, 132, 255)"
+    },
+    {
+      "name": "Writer 键盘输入 6 个字符（ASCII）",
+      "ok": true,
+      "detail": "321 -> 327"
+    },
+    {
+      "name": "Writer 回车插入换行",
+      "ok": true,
+      "detail": "wlen=328"
+    },
+    {
+      "name": "Writer 退格删去换行",
+      "ok": true,
+      "detail": "wlen=327"
+    },
+    {
+      "name": "Writer「新建」清空文档",
+      "ok": true,
+      "detail": "wlen=0"
+    },
+    {
+      "name": "Writer「打开」恢复已保存文档",
+      "ok": true,
+      "detail": "wlen=327"
+    },
+    {
+      "name": "保存内容逐字节校验：开头「星」(E6 98 9F) 结尾 office",
+      "ok": true,
+      "detail": "head=[230, 152, 159] tail=b'office'"
+    },
+    {
+      "name": "点「另存为」打开保存位置选择框",
+      "ok": true,
+      "detail": "sav_open=1"
+    },
+    {
+      "name": "另存为对话框画面：面板内出现白色弹窗（真实像素）",
+      "ok": true,
+      "detail": "rgb=(248, 250, 252)"
+    },
+    {
+      "name": "保存位置切到根目录 /",
+      "ok": true,
+      "detail": "sav_dir='/'"
+    },
+    {
+      "name": "Writer 另存为到 /office_writer.txt（路径已更新）",
+      "ok": true,
+      "detail": "open=0 path='/office_writer.txt'"
+    },
+    {
+      "name": "点「表格」标签切到 Sheet",
+      "ok": true,
+      "detail": "tab=1"
+    },
+    {
+      "name": "Sheet 演示数据与公式：A1=12, A4=SUM=24, B4=9, C1=A4+B4=33",
+      "ok": true,
+      "detail": "A1=12 A4=24 B4=9 C1=33"
+    },
+    {
+      "name": "Sheet 画面：第一个「文字」标签恢复非高亮（真实像素）",
+      "ok": true,
+      "detail": "tab1=(55, 65, 81) tab2=(10, 132, 255)"
+    },
+    {
+      "name": "点 A1 进入单元格编辑（sedit=1）",
+      "ok": true,
+      "detail": "sedit=1"
+    },
+    {
+      "name": "Sheet 编辑 A1=20 后回车：A4 联动 32、C1 联动 41",
+      "ok": true,
+      "detail": "A1=20 A4=32 C1=41"
+    },
+    {
+      "name": "提交后选中下移一行（sr=1）且退出编辑",
+      "ok": true,
+      "detail": "sr=1 sedit=0"
+    },
+    {
+      "name": "Sheet「新建」清空网格与公式结果",
+      "ok": true,
+      "detail": "A1=0 A4=0 C1=0"
+    },
+    {
+      "name": "Sheet 保存 CSV → 打开：20/32/41 恢复",
+      "ok": true,
+      "detail": "A1=20 A4=32 C1=41"
+    },
+    {
+      "name": "Sheet 另存为到 /office_sheet.csv（路径已更新）",
+      "ok": true,
+      "detail": "open=0 path='/office_sheet.csv'"
+    },
+    {
+      "name": "Sheet 另存为后从新路径打开仍恢复 20/32/41",
+      "ok": true,
+      "detail": "A1=20 A4=32 C1=41"
+    },
+    {
+      "name": "点「演示」标签切到 Slides",
+      "ok": true,
+      "detail": "tab=2 slide=0"
+    },
+    {
+      "name": "Slides 初始为第 1 页（slide=0）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "Slides「下一页」切到第 2 页",
+      "ok": true,
+      "detail": "slide=1"
+    },
+    {
+      "name": "Slides「放映」进入放映模式（playing=1）",
+      "ok": true,
+      "detail": "playing=1"
+    },
+    {
+      "name": "放映画面为深色背景（真实像素）",
+      "ok": true,
+      "detail": "rgb=(15, 23, 42)"
+    },
+    {
+      "name": "放映中空格翻到下一页（slide=2）",
+      "ok": true,
+      "detail": "slide=2"
+    },
+    {
+      "name": "点右上角「退出」结束放映（playing=0）",
+      "ok": true,
+      "detail": "playing=0"
+    },
+    {
+      "name": "Spotlight 搜索 readme → 回车默认用星办公 Writer 打开",
+      "ok": true,
+      "detail": "tab=0 path='/home/readme.txt' wlen=214"
+    },
+    {
+      "name": "按文件关联打开后中文内容仍正常载入",
+      "ok": true,
+      "detail": "wlen=214"
+    },
+    {
+      "name": "全程仍在 macOS 桌面（经典外壳未启动）",
+      "ok": true,
+      "detail": "G_inited=0"
+    },
+    {
+      "name": "经典桌面就绪",
+      "ok": true,
+      "detail": "G_inited=1"
+    },
+    {
+      "name": "经典桌面开始菜单含『星办公』",
+      "ok": true,
+      "detail": "菜单项数=20 idx=17"
+    },
+    {
+      "name": "星办公在经典桌面窗口中打开（A_OFFICE=18）",
+      "ok": true,
+      "detail": "slot=4 rect=[80, 48, 640, 440]"
+    },
+    {
+      "name": "经典窗口为 640x440 专属尺寸（非 560x380 托管尺寸）",
+      "ok": true,
+      "detail": "w=640 h=440"
+    },
+    {
+      "name": "星办公初始化并载入默认文档",
+      "ok": true,
+      "detail": "wlen=321"
+    },
+    {
+      "name": "经典桌面星办公也能打开另存为对话框",
+      "ok": true,
+      "detail": "sav_open=1"
+    },
+    {
+      "name": "另存为对话框 Esc 可取消",
+      "ok": true,
+      "detail": "sav_open=0"
+    },
+    {
+      "name": "经典桌面下切「表格」并求出 A4=24",
+      "ok": true,
+      "detail": "tab=1 A4=24"
+    },
+    {
+      "name": "经典桌面下 Writer 键盘输入生效（wlen+1）",
+      "ok": true,
+      "detail": "321 -> 322"
+    },
+    {
+      "name": "经典桌面窗口内顶栏为深色（真实像素）",
+      "ok": true,
+      "detail": "rgb=(31, 41, 55)"
+    },
+    {
+      "name": "经典桌面外壳接管屏幕，mac 外壳未进入",
+      "ok": true,
+      "detail": "G_inited=1 g_desktop_active=1 g_inited=0"
+    }
+  ]
+}

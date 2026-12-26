@@ -33,7 +33,7 @@ KERN_SRCS="boot.S kernel.c fs.c usb_kbd.c \
            smp.c nvme.c virtio_input.c pci.c \
            nic.c e1000.c rtl8139.c \
            gfx.c gfxterm.c desktop.c macdesktop.c imgdec.c virtio_gpu.c \
-           deskextra.c browser.c office.c \
+           deskextra.c inflate.c browser.c office.c \
            smb_glue.c"
 # 由源码名派生目标文件名（.S / .c → .o）
 OBJS=""

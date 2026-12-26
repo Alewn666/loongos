@@ -259,6 +259,8 @@ pub unsafe extern "C" fn tcp_recv(buf: *mut c_void, max: c_int, timeout_ms: c_in
     let deadline = tcp_cnt().wrapping_add(freq.wrapping_mul(timeout_ms as i64 as u64) / 1000);
     while rx_len() == 0 {
         if state() == TS_CLOSED { return -1; }
+        /* 对端 FIN 已到且接收缓冲空：返回 0 表示 EOF，不再死等超时 */
+        if state() == TS_CLOSE_WAIT { return 0; }
         net_poll();
         if rx_len() == 0 && tcp_cnt() > deadline { return 0; }
     }

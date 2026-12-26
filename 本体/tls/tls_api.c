@@ -50,6 +50,7 @@ int g_tls_hw_rng;
 int g_tls_handshakes;
 int g_tls_verified_ok;
 int g_tls_verify_failures;
+int g_tls_eof;
 
 struct tls_state {
     mbedtls_entropy_context  entropy;
@@ -85,13 +86,20 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len)
 {
     (void)ctx;
     u64 now = cnt_now();
-    if (now > g_deadline) return MBEDTLS_ERR_NET_RECV_FAILED;
+    /* 到达本次读的总时限：交给 mbedtls 以 WANT_READ 保持可恢复状态，
+       由外层 loongos_tls_read 统一判断超时（不能返回硬错误毒化状态机）。 */
+    if (now > g_deadline) return MBEDTLS_ERR_SSL_WANT_READ;
     u64 freq = cnt_freq();
     int ms = (int)((g_deadline - now) * 1000ull / freq);
     if (ms < 50) ms = 50;
     if (ms > 1200) ms = 1200;
     int n = tcp_recv(buf, (int)len, ms);
-    if (n == 0) return MBEDTLS_ERR_SSL_WANT_READ;
+    if (n == 0) {
+        /* 对端 FIN 且无剩余数据：向 mbedTLS 明确报告 EOF（而非超时） */
+        int ts = tcp_state();
+        if (ts == 0 || ts == 6) return MBEDTLS_ERR_SSL_CONN_EOF;  /* CLOSED / CLOSE_WAIT */
+        return MBEDTLS_ERR_SSL_WANT_READ;
+    }
     if (n < 0) return MBEDTLS_ERR_NET_RECV_FAILED;
     return n;
 }
@@ -180,6 +188,7 @@ int loongos_tls_open(const char *host, int port, int timeout_ms)
     g_deadline = cnt_now() + cnt_freq() * (u64)timeout_ms / 1000ull;
     g_tls_last_err = 0;
     g_tls_verify_result = 0;
+    g_tls_eof = 0;
     g_tls_active = 0;
 
     if (g_tls->ssl_ok) { mbedtls_ssl_free(&g_tls->ssl); mbedtls_ssl_init(&g_tls->ssl); }
@@ -249,11 +258,12 @@ int loongos_tls_read(void *buf, int len, int timeout_ms)
     for (;;) {
         int r = mbedtls_ssl_read(&g_tls->ssl, (unsigned char *)buf, (size_t)len);
         if (r > 0) return r;
+        if (r == 0 || r == MBEDTLS_ERR_SSL_CONN_EOF) { g_tls_eof = 1; return 0; }  /* 对端关闭 */
         if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
             if (cnt_now() > g_deadline) return 0;     /* 超时等价 tcp_recv=0 */
             continue;
         }
-        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return 0;
+        if (r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) { g_tls_eof = 1; return 0; }
         g_tls_last_err = r;
         return -1;
     }

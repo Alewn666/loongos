@@ -189,6 +189,7 @@ extern int  tcp_send(const void *buf, int len);
 extern int  tcp_recv(void *buf, int max, int timeout_ms);
 extern void tcp_close(void);
 extern int  tcp_established(void);
+extern int  tcp_state(void);
 
 /* ===================== 多网卡抽象层（nic.c，阶段10） =====================
  * net.c 不再直接认领具体网卡型号，只通过下面这套「活动网卡」接口收发；

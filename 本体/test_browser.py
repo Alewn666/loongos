@@ -16,6 +16,7 @@
 所有判据只看退出码；截图与日志落 /tmp/loongos_browser_shots/。
 """
 import base64
+import gzip
 import http.server
 import json
 import os
@@ -132,6 +133,50 @@ ROUTES_TEXT = {"/note.txt": ("text/plain; charset=utf-8", NOTE),
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path in ("/gz.html", "/chunked.html", "/gzchunk.html", "/over.html"):
+            html = ("<!doctype html><html><head><title>压缩页</title></head><body>"
+                    "<h1>GZIP 解码成功</h1><p>chunked 与 gzip 都能读</p></body></html>").encode()
+            if self.path == "/over.html":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(700 * 1024))
+                self.end_headers()
+                try:
+                    self.wfile.write(b"<html>over</html>")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            if self.path == "/gz.html":
+                data = gzip.compress(html)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if self.path == "/chunked.html":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for i in range(0, len(html), 37):
+                    part = html[i:i + 37]
+                    self.wfile.write(("%x\r\n" % len(part)).encode() + part + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                return
+            if self.path == "/gzchunk.html":
+                data = gzip.compress(html)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for i in range(0, len(data), 50):
+                    part = data[i:i + 50]
+                    self.wfile.write(("%x\r\n" % len(part)).encode() + part + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                return
         if self.path == "/redir":
             self.send_response(302)
             self.send_header("Location", "/page2.html")
@@ -823,9 +868,20 @@ def main():
         ht = q.rstr(A_TITLE, 64)
         check("HTTP Host 头包含非默认端口", "Host 正确" in ht, "title=%r" % ht)
 
-        # HTTP 响应超过 64KB：报页面超限 BR_E_BIG=5，而不是网络失败
+        # 90KB 大页面：单页上限已从 64KB 提到 512KB，应完整读取
         nav("http://10.0.2.2:%d/big.html" % port, wait=3.5)
-        check("HTTP 页面超 64KB 报超限", q.r32(A_ERR) == 5, "err=%d" % q.r32(A_ERR))
+        check("HTTP 页面 90KB 正常读取", q.r32(A_ERR) == 0 and "超大 HTTP 页" in q.rstr(A_TITLE, 64),
+              "err=%d title=%r" % (q.r32(A_ERR), q.rstr(A_TITLE, 64)))
+        # Content-Length 明确超过 512KB：报 BR_E_BIG=5（不读体）
+        nav("http://10.0.2.2:%d/over.html" % port, wait=2.5)
+        check("HTTP 页面超 512KB 报超限", q.r32(A_ERR) == 5, "err=%d" % q.r32(A_ERR))
+        # Content-Encoding: gzip / Transfer-Encoding: chunked / 两者叠加 的解码
+        for pth, nm in (("/gz.html", "gzip"), ("/chunked.html", "chunked"),
+                        ("/gzchunk.html", "chunked+gzip")):
+            nav("http://10.0.2.2:%d%s" % (port, pth), wait=2.5)
+            check("HTTP %s 解码" % nm,
+                  q.r32(A_ERR) == 0 and "压缩页" in q.rstr(A_TITLE, 64),
+                  "err=%d title=%r" % (q.r32(A_ERR), q.rstr(A_TITLE, 64)))
 
         # 本地页面按真实大小读取：12KB 正常页完整读入，70KB 超限页报错
         nav("/home/bigpage.html", wait=2.0)
@@ -836,8 +892,13 @@ def main():
               and "本地大页" in big_t,
               "err=%d len=%d/%d title=%r" %
               (q.r32(A_ERR), big_len, len(BIGPAGE.encode("utf-8")), big_t))
-        nav("/home/hugepage.html", wait=1.5)
-        check("本地页面超 64KB 报超限", q.r32(A_ERR) == 5, "err=%d" % q.r32(A_ERR))
+        nav("/home/hugepage.html", wait=2.5)
+        huge_len = q.r32(A_LEN)
+        check("本地 126KB 大页正常读取",
+              q.r32(A_ERR) == 0 and huge_len == len(HUGEPAGE.encode("utf-8"))
+              and "超大本地页" in q.rstr(A_TITLE, 64),
+              "err=%d len=%d/%d title=%r" %
+              (q.r32(A_ERR), huge_len, len(HUGEPAGE.encode("utf-8")), q.rstr(A_TITLE, 64)))
 
 
         # ---- HTTPS（TLS 1.2 + X.509 证书链验证）----

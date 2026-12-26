@@ -20,6 +20,7 @@ extern int g_tls_hw_rng;         /* 1=使用 virtio-rng 硬件熵 */
 extern int g_tls_handshakes;     /* 累计成功 TLS 握手次数（断言确实走了加密路径） */
 extern int g_tls_verified_ok;    /* 累计证书链验证通过次数 */
 extern int g_tls_verify_failures;/* 累计证书验证失败次数 */
+extern int g_tls_eof;            /* 当前会话对端已关闭（最近一次读遇到 EOF/close_notify） */
 
 /* 首次调用初始化熵源/DRBG/根 CA；幂等，返回 0 成功 */
 int  loongos_tls_init(void);

@@ -59,6 +59,7 @@ cat > "$MANIFEST" <<'EOF'
 2|键盘体验（双桌面行编辑）|python3 test_keyboard_ux.py|300
 2|帧缓冲真实像素|python3 test_framebuffer.py|240
 2|多分辨率显示|python3 test_resolution.py|480
+2|inflate 纯逻辑解压（宿主）|python3 test_inflate.py|120
 2|Safari 浏览器可用性|python3 test_browser.py|360
 2|鼠标跟随|python3 test_mousemove.py|300
 2|文件系统 stage4|python3 test_stage4_fs.py|300

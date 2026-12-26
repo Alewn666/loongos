@@ -212,6 +212,8 @@ int tcp_recv(void *buf, int max, int timeout_ms)
     u64 deadline = tcp_cnt() + freq * (u64)timeout_ms / 1000ull;
     while (t_rx_len == 0) {
         if (t_state == TS_CLOSED) return -1;
+        /* 对端 FIN 已到且接收缓冲空：返回 0 表示 EOF，不再死等超时 */
+        if (t_state == TS_CLOSE_WAIT) return 0;
         extern void net_poll(void);
         net_poll();
         if (t_rx_len == 0 && tcp_cnt() > deadline) return 0;

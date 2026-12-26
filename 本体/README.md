@@ -734,3 +734,28 @@ mac 访达打开非关联文件仍用终端 `cat`。
 **支持矩阵与边界**：方言 SMB 2.0.2 / 2.1 / 3.0 / 3.0.2 / 3.1.1（Samba 4.19 实测全通过）；认证仅 NTLMv2（含访客空凭据走完整 NTLMSSP 流程），不支持 Kerberos / NTLMv1 / SMB1(CIFS)；不支持 SMB3 共享加密（EncryptData）、多通道、集群（ resiliency）、NetBIOS 名称解析（`smb mount` 主机可用 IPv4 或 DNS 名，需先 `net dhcp`）；文件读写为单次 ≤64KB 分块同步阻塞；`/smb` 为只读挂载（`smb get/put/mkdir/mv/rm/rmdir` 提供完整写操作），不支持随机定位写出与文件属性/ACL 修改；`smb` 会话为单会话全局状态；不支持 SMB 目录变更通知与符号链接/流。
 
 判据：`test_smb_host.c` **17/17**（第 19 组宿主守卫，进 `rust/build_rust.sh` fail fast，含 MD4/MD5/HMAC/SHA-512/AES-CMAC/KDF/NTLMv2 标准向量）；`test_smb.py` **37/37**（宿主临时 Samba + QEMU 真内核；覆盖 SMB 3.1.1 全功能：mount/ls/cat/stat/get/put/mkdir/mv/df/echo/info/rm/rmdir/umount、VFS `/smb` 浏览读文件、访客登录、错误口令 -4 不残留会话、SMB 2.0.2 与 SMB 3.0 方言冒烟）；`sh rust/build_rust.sh` **19 组宿主单测 + 17 组逐字节差分 ALL PASS**；`test_behavior.py --compare golden_behavior.txt` 逐字一致；内核上界余量 **828.0 KB（847,872 B）充裕 OK**。完整实现说明、调试要点与测试覆盖见 [SMB全面支持_阶段报告.md](SMB全面支持_阶段报告.md)。
+
+## 浏览器真实站点兼容：TLS 完整化 + HTTP/1.1 / chunked / gzip + 512KB 页面（2026-12-27）
+
+用户要求「把浏览器完全搞定吧先」。逐一排查真实 HTTPS 站点打不开的根因并全部修复，本轮不新增任何命令，`help` 与黄金行为基线保持不变：
+
+| 方向 | 文件 | 改动 |
+|---|---|---|
+| 根证书 | `tls/certs/root_ca.h` | 内嵌根 CA 由 13 个扩到系统 CA 全量 122 个（约 195KB `.rodata`，解析成功 121 个），补齐 Cloudflare/Google/ISRG/DigiCert 等证书链 |
+| 密码套件/曲线 | `tls/tls_config.h` | 启用 ChaCha20-Poly1305（`CHACHA20/POLY1305/CHACHAPOLY_C`）与 P-384（`ECP_MAX_BITS 384` + `SECP384R1`）；`IN_CONTENT_LEN` 8192 → 16384，接收大 TLS record 不再报 `BAD_INPUT_DATA` |
+| TLS EOF 语义 | `tls/tls_api.c`、`tls/tls_api.h`、`rust/tcp.rs`、`rust/baseline/tcp.c`、`loongos.h` | 对端 FIN 后 `tcp_recv` 在 `CLOSE_WAIT` 不再空等到超时；`bio_recv` 报 `CONN_EOF`，`tls_api` 新增 `g_tls_eof` 区分「对端关闭」与「读取超时」 |
+| HTTP/1.1 与编码 | `browser.c`、`browser.h`、`inflate.h`、`inflate.c` | 请求改 HTTP/1.1（Host 带端口、`User-Agent: LoongOS-Safari/71.0`、`Accept-Encoding: gzip, deflate`、`Connection: close`）；新增原地 chunked 解块、纯逻辑无分配 DEFLATE/gzip/zlib 解压（`inflate.c`：stored/fixed/dynamic、gzip 多 member + CRC32/ISIZE）；按 Content-Length / chunked 终止符 / EOF 及时收尾 |
+| 容量 | `browser.h`、`browser.c` | 单页上限 64KB → 512KB（`BR_PAGE_MAX`），行宽 256 → 2048，链接 64 → 512；`Content-Length` 明确超限且未压缩时快速报 `BR_E_BIG`；二进制下载走同一套解码链路（整包上限 512KB） |
+| 测试 | `test_inflate.py`、`test_inflate_host.c`、`test_browser.py`、`check.sh` | 新增 81 项解压宿主测试（多级别/多策略/损坏流/截断/多 member）并登记 L2；端到端新增 gzip / chunked / gzip+chunked / 90KB 大页 / 超 512KB 报错断言 |
+
+**实测踩坑（均为 QEMU 真实流量定位）**：
+
+1. 真实站点握手失败 `g_tls_last_err=-14848`：证书链含 secp384r1，配置只开 P-256 → `UNKNOWN_NAMED_CURVE`；同时部分站点优先 ChaCha20-Poly1305。
+2. `github.com` / `www.sina.com.cn` 刚收到 2.8~11KB 就断：`MBEDTLS_SSL_IN_CONTENT_LEN=8192` 小于对端 16KB 记录，`fetch_input` 直接返回 `BAD_INPUT_DATA(-28928)`；用 QEMU `filter-dump` 抓包与 TCP 状态逐项核对后确认。
+3. 302/404 等无 `Content-Length` 响应要等 6×4 秒超时：对端发 FIN 后 TCP 状态 `CLOSE_WAIT` 仍空等；修好 EOF 后本地测试 302/404 全部即时返回。
+
+**真实站点冒烟（QEMU user-net + 真内核）**：`https://github.com` 保存 524288 字节（按 512KB 上限截断）、`https://www.sina.com.cn` 401377 字节（完整解压）、`https://www.bing.com` 217149 字节、`https://www.qq.com` 138864 字节、`https://www.baidu.com` 17143 字节、`https://example.com` 577 字节、`http://example.com` 577 字节均成功；`zh.wikipedia.org` 在测试环境宿主机本身 TLS 握手超时（网络不可达，非浏览器问题）。
+
+判据：`test_inflate.py` **81/81**；`test_browser.py` **57/57**；`sh check.sh -l 0` PASS（构建+三道守卫）；`test_behavior.py --compare golden_behavior.txt` 逐字一致；内核上界余量 **660.0 KB（675,840 B）充裕 OK**；最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（27,490,304 字节，MD5 `45f53fee130c08920adf70f4e5d564f9`）。
+
+边界：仍不支持 JS / CSS / Cookie / POST / 表单 / 多标签；仅 TLS 1.2（无 TLS 1.3）；证书不校验有效期/吊销（未接入 RTC）；HTTP 与页面解析仍在 UI 线程同步阻塞；页面与下载整包进内存（单页 512KB、下载 512KB 上限），不支持流式大文件；gzip 仅解压不压缩上传；不支持代理与 HTTP/2、HTTP/3。

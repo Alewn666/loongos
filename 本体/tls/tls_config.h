@@ -39,10 +39,10 @@
 /* ---- 内存/缓冲参数 ---- */
 #define MBEDTLS_MPI_MAX_SIZE            512
 #define MBEDTLS_MPI_WINDOW_SIZE         6
-#define MBEDTLS_ECP_MAX_BITS            256
+#define MBEDTLS_ECP_MAX_BITS            384
 #define MBEDTLS_ECP_WINDOW_SIZE         4
 #define MBEDTLS_ECP_FIXED_POINT_OPTIM   0
-#define MBEDTLS_SSL_IN_CONTENT_LEN      8192
+#define MBEDTLS_SSL_IN_CONTENT_LEN      16384   /* TLS 1.2 记录最大明文 16KB，许多大站单条 record 就是 16KB */
 #define MBEDTLS_SSL_OUT_CONTENT_LEN     4096
 
 /* ---- TLS 协议 ---- */
@@ -62,6 +62,7 @@
 #define MBEDTLS_ECP_C
 #define MBEDTLS_ECDH_C
 #define MBEDTLS_ECP_DP_SECP256R1_ENABLED
+#define MBEDTLS_ECP_DP_SECP384R1_ENABLED
 #define MBEDTLS_ECP_NIST_OPTIM
 #define MBEDTLS_ECDSA_C
 #define MBEDTLS_RSA_C
@@ -74,6 +75,10 @@
 #define MBEDTLS_AES_C
 #define MBEDTLS_AES_ROM_TABLES
 #define MBEDTLS_GCM_C
+/* TLS 1.2 下 Cloudflare/部分站点只提供 ChaCha20-Poly1305（ECDSA 证书） */
+#define MBEDTLS_CHACHA20_C
+#define MBEDTLS_POLY1305_C
+#define MBEDTLS_CHACHAPOLY_C
 #define MBEDTLS_MD_C
 #define MBEDTLS_SHA1_C
 #define MBEDTLS_SHA256_C
