@@ -20,6 +20,18 @@
 #
 # 退出：串口终端里 Ctrl+A 然后 X
 # 相关：make_disk.sh 生成镜像；run.sh 是最简纯串口启动。
+#
+# ⚠️ 流畅度提示（2026-12-26 实测，见 GPU加速可行性评估_报告.md）：
+#   本脚本用 -vnc 看画面。QEMU 的 VNC 服务端按 ~30ms 周期轮询脏区，实测 60Hz 连续
+#   操作时客户端只收到 9~19 次/秒更新（客户机本身每帧仅 0.13ms 就已画完）——观感
+#   的帧率上限在显示通道，不在 LoongOS 渲染，用 GPU 也解决不了这一点。
+#   若本机有图形桌面：把下面的 `-display none ... -vnc 127.0.0.1:1` 换成
+#       -display gtk
+#   若远程看画面，可改用 SPICE（QEMU 已带 spice 模块）：
+#       -display none -spice port=5930,disable-ticketing=on
+#   并用 remote-viewer 连接；宿主是 aarch64 且支持虚拟化时，再加
+#       -enable-kvm -cpu host -machine virt,gic-version=3
+#   可去掉 TCG 指令模拟的数十倍开销。
 set -e
 cd "$(dirname "$0")"
 

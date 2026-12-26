@@ -691,3 +691,15 @@ mac 访达打开非关联文件仍用终端 `cat`。
 判据：`sh build.sh` 与 17 组守卫全过；`test_behavior.py --compare golden_behavior.txt` 启动日志 + 29 条命令逐字一致；`test_nic.py` 全部通过（8 卡 / 4 型号逐卡 DHCP+ping）；`test_browser.py` 53/53；`test_office.py` 48/48；`test_stage4_fs.py` 28/28；`test_boot_desktop.py` 4/4；`test_iso_boot.py` 12/12；内核上界余量 **974,848 B（952.0 KB）充裕 OK**。最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（27,176,960 字节，MD5 `d66f5911f3630e86984db0090f11a0b4`）。
 
 剩余 C 代码按边界保留并逐项说明：`kernel.c`（命令表/启动日志逐字基线/异常汇编）、桌面与 `gfx.c`（framebuffer/字形/回调强耦合）、`browser.c`/`office.c`/`gfxterm.c`（UI 与解析交织，列为下一批候选）、`fs.c`（磁盘格式与指针布局需专项迁移）、驱动层（需逐设备 QEMU 回归）、`mm.c`/`smp.c`/`uefi_stub.c`（页表/启动/UEFI ABI）、第三方 mbedTLS/stb_image 与 `libc_min.c`/`rtc.c`/`deskextra.c` 薄门面。详见 `Rust_全仓再扩展_阶段报告.md`。
+
+
+## 图形加速与流畅度：GPU 能用吗（2026-12-26 实测）
+
+用户反馈「还是卡的，能不能用上 GPU？」，先测清瓶颈再评估：
+
+- **客户机渲染已很快**：800×600 下鼠标帧 **0.154 ms**、拖动 **1.144 ms**、聚焦搜索输入 **2.454 ms**；60 Hz 连续移动 1.6 秒客户机出 **95 帧**（0.134 ms/帧）。
+- **瓶颈在显示通道**：同一段操作，VNC 客户端只收到 **19 次**（virtio-gpu）或 **40 次**（ramfb）FramebufferUpdate，最小间隔 ~30 ms（QEMU VNC 的 30 ms 刷新周期），平均 40–54 ms、最长 266–291 ms。客户机画得再快，画面也只能按这个节奏送到眼前。
+- **当前用不上 GPU，且它不是瓶颈**：宿主为 x86_64（无 KVM、无 `/dev/dri`），QEMU 8.2.2 的 `virtio-gpu-pci` 无可用 virgl（`virtio-gpu-gl-pci` 模块加载失败、`egl-headless` 报无 render node）；virtio-gpu 2D 协议没有合成/混合命令，宿主侧就是 pixman 软件搬运；LoongOS 只有 GOP/ramfb/virtio-gpu 2D 线性 framebuffer 后端，没有 DRM/GPU 驱动与 GL 栈。真要走 virgl 需从零实现 virgl 客户端并重写 `gfx.c` 为 GPU 管线，而它只能省下本来就只有 0.13–2.5 ms 的合成时间，改不了 VNC 刷新与 TCG 模拟。
+- **能真正改善观感的做法**（已验证可正常进桌面）：本机有图形界面时用 `-display gtk`（不走 VNC 的 30 ms 轮询）；远程用 SPICE（`-display none -spice port=5930,disable-ticketing=on` + remote-viewer）；宿主是 aarch64 且支持虚拟化时加 `-enable-kvm -cpu host`（历史实测全屏填充 x10 比 TCG 快约 50×）；x86 宿主跑 aarch64 只能 TCG，手机 Termux 同样无 KVM，属硬边界。
+
+完整实测数据、GPU 各路径可行性边界与后续路线图见 [GPU加速可行性评估_报告.md](GPU加速可行性评估_报告.md)。
