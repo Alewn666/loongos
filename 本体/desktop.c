@@ -760,6 +760,41 @@ static void mon_draw(struct gfx_rect cr, int f, int w)
 }
 
 /* —— 设置 —— */
+/* 运行时分辨率切换：点一次跳到下一个白名单预设（仅 ramfb 路径可热切）。
+   失败（virtio-gpu/无 ramfb）保持原样并提示。 */
+static void set_res_cycle(void)
+{
+    int n = fb_res_preset_count();
+    if (n <= 0) return;
+    int cur = 0;
+    for (int i = 0; i < n; i++) {
+        u32 pw = 0, ph = 0;
+        if (fb_res_preset_get(i, &pw, &ph) == 0 &&
+            (int)pw == gfx_width() && (int)ph == gfx_height()) { cur = i; break; }
+    }
+    int ok = 0, r = -1;
+    for (int k = 1; k <= n && !ok; k++) {
+        int j = (cur + k) % n;
+        u32 pw = 0, ph = 0;
+        if (fb_res_preset_get(j, &pw, &ph) != 0) continue;
+        r = fb_res_set(pw, ph);
+        if (r == 0) ok = 1;
+        else if (r == -3) break;          /* 后端不支持，换尺寸也没用 */
+    }
+    if (!ok) {
+        notice_push(r == -3 ? "当前显示后端不支持运行时切换"
+                            : "分辨率切换失败", 0);
+        gfx_damage(full_screen());
+        return;
+    }
+    for (int i = 0; i < NWIN; i++)
+        if (G_win[i].visible) clamp_win(&G_win[i].r);
+    G_mx = gfx_width() / 2; G_my = gfx_height() / 2;
+    G_drag = -1; G_resize = -1;
+    notice_push("分辨率已切换（本次运行有效）", 0);
+    gfx_damage(full_screen());
+}
+
 static void set_draw(struct gfx_rect cr, int f, int w)
 {
     (void)f;(void)w;
@@ -775,6 +810,19 @@ static void set_draw(struct gfx_rect cr, int f, int w)
     app_button(cr, 196, 196, 162, 26, g_notify_enabled ? "通知：开" : "通知：关", C_BTN);
     app_button(cr, 14, 230, 162, 26, g_snap_enabled ? "吸附：开" : "吸附：关", C_BTN);
     app_button(cr, 196, 230, 162, 26, "立即截图", C_BTN);
+    /* 分辨率：显示当前实际尺寸，点按循环切换预设（仅 ramfb 可热切） */
+    {
+        char resl[40]; int rn = 0;
+        const char *rl = "分辨率：";
+        while (rl[rn]) { resl[rn] = rl[rn]; rn++; }
+        char nb[12]; int k;
+        my_itoa(nb, gfx_width()); k = 0; while (nb[k]) resl[rn++] = nb[k++];
+        resl[rn++] = 'x';
+        my_itoa(nb, gfx_height()); k = 0; while (nb[k]) resl[rn++] = nb[k++];
+        resl[rn] = 0;
+        app_button(cr, 196, 60, 162, 26, resl, C_BTN);
+        gfx_text(cr.x + 196, cr.y + 92, "点按切换下个预设", C_WIN_DIM, C_TRANSP);
+    }
     char prev[40];
     int n = 0;
     const char *lb = "剪贴板: ";
@@ -793,6 +841,8 @@ static void set_press(struct gfx_rect cr, int lx, int ly, int w)
     if (app_hit(lx, ly, 14, 60, 162, 26)) {
         G_cal_on = 1; G_cal_done = 0; G_cal_msg[0] = 0; G_menu_on = 0;
         gfx_damage(full_screen());
+    } else if (app_hit(lx, ly, 196, 60, 162, 26)) {
+        set_res_cycle();
     } else if (app_hit(lx, ly, 14, 94, 162, 26)) {
         open_app(A_ABOUT);
     } else if (app_hit(lx, ly, 14, 128, 162, 26)) {

@@ -21,6 +21,8 @@
 
 /* 初始化：只登记参数，不写内存（可在 MMU 开启前调用） */
 void gfx_init(void *fb, int w, int h, int stride);
+/* 运行时分辨率切换后更新尺寸/裁剪基准（保留已接管屏幕与重绘回调） */
+int  gfx_resize_screen(int w, int h, int stride);
 int  gfx_ready(void);
 int  gfx_width(void);
 int  gfx_height(void);

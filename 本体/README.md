@@ -454,3 +454,19 @@ wget http://10.0.2.2:8000/data.bin /home/my.bin
 涉及文件：`macdesktop.c`（编辑状态/绘制/事件/剪贴板/失焦）、`browser.c`（非法 URL 回填）、`kernel.c` + `loongos.h`（`desktop_kbd_peek` 只读前瞻）、`test_browser.py`（新增 9 项地址栏输入判据）。
 
 判据：`test_browser.py` **38/38 通过**；`sh check.sh -l 0` PASS；`test_behavior.py --compare golden_behavior.txt` 逐字一致；`test_iso_boot.py` 12/12；内核上界余量 **188.0 KB（192,512 B）充裕 OK**。
+
+## 运行时分辨率切换入口（2026-12-26）
+
+在「显示分辨率升级」的启动预设之上，补齐**桌面内直接修改分辨率**的入口（无需改启动参数、无需重启）：
+
+| 入口 | 位置 | 行为 |
+|---|---|---|
+| macOS 桌面 | 系统设置（Dock 齿轮 / 苹果菜单）→ 左侧第 5 项「显示器」 | 列出全部 11 个白名单预设按钮，当前项高亮；点击即时切换，失败提示后端不支持 |
+| 经典桌面 | 开始菜单 → 设置 → 右侧「分辨率：WxH」按钮 | 点按循环切换到下一个预设，按钮实时显示当前尺寸 |
+| 诊断命令 | 串口/终端 `resolution set WxH` | 与桌面点击同一实现，成功打印 `[display] 已切换分辨率 WxH` |
+
+实现要点：`kernel.c` 把 ramfb 配置写入抽成 `fwc_ramfb_program(w,h)`，新增 `fb_res_preset_count/get` 与 `fb_res_set(w,h)`——校验白名单与 16MB 窗口后重写 fw_cfg `etc/ramfb` 让 QEMU 重建 surface，同步 `fb_w/fb_h/fb_stride`、清屏并调用 `gfx_resize_screen()`；`gfx.c` 新增保留屏幕所有权与重绘回调的尺寸更新接口；两个桌面在切换后把窗口夹回新屏幕、同步动画基线并整屏重绘。
+
+边界：仅 **ramfb** 显示后端支持运行时热切换（裸 ELF 与 UEFI+ramfb 路径）；virtio-gpu / 无 ramfb 固件返回 `-3` 并提示需重启参数，不改任何状态。运行时生效仅限本次运行；每次启动默认生效仍用启动参数 `-fw_cfg name=opt/loongos.res,string=WxH`（或改 `kernel.c` 的 `g_res_w/g_res_h` 默认值）。
+
+判据：`test_resolution.py` **11/11 通过**（原 9 项启动预设 + 新增 2 项运行时切换：macOS 设置页真实点击 800×600→1024×768→1920×1080→800×600 并回读 `fb_w/fb_h` + 真实 `screendump` 尺寸/颜色/非背景；经典桌面设置按钮循环到 1024×768）；`test_behavior.py --compare golden_behavior.txt` 逐字一致；`test_browser.py` 38/38、`test_boot_desktop.py` 3/3、`test_desktop_u.py` 25/25、`test_mousecal.py`、`test_framebuffer.py`、`test_desktop_apps.py` 22/22、`test_iso_boot.py` 12/12 全过；内核上界余量 **184.0 KB（188,416 B）充裕 OK**。

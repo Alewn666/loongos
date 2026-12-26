@@ -573,9 +573,12 @@ static void fwc_dma_write(u16 sel, const u8 *cfg, u32 len)
 
 static struct bootinfo ramfb_bi;
 
-/* 返回 0 = 已配置好 ramfb 并合成 bootinfo；-1 = 本机没有 ramfb，保持原状 */
-static int fwc_ramfb_setup(void)
+/* 把指定分辨率写进 fw_cfg etc/ramfb（DMA 写满 28B 触发 QEMU ramfb write_cb）。
+   启动期 fwc_ramfb_setup() 与运行时 fb_res_set() 共用。返回 0 成功，-1 无 ramfb/非法。 */
+static int fwc_ramfb_program(u32 fw, u32 fh)
 {
+    u32 fstride = fw * 4u;
+    if (!fw || !fh || (u64)fstride * fh > FB_MAX_BYTES) return -1;
     u8 name[64], hdr[8];
     fwc_sel(0x0019);                       /* FW_CFG_FILE_DIR */
     u8 c[4]; for (int i=0;i<4;i++) c[i]=fwc_byte();
@@ -592,8 +595,6 @@ static int fwc_ramfb_setup(void)
 
     /* 构造 RAMFBCfg（全大端）：addr / fourcc('XR24'=DRM_FORMAT_XRGB8888) /
        flags(0) / width / height / stride(字节)。写满 28B 触发 QEMU write_cb。 */
-    u32 fw = g_res_w, fh = g_res_h, fstride = fw * 4u;
-    if ((u64)fstride * fh > FB_MAX_BYTES) { fw = FB_W; fh = FB_H; fstride = FB_STRIDE; }
     u8 cfg[28];
     u64 a = FB_PHYS;
     for (int i=0;i<8;i++) cfg[i] = (u8)(a >> (56 - 8*i));
@@ -603,6 +604,15 @@ static int fwc_ramfb_setup(void)
     put_be32(cfg + 20, fh);
     put_be32(cfg + 24, fstride);
     fwc_dma_write(sel, cfg, 28);       /* DMA 触发 QEMU 的 ramfb write_cb */
+    return 0;
+}
+
+/* 返回 0 = 已配置好 ramfb 并合成 bootinfo；-1 = 本机没有 ramfb，保持原状 */
+static int fwc_ramfb_setup(void)
+{
+    u32 fw = g_res_w, fh = g_res_h, fstride = fw * 4u;
+    if ((u64)fstride * fh > FB_MAX_BYTES) { fw = FB_W; fh = FB_H; fstride = FB_STRIDE; }
+    if (fwc_ramfb_program(fw, fh) != 0) return -1;
 
     ramfb_bi.magic = BOOTINFO_MAGIC;
     ramfb_bi.width = fw; ramfb_bi.height = fh;
@@ -5982,9 +5992,66 @@ static void ls_cb_long(const struct dirent *de, int ino, void *arg)
 }
 
 
+/* ---------------- 运行时分辨率切换 / 预设枚举（桌面「显示器」页用） ----------------
+   只允许白名单预设；只有 ramfb 显示后端可热切换（重写 etc/ramfb 让 QEMU 重建
+   surface）。virtio-gpu / 无 ramfb 的 UEFI GOP 返回 -3，由桌面提示「需重启参数」。
+   成功时同步 fb_w/fb_h/fb_stride 与 gfx 层尺寸并清屏，后续整屏重绘即新分辨率。 */
+int fb_res_preset_count(void) { return FB_PRESET_N; }
+
+int fb_res_preset_get(int idx, u32 *w, u32 *h)
+{
+    if (idx < 0 || idx >= FB_PRESET_N) return -1;
+    if (w) *w = fb_presets[idx].w;
+    if (h) *h = fb_presets[idx].h;
+    return 0;
+}
+
+int fb_res_set(u32 w, u32 h)
+{
+    int ok = 0;
+    for (int i = 0; i < FB_PRESET_N; i++)
+        if (fb_presets[i].w == w && fb_presets[i].h == h) { ok = 1; break; }
+    if (!ok || (u64)w * 4u * h > FB_MAX_BYTES) return -1;
+    if (!fb_mem || !fb_w || !fb_h) return -2;
+    /* 只有 ramfb 路径可运行时重配；virtio-gpu / GOP 不走 fw_cfg surface */
+    if (g_bi != &ramfb_bi || fb_mem != (volatile u32 *)(u64)FB_PHYS) return -3;
+    if (w == fb_w && h == fb_h) return 0;
+    if (fwc_ramfb_program(w, h) != 0) return -4;
+    g_res_w = w; g_res_h = h; g_res_cfg = 1;
+    fb_w = w; fb_h = h; fb_stride = w;    /* ramfb stride = 宽度像素 */
+    fb_u64_ok = (((u64)fb_mem & 7) == 0) && ((fb_stride & 1) == 0);
+    fb_clear_all();
+    gfx_resize_screen((int)w, (int)h, (int)w);
+    uart_puts("[display] 已切换分辨率 ");
+    uart_putdec(w); uart_puts("x"); uart_putdec(h); uart_puts("\n");
+    return 0;
+}
+
+
 static void cmd_resolution(char *args)
 {
-    (void)args;
+    while (*args == ' ' || *args == '\t') args++;
+    /* resolution set WxH：运行时切换（等同桌面「显示器」页点击），不进 help/基线 */
+    if (args[0] == 's' && args[1] == 'e' && args[2] == 't' &&
+        (args[3] == ' ' || args[3] == '\t')) {
+        const char *v = args + 4;
+        while (*v == ' ' || *v == '\t') v++;
+        char buf[24];
+        int n = 0;
+        while (*v && *v != ' ' && *v != '\t' && n < (int)sizeof buf - 1) buf[n++] = *v++;
+        buf[n] = 0;
+        u32 w = 0, h = 0;
+        if (fb_res_parse(buf, &w, &h) != 0) {
+            uart_puts("[display] 无效分辨率（不在预设白名单内）\n");
+            return;
+        }
+        int r = fb_res_set(w, h);
+        if (r != 0) {
+            uart_puts("[display] 切换失败 code="); uart_putdec((u32)(-r));
+            uart_puts("（-3=当前显示后端不支持运行时切换）\n");
+        }
+        return;
+    }
     if (fb_w && fb_h) {
         uart_puts("[display] 当前帧缓冲 ");
         uart_putdec(fb_w); uart_puts("x"); uart_putdec(fb_h);

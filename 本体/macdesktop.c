@@ -1328,15 +1328,68 @@ static int info_load(const char *path) {
     return n;
 }
 
-static const char *const SET_ROWS[4] = {"系统信息","挂载表","内存","墙纸"};
+static const char *const SET_ROWS[5] = {"系统信息","挂载表","内存","墙纸","显示器"};
 static const char *const SET_PATH[3] = {"/proc/version","/proc/mounts","/proc/meminfo"};
+
+/* 把 "WxH" 写进 buf（不依赖 snprintf） */
+static void set_wh_str(char *b, int w, int h)
+{
+    char t[12]; int m = 0, n = 0;
+    if (w <= 0) t[m++] = '0'; else { while (w) { t[m++] = (char)('0' + w % 10); w /= 10; } }
+    while (m) b[n++] = t[--m];
+    b[n++] = 'x';
+    m = 0;
+    if (h <= 0) t[m++] = '0'; else { while (h) { t[m++] = (char)('0' + h % 10); h /= 10; } }
+    while (m) b[n++] = t[--m];
+    b[n] = 0;
+}
+
+/* 点选预设分辨率：fb_res_set 重配 ramfb + 更新 gfx 尺寸 + 清屏，随后把窗口夹回
+   新屏幕内并整屏重绘。失败时（virtio-gpu / 非 ramfb）只提示，不改任何状态。 */
+static void mac_resize_apply(int w, int h)
+{
+    int r = fb_res_set((u32)w, (u32)h);
+    if (r != 0) {
+        notice_push(r == -3 ? "当前显示后端不支持运行时切换（需重启加 -fw_cfg）"
+                            : "分辨率切换失败", 0);
+        gfx_damage(full());
+        return;
+    }
+    mac_set_screen(&g_ms, gfx_width(), gfx_height());
+    int sw = gfx_width(), sh = gfx_height();
+    for (int i = 0; i < MAC_NWIN; i++) {
+        struct mac_win *mn = &g_ms.wins[i];
+        if (!mn->used || mn->state == MW_FULL) continue;
+        int maxw = sw - 16, maxh = sh - MBAR_H - 8;
+        if (maxw < 120) maxw = 120;
+        if (maxh < 80) maxh = 80;
+        if (mn->b.w > maxw) mn->b.w = (short)maxw;
+        if (mn->b.h > maxh) mn->b.h = (short)maxh;
+        if (mn->b.x < 0) mn->b.x = 0;
+        if (mn->b.x + mn->b.w > sw) mn->b.x = (short)(sw - mn->b.w);
+        if (mn->b.y < MBAR_H) mn->b.y = MBAR_H;
+        if (mn->b.y + mn->b.h > sh) mn->b.y = (short)(sh - mn->b.h);
+    }
+    /* 动画基线同步为新几何，避免跨分辨率误触发打开/最小化动画 */
+    for (int i = 0; i < MAC_NWIN; i++) {
+        g_prev_used[i] = g_ms.wins[i].used;
+        g_prev_state[i] = g_ms.wins[i].state;
+        g_prev_b[i] = g_ms.wins[i].b;
+    }
+    g_mx = sw / 2; g_my = sh / 2;
+    g_drag_win = -1; g_resize_win = -1; g_press_win = -1;
+    g_press_title = 0; g_press_btn = -1;
+    notice_push("分辨率已切换（本次运行有效）", 0);
+    gfx_damage(full());
+    damage_ui();
+}
 
 static void content_settings(struct gfx_rect c) {
     gfx_fill(c, 0xFFFFFF);
     int sw = 130;
     gfx_fill((struct gfx_rect){c.x,c.y,sw,c.h},0xF2F2F5);
-    int ss = (g_settings_sel>=0 && g_settings_sel<4) ? g_settings_sel : 0;
-    for (int i=0;i<4;i++) {
+    int ss = (g_settings_sel>=0 && g_settings_sel<5) ? g_settings_sel : 0;
+    for (int i=0;i<5;i++) {
         int yy = c.y+18+i*30;
         if (i==ss) gfx_fill((struct gfx_rect){c.x,yy-5,sw,26},0xFF9F0A);
         gfx_fill((struct gfx_rect){c.x+10,yy,12,12},0x8E8E93);
@@ -1344,6 +1397,32 @@ static void content_settings(struct gfx_rect c) {
     }
     gfx_fill((struct gfx_rect){c.x+sw,c.y,1,c.h},0xE3E3E7);
     gfx_text(c.x+sw+26,c.y+18,SET_ROWS[ss],0x1d1d1f,0xFFFFFFFF);
+
+    if (ss == 4) {
+        /* 显示器：列出全部白名单预设，点击即时切换（仅 ramfb 路径可热切） */
+        char cur[24]; set_wh_str(cur, gfx_width(), gfx_height());
+        gfx_text(c.x+sw+26, c.y+40, "当前分辨率：", 0x3a3a3c, 0xFFFFFFFF);
+        gfx_text(c.x+sw+26+gfx_text_w("当前分辨率："), c.y+40, cur, 0x007AFF, 0xFFFFFFFF);
+        int n = fb_res_preset_count();
+        for (int i = 0; i < n; i++) {
+            u32 pw = 0, ph = 0;
+            if (fb_res_preset_get(i, &pw, &ph) != 0) continue;
+            int col = i % 2, row = i / 2;
+            struct gfx_rect br = {c.x+sw+26+col*166, c.y+66+row*32, 154, 26};
+            int active = (pw == (u32)gfx_width() && ph == (u32)gfx_height());
+            int hov = hit(br, g_mx, g_my);
+            gfx_fill(br, active ? 0xFF9F0A : (hov ? 0xE8F1FF : 0xF2F2F7));
+            if (hov) gfx_rect_draw(br, 0x007AFF, 1);
+            char lb[16]; set_wh_str(lb, (int)pw, (int)ph);
+            gfx_text(br.x+12, br.y+5, lb, active ? C_WHITE : C_TEXT,
+                     active ? 0xFF9F0A : (hov ? 0xE8F1FF : 0xF2F2F7));
+        }
+        int ty = c.y + 66 + ((n + 1) / 2) * 32 + 6;
+        gfx_text(c.x+sw+26, ty, "点击即时切换（本次运行有效）", 0x8E8E93, 0xFFFFFFFF);
+        gfx_text(c.x+sw+26, ty+18, "每次启动默认生效请在 QEMU 启动参数加：", 0x8E8E93, 0xFFFFFFFF);
+        gfx_text(c.x+sw+26, ty+36, "-fw_cfg name=opt/loongos.res,string=WxH", 0x8E8E93, 0xFFFFFFFF);
+        return;
+    }
 
     if (ss == 3) {
         /* 墙纸：三套真实配色，点了就换 */
@@ -3074,8 +3153,22 @@ static void content_click(int wi, struct gfx_rect c, int x, int y) {
     if (app==MA_TERMINAL) { g_text_focus=2; g_safari_edit=0; return; }
 
     if (app==MA_SETTINGS) {
-        for (int i=0;i<4;i++)
+        for (int i=0;i<5;i++)
             if (hit((struct gfx_rect){c.x,c.y+13+i*30,130,26},x,y)) { g_settings_sel=i; return; }
+        if (g_settings_sel==4) {
+            int n = fb_res_preset_count();
+            for (int i=0;i<n;i++) {
+                u32 pw = 0, ph = 0;
+                if (fb_res_preset_get(i, &pw, &ph) != 0) continue;
+                struct gfx_rect br = {c.x+130+26+(i%2)*166, c.y+66+(i/2)*32, 154, 26};
+                if (!hit(br, x, y)) continue;
+                if (pw != (u32)gfx_width() || ph != (u32)gfx_height())
+                    mac_resize_apply((int)pw, (int)ph);
+                else { notice_push("已是当前分辨率", 0); gfx_damage(full()); }
+                return;
+            }
+            return;
+        }
         if (g_settings_sel==3) {
             for (int i=0;i<3;i++)
                 if (hit((struct gfx_rect){c.x+130+26+i*92,c.y+52,76,52},x,y)) {

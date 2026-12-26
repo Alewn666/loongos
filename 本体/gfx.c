@@ -47,6 +47,19 @@ void gfx_init(void *fb, int w, int h, int stride)
     G_owned = 0;
 }
 
+/* 运行时改分辨率：帧缓冲基址不变（ramfb 固定 FB_PHYS），只更新逻辑尺寸与裁剪基准。
+   保留 G_owned / G_redraw，桌面随后 gfx_damage(full()) 整屏重绘即可。 */
+int gfx_resize_screen(int w, int h, int stride)
+{
+    if (!G_fb || w <= 0 || h <= 0) return -1;
+    if (stride < w) stride = w;
+    G_w = w; G_h = h; G_stride = stride;
+    G_clip_n = 1;
+    G_clip[0] = (struct gfx_rect){0, 0, w, h};
+    G_dirty_n = 0;
+    return 0;
+}
+
 int gfx_ready(void)      { return G_fb != 0 && G_w > 0 && G_h > 0; }
 int gfx_width(void)      { return G_w; }
 int gfx_height(void)     { return G_h; }

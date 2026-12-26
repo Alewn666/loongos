@@ -47,7 +47,15 @@ extern int  fb_query_glyph(u32 cp, const u8 **bmp, int *w, int *h, int *row_byte
 extern void fb_console_reset(void);
 extern void gfxterm_putc(char c);       /* 桌面期间捕获 uart 输出到图形终端历史 */
 extern void gfx_init(void *fb, int w, int h, int stride);
+extern int  gfx_resize_screen(int w, int h, int stride);  /* 运行时改分辨率：保留屏幕所有权 */
 extern int  gfx_screen_owned(void);
+
+/* ===================== 显示分辨率运行时切换（2026-12-26） ===================== */
+/* 预设白名单与 fb_res_set 在 kernel.c；仅 ramfb 路径支持运行时热切换。
+   返回 0 成功；-1 非法/超限、-2 无帧缓冲、-3 后端不支持、-4 ramfb 配置失败 */
+extern int  fb_res_preset_count(void);
+extern int  fb_res_preset_get(int idx, u32 *w, u32 *h);
+extern int  fb_res_set(u32 w, u32 h);
 
 /* ===================== virtio-gpu（显示 + 光标通报通道） ===================== */
 /* 有 virtio-gpu 就优先用它：它是唯一能把「guest 光标在哪」告诉宿主的通道，
