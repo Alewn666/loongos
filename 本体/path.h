@@ -19,8 +19,15 @@
 
 #define PATH_CAP 160
 
-static int p_strlen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+static inline int p_strlen(const char *s) { int n = 0; while (s[n]) n++; return n; }
 
+/* 71.0-rust2：path_join / path_parent 已迁至 rust/path.rs（no_std），
+ * 定义 LOONGOS_PATH_RUST 时走 Rust 导出符号，否则保留原 C inline 语义
+ * （宿主差分基线用）。C 侧签名与行为逐字节不变。 */
+#ifdef LOONGOS_PATH_RUST
+int path_join(char *out, int cap, const char *parent, const char *child);
+int path_parent(char *out, int cap, const char *path);
+#else
 /* 拼接 parent + '/' + child 到 out；parent 为 "/" 时结果为 "/child"。
  * 返回拼接后的长度（不含 NUL）；-1 = 结果放不进 cap（此时 out 一个字节都不写）。
  */
@@ -60,5 +67,6 @@ static int path_parent(char *out, int cap, const char *path)
     out[len] = 0;
     return len;
 }
+#endif /* LOONGOS_PATH_RUST */
 
 #endif /* LOONGOS_PATH_H */

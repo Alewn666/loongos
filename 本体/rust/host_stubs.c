@@ -31,3 +31,24 @@ __attribute__((weak)) void kputdec(uint32_t v) { (void)v; }
 
 /* deskextra.rs 的全局 tick 弱桩 */
 __attribute__((weak)) unsigned int tick = 0;
+
+/* tcp.rs / net.rs 的网络协议门面弱桩（宿主差分中由各自测试强定义覆盖） */
+__attribute__((weak)) uint64_t cnt_read(void) { return 0; }
+__attribute__((weak)) uint64_t cnt_freq(void) { return 1000000000ull; }
+__attribute__((weak)) unsigned int net_my_ip(void) { return 0; }
+__attribute__((weak)) int ip_send_tcp(unsigned int dst_ip, const unsigned char *seg, int len) {
+    (void)dst_ip; (void)seg; (void)len; return 0;
+}
+__attribute__((weak)) void net_poll(void) {}
+
+/* net.rs 的网卡/协议门面弱桩（test_net_host.c 自带强定义覆盖） */
+__attribute__((weak)) int  nic_init_all(void) { return 0; }
+__attribute__((weak)) void nic_select_default(void) {}
+__attribute__((weak)) int  nic_active_present(void) { return 0; }
+__attribute__((weak)) int  nic_active_link(void) { return 0; }
+__attribute__((weak)) void nic_active_mac(unsigned char out[6]) { (void)out; }
+__attribute__((weak)) const char *nic_active_model(void) { return "none"; }
+__attribute__((weak)) int  nic_active_send(const unsigned char *f, int l) { (void)f; (void)l; return -1; }
+__attribute__((weak)) int  nic_active_poll(int (*cb)(const unsigned char *, int)) { (void)cb; return 0; }
+__attribute__((weak)) void tcp_rx(const unsigned char *ip, int l) { (void)ip; (void)l; }
+__attribute__((weak)) void tcp_tick(void) {}

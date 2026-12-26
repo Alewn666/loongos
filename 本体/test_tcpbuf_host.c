@@ -14,7 +14,34 @@
 #include <time.h>
 
 #define NET_NO_CNT 1
+#ifdef TCP_HOST_RUST
+/* 71.0-rust2：Rust 版 tcp.rs 通过同名导出符号供本测试复用（C 基线仍 include tcp.c） */
+#include <stdint.h>
+typedef unsigned long u64;
+typedef unsigned int  u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+#define TCP_MSS 1460
+#define TCP_F_FIN 0x01
+#define TCP_F_SYN 0x02
+#define TCP_F_RST 0x04
+#define TCP_F_PSH 0x08
+#define TCP_F_ACK 0x10
+#define TS_ESTAB 3
+extern int t_state;
+extern u32 t_rip, t_myip, t_iss, t_snd_una, t_snd_nxt, t_rcv_nxt;
+extern u16 t_rport, t_lport;
+extern int t_rx_head, t_rx_len;
+int  tcp_recv(void *buf, int max, int timeout_ms);
+void tcp_rx(const u8 *ip, int iplen);
+u16  tcp_cksum(u32 src, u32 dst, const u8 *seg, int len);
+static void put16(u8 *p, u16 v) { p[0] = (u8)(v >> 8); p[1] = (u8)v; }
+static u16  get16(const u8 *p)  { return (u16)((p[0] << 8) | p[1]); }
+static void put32(u8 *p, u32 v) { p[0]=(u8)(v>>24); p[1]=(u8)(v>>16); p[2]=(u8)(v>>8); p[3]=(u8)v; }
+static u32  get32(const u8 *p)  { return ((u32)p[0]<<24)|((u32)p[1]<<16)|((u32)p[2]<<8)|p[3]; }
+#else
 #include "tcp.c"          /* 静态函数/状态全可见；外部符号由下面桩提供 */
+#endif
 
 /* ---- 桩 ---- */
 volatile u64 tick = 1234;             /* tcp.c 多处引用（TIME_WAIT 时间戳） */

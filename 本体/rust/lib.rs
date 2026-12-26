@@ -15,6 +15,7 @@ use core::cell::UnsafeCell;
 
 /* 内核当前由主核串行访问这些模块（与 C 版文件级 static 同一并发假设），
  * 用显式 Sync 声明表达这一不变式。 */
+#[repr(transparent)]
 pub struct KernelCell<T>(pub UnsafeCell<T>);
 unsafe impl<T> Sync for KernelCell<T> {}
 
@@ -59,3 +60,7 @@ pub extern "C" fn rust_eh_personality() {}
 #[path = "loong.rs"] mod loong;
 #[path = "rtc.rs"] mod rtc;
 #[path = "usysfd.rs"] mod usysfd;
+#[path = "path.rs"] mod path;
+#[path = "crypto.rs"] mod crypto;
+#[path = "tcp.rs"] mod tcp;
+#[path = "net.rs"] mod net;

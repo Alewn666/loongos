@@ -1,6 +1,6 @@
 /* 生成/校验 auth_cred.h 里的预计算口令哈希 —— 宿主机工具，不进内核镜像。
  *
- * 生成：cc -O2 gen_authhash.c crypto.c -o gen_authhash && ./gen_authhash
+ * 生成：cc -O2 gen_authhash.c rust/baseline/crypto.c -o gen_authhash && ./gen_authhash
  * 校验：./gen_authhash -c   （与 auth_cred.h 一致 → 退出码 0；不一致 → 1）
  *
  * ⚠️ 明文默认口令只存在于这个文件里；换口令改这里，重跑，把输出粘回 auth_cred.h。 */

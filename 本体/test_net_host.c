@@ -21,8 +21,47 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef NET_HOST_RUST
+/* Rust 版（rust/net.rs）走导出符号；类型与协议常量本地补齐 */
+typedef unsigned long  u64;
+typedef unsigned int   u32;
+typedef unsigned short u16;
+typedef unsigned char  u8;
+#define ETH_ARP  0x0806
+#define ETH_IP   0x0800
+#define IP_ICMP  1
+#define IP_UDP   17
+#define ARP_REQ  1
+#define ARP_REPLY 2
+#define DHCP_SERVER_PORT 67
+#define DHCP_CLIENT_PORT 68
+static void put16(u8 *p, u16 v) { p[0] = (u8)(v >> 8); p[1] = (u8)v; }
+static u16  get16(const u8 *p)  { return (u16)((p[0] << 8) | p[1]); }
+static void put32(u8 *p, u32 v) { p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; }
+static u32  get32(const u8 *p)  { return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3]; }
+struct arp_ent { u32 ip; u8 mac[6]; int valid; };
+extern u8  g_mac[6];
+extern u32 g_ip, g_mask, g_gw, g_up, g_dhcp_server, g_offered, g_dhcp_xid;
+extern struct arp_ent g_arp[8];
+extern u32 st_rx_ip, st_rx_drop;
+static int arp_lookup(u32 ip, u8 mac[6])
+{
+    for (int i = 0; i < 8; i++)
+        if (g_arp[i].valid && g_arp[i].ip == ip) { memcpy(mac, g_arp[i].mac, 6); return 0; }
+    return -1;
+}
+extern u16 inet_cksum(const u8 *data, int len);
+extern u16 udp_cksum(u32 src, u32 dst, const u8 *udp, int ulen);
+extern int ip_parse(const char *s, u32 *out);
+extern void ip_fmt(u32 ip, char *buf);
+extern int dhcp_parse(const u8 *udp_payload, int len, int *msg_type, u32 *ip, u32 *mask, u32 *gw, u32 *server);
+extern int on_frame(const u8 *frame, int len);
+extern int net_dhcp(void);
+extern int net_static_config(const char *ip_s, const char *mask_s, const char *gw_s);
+#else
 #define NET_NO_CNT 1      /* 用户态读 cntpct_el0 会 SIGILL，改注入 clock_gettime */
 #include "net.c"          /* 静态函数全部可见；外部符号由下面的桩提供 */
+#endif
 
 /* 注入的时钟：纳秒单调钟，频率 1e9 */
 u64 cnt_read(void)

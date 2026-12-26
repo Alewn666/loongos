@@ -5,7 +5,7 @@
 #   rust/libloongrust_aarch64.a  内核用（aarch64-unknown-none，由 build.sh 链入）
 #   rust/libloongrust_host.a     宿主差分与单测用（x86_64-unknown-linux-gnu）
 #
-# 包含模块（15 个，4,654 行 Rust；C 对照基线全部保留在 rust/baseline/）：
+# 包含 18 个模块（另加统一 crate 根 rust/lib.rs；C 对照基线全部保留在 rust/baseline/）：
 #   arch.rs       —— MMIO/屏障唯一 unsafe 边界（read_volatile + dsb sy）
 #   gpt.rs        —— 通用 GPT 分区表驱动
 #   deskgeom.rs   —— Mac + 经典桌面共用几何/脏矩形内核（gfx.h 条件切换）
@@ -20,11 +20,15 @@
 #   usysfd.rs     —— 统一 fd / pipe 环形缓冲（kmalloc/kfree 走 C 门面）
 #   virtio_rng.rs —— virtio-rng 熵源驱动（驱动层 Rust 化试点）
 #   deskextra.rs  —— 双桌面共享剪贴板与通知中心（截图在 C 薄壳）
+#   path.rs       —— 路径拼接/取父目录纯函数（path.h 条件切换）
+#   crypto.rs     —— SHA-256（aarch64 SHA2 指令加速）/ 迭代哈希 / 常量时间比较
+#   tcp.rs        —— 最小 TCP 状态机与收发缓冲
+#   net.rs        —— 以太网/ARP/IPv4/ICMP/UDP/DHCP/DNS 最小网络栈
 #
 # 设计约束：
 #   - 纯 rustc，无 Cargo.toml / 无外部 crate / 无网络依赖，与 build.sh 风格一致；
 #   - panic=abort、relocation-model=static、target-cpu=cortex-a57 与 CFLAGS 对齐；
-#   - 编译完成立即跑 12 组宿主单测 + 12 组 C vs Rust 逐字节差分守卫，失败即 fail fast；
+#   - 编译完成立即跑 17 组宿主单测 + 17 组 C vs Rust 逐字节差分守卫，失败即 fail fast；
 #   - 宿主差分链接 rust/host_stubs.c 的弱桩，解决块设备/串口/堆门面符号解析。
 set -e
 cd "$(dirname "$0")/.."
@@ -92,4 +96,42 @@ diff_pair loong   test_loong_host.c   rust/baseline/loong.c
 diff_pair rtc     test_mm_rtc_host.c  'mm.c rust/baseline/rtc.c' 'mm.c rtc.c'
 diff_pair usysfd  test_usysfd_host.c  'rust/baseline/usysfd.c mm.c' 'mm.c'
 
-echo '   [RUST GUARD] 12 组宿主单测 + 12 组 C vs Rust 逐字节差分 ALL PASS'
+# ---- 10) 路径纯函数：path.h C inline vs rust/path.rs ----
+echo '   diff: test_path_host.c C基线 vs Rust'
+cc -std=gnu11 -O2 -I. test_path_host.c -o "$P/path_c"
+cc -std=gnu11 -O2 -I. -DLOONGOS_PATH_RUST test_path_host.c rust/host_stubs.c rust/libloongrust_host.a -o "$P/path_r"
+"$P/path_c" > "$P/path_c.out"
+"$P/path_r" > "$P/path_r.out"
+diff -u "$P/path_c.out" "$P/path_r.out"
+
+# ---- 11) SHA-256 / 迭代哈希 / hex / ct_memeq：crypto.c C基线 vs rust/crypto.rs ----
+echo '   diff: test_crypto_diff.c C基线 vs Rust'
+cc -std=gnu11 -O2 -I. test_crypto_diff.c rust/baseline/crypto.c -o "$P/crypto_c"
+cc -std=gnu11 -O2 -I. test_crypto_diff.c rust/host_stubs.c rust/libloongrust_host.a -o "$P/crypto_r"
+"$P/crypto_c" > "$P/crypto_c.out"
+"$P/crypto_r" > "$P/crypto_r.out"
+diff -u "$P/crypto_c.out" "$P/crypto_r.out"
+
+# ---- 12) TCP 缓冲区 + 完整流程：C基线 vs rust/tcp.rs ----
+echo '   diff: test_tcpbuf_host.c C基线 vs Rust'
+cc -std=gnu11 -O2 -I. -Irust/baseline -DNET_NO_CNT test_tcpbuf_host.c -o "$P/tcpbuf_c"
+cc -std=gnu11 -O2 -I. -DTCP_HOST_RUST test_tcpbuf_host.c rust/host_stubs.c rust/libloongrust_host.a -o "$P/tcpbuf_r"
+"$P/tcpbuf_c" > "$P/tcpbuf_c.out"
+"$P/tcpbuf_r" > "$P/tcpbuf_r.out"
+diff -u "$P/tcpbuf_c.out" "$P/tcpbuf_r.out"
+echo '   diff: test_tcp_flow.c C基线 vs Rust'
+cc -std=gnu11 -O2 -I. -Irust/baseline -DNET_NO_CNT test_tcp_flow.c -o "$P/tcpflow_c"
+cc -std=gnu11 -O2 -I. -DTCP_HOST_RUST test_tcp_flow.c rust/host_stubs.c rust/libloongrust_host.a -o "$P/tcpflow_r"
+"$P/tcpflow_c" > "$P/tcpflow_c.out"
+"$P/tcpflow_r" > "$P/tcpflow_r.out"
+diff -u "$P/tcpflow_c.out" "$P/tcpflow_r.out"
+
+# ---- 13) 网络栈：C基线 net.c vs rust/net.rs ----
+echo '   diff: test_net_host.c  C基线 vs Rust'
+cc -std=gnu11 -O2 -I. -Irust/baseline -DNET_NO_CNT test_net_host.c -o "$P/net_c"
+cc -std=gnu11 -O2 -I. -DNET_HOST_RUST test_net_host.c rust/host_stubs.c rust/libloongrust_host.a -o "$P/net_r"
+"$P/net_c" > "$P/net_c.out"
+"$P/net_r" > "$P/net_r.out"
+diff -u "$P/net_c.out" "$P/net_r.out"
+
+echo '   [RUST GUARD] 17 组宿主单测 + 17 组 C vs Rust 逐字节差分 ALL PASS'

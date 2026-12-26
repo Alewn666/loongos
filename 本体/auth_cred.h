@@ -4,7 +4,7 @@
  *
  * 更换口令三步（都在宿主机做，不碰内核）：
  *   1) 改 gen_authhash.c 里的 PW_ROOT_TXT / PW_DEMO_TXT（明文只在这个工具里）；
- *   2) cc -O2 gen_authhash.c crypto.c -o gen_authhash && ./gen_authhash
+ *   2) cc -O2 gen_authhash.c rust/baseline/crypto.c -o gen_authhash && ./gen_authhash
  *      → 打印两行 64 字符哈希，粘回下面的 PW_ROOT_HASH / PW_DEMO_HASH；
  *   3) ./gen_authhash -c 自检一致性（测试脚本会跑这一条）。
  * shadow 文件格式不变：name:盐hex:哈希hex:迭代数。 */

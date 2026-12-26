@@ -9,8 +9,8 @@
 #   * 「未登记源文件检查」会在有 .c 没写进清单时直接 fail fast，杜绝静默漏编译。
 # 新增一个 C 驱动/命令模块：只需要在 KERN_SRCS 里加一个文件名（一处）。
 # Rust no_std 模块走 rust/ 子目录 + rust/build_rust.sh 产出静态库，在链接行追加；
-# 统一 crate rust/lib.rs 现含 GPT 分区驱动、双桌面共用几何内核、Mac 窗口内核、
-# base64 编解码、FD 表、进程模型、调度器与 VFS 抽象层；C 版基线全部保留在 rust/baseline/。
+# 统一 crate rust/lib.rs 现含 18 个模块（桌面/进程/文件系统抽象/编码/路径/加密/
+# TCP/网络栈等），C 版基线全部保留在 rust/baseline/。
 set -e
 cd "$(dirname "$0")"
 
@@ -19,7 +19,7 @@ CROSS=aarch64-linux-gnu-
 # ARM64 上未对齐访问 Normal 内存通常没事，但访问 Device-nGnRnE 的 MMIO / 配置空间
 # 会直接 data abort（NISV），在真机上是「偶发一次就异常」的典型来源；TCG 不较真所以
 # 以前没暴露。boot.S 只负责开 NEON，这里负责让 C 代码在 ARM 上对齐安全。
-CFLAGS="-nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing -mcpu=cortex-a57 -mstrict-align -O2 -Wall -Itls -DLOONGOS_DESKGEOM_RUST ${EXTRA_CFLAGS:-}"
+CFLAGS="-nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing -mcpu=cortex-a57 -mstrict-align -O2 -Wall -Itls -DLOONGOS_DESKGEOM_RUST -DLOONGOS_PATH_RUST ${EXTRA_CFLAGS:-}"
 # 用户程序：独立 ELF，链在用户区（kernel.c 的 run 校验 vaddr 必须在 [USER_BASE,USER_END)）
 # ⚠️ USER_BASE 现为 0x40300000（第六十二轮图片解码 + 内嵌 dino.png 后上移），
 #    用户程序链在 -Ttext=0x40308000；该值必须落在 [USER_BASE,USER_END) 内，
@@ -27,10 +27,10 @@ CFLAGS="-nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-a
 UCFLAGS="-nostdlib -ffreestanding -static -fno-stack-protector -fno-pie -O2 -Wall -Ttext=0x40308000 -Wl,--build-id=none -Wl,-z,max-page-size=0x1000"
 
 # ---- 内核编译单元：唯一事实来源（顺序即链接顺序，勿随意重排）----
-KERN_SRCS="boot.S kernel.c fs.c crypto.c usb_kbd.c \
+KERN_SRCS="boot.S kernel.c fs.c usb_kbd.c \
            mm.c rtc.c libc_min.c \
            blkdev.c virtio_blk.c virtio_blk_legacy.c virtio_scsi.c virtio_net.c \
-           net.c tcp.c smp.c nvme.c virtio_input.c pci.c \
+           smp.c nvme.c virtio_input.c pci.c \
            nic.c e1000.c rtl8139.c \
            gfx.c gfxterm.c desktop.c macdesktop.c imgdec.c virtio_gpu.c \
            deskextra.c browser.c office.c"
@@ -137,11 +137,7 @@ echo "   ar build/libloongtls.a ($(echo $TLS_SRCS | wc -w) mbedTLS + 2 port unit
 rm -f $OBJS kernel.elf
 for s in $KERN_SRCS; do
     echo "   cc $s"
-    # 第四十七轮：crypto.c 单独开 ARMv8 Crypto Extensions（SHA256H/SHA256H2）。
-    # 只影响这一个编译单元；是否真的执行密码指令由 ID_AA64ISAR0_EL1.SHA2
-    # 运行时判定 + 自检把关，不支持的老核仍走纯 C。
     case "$s" in
-        crypto.c) ${CROSS}gcc $CFLAGS -mcpu=cortex-a57+crypto -c "$s" -o "${s%.*}.o" ;;
         imgdec.c) ${CROSS}gcc $CFLAGS -Icompat -c "$s" -o "${s%.*}.o" ;;
         *)        ${CROSS}gcc $CFLAGS -c "$s" -o "${s%.*}.o" ;;
     esac

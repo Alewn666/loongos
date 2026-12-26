@@ -243,7 +243,7 @@ try:
         return (r[0]+r[2]//2, r[1]+r[3]//2)
     def dock_icon_x(app):
         """与 dock_x0()/dock_items() 同源：DOCK_ICON=40, DOCK_GAP=5。"""
-        dm = q.r32(A_GMS + DMASK_OFF) & 0xFFFF
+        dm = q.r32(A_GMS + DMASK_OFF) & 0xFFFFFFFF
         n = bin(dm).count("1") + 1                 # App + 废纸篓
         x0 = max(4, (W - (n*45 - 5 + 16)) // 2)
         ordinal = sum(1 for a in range(app) if dm & (1 << a))
@@ -455,7 +455,7 @@ try:
     q.shot("v21_image")
 
     # 音乐/邮件没有真实解码与收发能力，第六十二轮起从 Dock 摘除（不摆假 App）
-    dm = q.r32(A_GMS + DMASK_OFF) & 0xFFFF
+    dm = q.r32(A_GMS + DMASK_OFF) & 0xFFFFFFFF
     check("音乐/邮件已从 Dock 摘除", (dm & (1 << 7)) == 0 and (dm & (1 << 9)) == 0,
           "dock_mask=0x%03X" % dm)
 

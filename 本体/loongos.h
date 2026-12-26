@@ -19,10 +19,9 @@
  * `typedef unsigned long u64;` 等与这里**完全同型**，C11 允许重复 typedef
  * （kernel.c 顶部注释早就说明过），因此 include 位置不受约束、不会冲突。
  *
- * 时间源陷阱（见 net.c / tcp.c）：cnt_read() / cnt_freq() 在内核构建下是
- * 各 .c 自己的 `static inline`（直接读 cntpct_el0），**不是外部符号**；
- * 只有定义 NET_NO_CNT 的宿主单元测试才把它们当 extern 注入。所以本头文件
- * 不为它们提供无条件声明，避免把 static 定义「提升」成外部符号。
+ * 时间源陷阱（见 rust/net.rs / rust/tcp.rs）：内核构建下 Rust 模块直接内联读
+ * cntpct_el0/cntfrq_el0；只有宿主差分/单测才由 weak 桩或测试用例注入。
+ * 本头文件不为它们提供无条件声明，避免把静态定义「提升」成外部符号。
  */
 
 #ifndef LOONGOS_H
@@ -153,7 +152,7 @@ extern u64  blk_disk_capacity_sectors(int n);
 extern int  blk_select(int n);
 extern int  blk_selected(void);
 
-/* ===================== 网络（net.c / tcp.c / virtio_net.c） ===================== */
+/* ===================== 网络（rust/net.rs / rust/tcp.rs / virtio_net.c） ===================== */
 extern int  net_init_driver(void);
 extern int  net_dhcp(void);
 extern int  net_static_config(const char *ip, const char *mask, const char *gw);

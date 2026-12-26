@@ -19,7 +19,7 @@
 | 中断与调度 | `kernel.c` / `smp.c` | GICv2/v3 运行时探测（读 PIDR2）、10Hz tick、抢占式多任务；SMP 代码已具备但**默认关闭**（见「诚实的边界」） |
 | 显示 | `kernel.c` / `font8x16.h` / `font_cjk.h` / `gfx.c` | 8×16 英文 + 16×16 中文点阵；UEFI GOP **或** QEMU ramfb（裸 ELF 启动经 fw_cfg DMA 自建 800×600 显示底座）；**启动可配多分辨率**（`-fw_cfg name=opt/loongos.res,string=1280x720`，白名单预设最高 2560×1440，桌面/经典桌面自适应；默认仍 800×600）；渐变壁纸、顶栏、任务栏时钟、脏矩形重画 |
 | 输入 | `usb_kbd.c` | xHCI **多设备** HID：boot 键盘(8B) + 相对鼠标(4B) + 绝对平板(6B) 可同挂一个控制器；报告层识别 Ctrl+Shift+F1 |
-| Safari 浏览器 | `browser.c` / `browser.h` / `macdesktop.c` / `net.c` | macOS 桌面的 Safari 已是**可用水准的轻量 Web 浏览器**：HTTP/1.0 GET + DNS + 302 重定向 + Content-Type 判定、轻量 HTML 渲染、超链接点击/悬停状态栏、历史后退/前进、方向键滚动、本地文件与目录列表；**下载**：工具栏按钮 / Ctrl+S 下载当前页，二进制链接点击自动下载，`/home/downloads` 面板可查看/打开下载文件，命令行 `wget <url> [路径]`，流式写盘单文件上限 512KB；不支持 HTTPS/JS/CSS/表单/Cookie，单页上限 64KB |
+| Safari 浏览器 | `browser.c` / `browser.h` / `macdesktop.c` / `rust/net.rs` | macOS 桌面的 Safari 已是**可用水准的轻量 Web 浏览器**：HTTP/1.0 GET + DNS + 302 重定向 + Content-Type 判定、轻量 HTML 渲染、超链接点击/悬停状态栏、历史后退/前进、方向键滚动、本地文件与目录列表；**下载**：工具栏按钮 / Ctrl+S 下载当前页，二进制链接点击自动下载，`/home/downloads` 面板可查看/打开下载文件，命令行 `wget <url> [路径]`，流式写盘单文件上限 512KB；不支持 HTTPS/JS/CSS/表单/Cookie，单页上限 64KB |
 | 图形桌面 | `gfx.c` / `gfx.h` / `gfx_draw_h` / `desktop.c` | 裁剪 / 命中 / z 序 / 脏矩形纯函数层 + **注册表驱动 App 框架**（多窗口 / 单实例 / 级联开窗 / 拖标题栏 / 点 × 关闭 / **窗口最小化（标题栏按钮收起，任务栏点击恢复或切换）** / **窗口缩放（拖右下角手柄，第四十九轮）** / 任务栏均分切换）；**开始按钮 = 真正 App 启动器**（点开列出 11 个 App + 关机/重启，点应用即开窗）；内置 **终端 / 安装系统 / 系统信息 / 图形演示 / 操作说明 / 计算器 / 系统监视器 / 设置 / 关于 / 文件管理器 / 文本编辑器**，安装系统向导（二次确认，10 秒超时自动撤销） |
 | 桌面手感 P3 | `desktop.c` / `kernel.c` / `gfxterm.c` / `gfx_draw.h` | 去掉主循环 `wfi`（改连续轮询 + 硬件计数器 60fps 帧节流），键鼠输入不再排队等 100ms 拍子；按钮**边沿事件队列**保证极短快速点击 / 短拖拽不丢；**白色闪烁插入光标**（打字后常亮 500ms，之后 500ms 亮/灭） |
 | 星办公（LoongOffice） | `office.c` / `office.h` / `desktop.c` / `macdesktop.c` / `fs.c` / `font_cjk.h` | 类 Office/WPS 的**三件套骨架**：一个窗口内「文字 / 表格 / 演示」三标签。Writer 多行 UTF-8 文本编辑与文件存取（`/home/office_writer.txt`）；Sheet 6×8 网格 + 公式栏（整数四则/括号/单元格引用/`SUM` 区间、循环与除零保护）+ CSV 存取（`/home/office_sheet.csv`）；Slides 3 页演示 + 缩略图 + 16:9 画布 + 全屏放映。macOS Dock 常驻、经典桌面开始菜单双入口 |
@@ -30,8 +30,8 @@
 | 用户程序 | `kernel.c` / `user/*.c` | ELF 加载与 `run`；`write` / `open` / `read` / `close` / `lseek` / `exit` 等系统调用（`svc #0`）；`hello` `cat` `args` `bad` `hang` 五个样例 |
 | 存储 | `virtio_blk.c` / `virtio_blk_legacy.c` / `virtio_scsi.c` / `nvme.c` / `pci.c` | virtio-blk modern/legacy 双路径；**原生 NVMe**（Admin/IO SQ-CQ、PRP、CC/CSTS、Identify），`install yes` 装盘后重启文件仍在；virtio-scsi transitional 因 64 位 BAR 风险主动放弃 |
 | 随机数 | `virtio_rng.c` | virtio-rng 设备识别与就绪（UEFI 5 拓扑回归覆盖） |
-| 网络 | `virtio_net.c` / `net.c` / `tcp.c` | virtio-net + TCP 协议栈 |
-| 加密 | `crypto.c` / `test_crypto.c` | 登录口令校验与哈希 |
+| 网络 | `virtio_net.c` / `rust/net.rs` / `rust/tcp.rs` | virtio-net + TCP 协议栈（最小网络栈/TCP 状态机已 Rust 化） |
+| 加密 | `rust/crypto.rs` / `test_crypto.c` / `test_crypto_diff.c` | 登录口令校验与哈希（SHA-256 含 ARMv8 SHA2 加速与软硬自检） |
 | 安装 | `build_iso.sh` / `build_image.sh` | 生成可写入硬盘的 ISO 与磁盘镜像；五方 md5 校验保证 ISO 内嵌内核与源码构建一致 |
 | 内核接口 | `loongos.h` | 跨模块声明的唯一事实来源；收敛散落在各 `.c` 的 127 处重复 `extern`，修掉类型漂移与幽灵声明 |
 | 块设备抽象 | `blkdev.h` / `blkdev.c` | `struct blkdev_ops` + `blk_drivers[]` 统一优先级表；新增驱动只改 3 处，不再动 `kernel.c` |
@@ -673,3 +673,21 @@ Finder 文件格等悬停高亮在鼠标快速移出后要等该窗口下次重�
 另存为对话框只支持 ASCII 文件名、不提供新建文件夹，界面为点击选目录而非路径文本输入；「打开」仍读
 当前路径，未加打开文件选择框；文件关联仅覆盖 `.txt/.md/.log/.csv`，不解析 `.doc/.docx/.xls/.xlsx/.ppt/.pptx`；
 mac 访达打开非关联文件仍用终端 `cat`。
+
+
+## Rust 全仓再审查：路径 / 加密 / TCP / 网络栈再迁入（2026-12-26）
+
+在既有 14 个 Rust 模块基础上，对当前 `KERN_SRCS` 的 27 个 C 文件与头文件内联逻辑逐块审查，按「外部输入暴露 × 内存安全收益 × 回归成本」再迁入 4 个模块；统一 crate `rust/lib.rs` 现含 **18 个 Rust 模块 + crate 根（6,320 行）**，C 对照基线保留在 `rust/baseline/`：
+
+| 模块 | C 基线 | Rust 实现 | 要点 |
+|---|---|---:|---|
+| 路径纯函数 | `path.h` 72 行内联 | `rust/path.rs` 55 行 | `path_join`/`path_parent` 改 Rust 导出（`-DLOONGOS_PATH_RUST`），超 cap 不写字节、`out==parent` 自拷贝安全；头文件保留 C inline 作差分基线 |
+| SHA-256 / 迭代哈希 / hex / 常量时间比较 | `crypto.c` 328 行 | `rust/crypto.rs` 313 行 | ARMv8 SHA2 指令运行时探测 + 软硬自检，失败回退纯 Rust 软路径；全部溢出用 `wrapping_add`；`ct_memeq` 用 volatile+black_box 防短路 |
+| 最小 TCP 状态机 | `tcp.c` 419 行 | `rust/tcp.rs` 442 行 | 校验和、序列号回绕比较、重传 6 次、被动打开、乱序/重复段 ACK、接收缓冲归一化逐分支对齐 |
+| 网络栈（ARP/IPv4/ICMP/UDP/DHCP/DNS） | `net.c` 716 行 | `rust/net.rs` 848 行 | 校验和、分片丢弃、ARP 轮转缓存、DHCP option 越界检查、DNS 重试；导出 C 同名状态符号与函数，中文提示逐字节一致 |
+
+构建链与守卫：`build.sh` 的 `KERN_SRCS` 移除 `crypto.c/tcp.c/net.c` 并新增 `-DLOONGOS_PATH_RUST`，删除旧 crypto 特例分支；`rust/build_rust.sh` 每次构建跑 **17 组宿主单测 + 17 组 C vs Rust 逐字节差分**（新增 `test_crypto_diff.c`、`test_tcp_flow.c`，`test_tcpbuf_host.c`/`test_net_host.c` 支持 Rust 分支，`test_path_host.c` 双跑）；`rust/host_stubs.c` 补充 TCP/网络栈宿主弱桩。
+
+判据：`sh build.sh` 与 17 组守卫全过；`test_behavior.py --compare golden_behavior.txt` 启动日志 + 29 条命令逐字一致；`test_nic.py` 全部通过（8 卡 / 4 型号逐卡 DHCP+ping）；`test_browser.py` 53/53；`test_office.py` 48/48；`test_stage4_fs.py` 28/28；`test_boot_desktop.py` 4/4；`test_iso_boot.py` 12/12；内核上界余量 **974,848 B（952.0 KB）充裕 OK**。最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（27,176,960 字节，MD5 `d66f5911f3630e86984db0090f11a0b4`）。
+
+剩余 C 代码按边界保留并逐项说明：`kernel.c`（命令表/启动日志逐字基线/异常汇编）、桌面与 `gfx.c`（framebuffer/字形/回调强耦合）、`browser.c`/`office.c`/`gfxterm.c`（UI 与解析交织，列为下一批候选）、`fs.c`（磁盘格式与指针布局需专项迁移）、驱动层（需逐设备 QEMU 回归）、`mm.c`/`smp.c`/`uefi_stub.c`（页表/启动/UEFI ABI）、第三方 mbedTLS/stb_image 与 `libc_min.c`/`rtc.c`/`deskextra.c` 薄门面。详见 `Rust_全仓再扩展_阶段报告.md`。
