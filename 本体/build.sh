@@ -9,9 +9,8 @@
 #   * 「未登记源文件检查」会在有 .c 没写进清单时直接 fail fast，杜绝静默漏编译。
 # 新增一个 C 驱动/命令模块：只需要在 KERN_SRCS 里加一个文件名（一处）。
 # Rust no_std 模块走 rust/ 子目录 + rust/build_rust.sh 产出静态库，在链接行追加；
-# 统一 crate rust/lib.rs 含 GPT 分区驱动（rust/gpt.rs）、Mac+经典桌面共用几何内核
-# （rust/deskgeom.rs）与 Mac 桌面窗口内核（rust/macwm.rs）；C 版基线分别保留在
-# rust/baseline/gpt.c、gfx.h（不定义 LOONGOS_DESKGEOM_RUST 时）与 rust/baseline/macwm.c。
+# 统一 crate rust/lib.rs 现含 GPT 分区驱动、双桌面共用几何内核、Mac 窗口内核、
+# base64 编解码、FD 表、进程模型、调度器与 VFS 抽象层；C 版基线全部保留在 rust/baseline/。
 set -e
 cd "$(dirname "$0")"
 
@@ -29,9 +28,9 @@ UCFLAGS="-nostdlib -ffreestanding -static -fno-stack-protector -fno-pie -O2 -Wal
 
 # ---- 内核编译单元：唯一事实来源（顺序即链接顺序，勿随意重排）----
 KERN_SRCS="boot.S kernel.c fs.c crypto.c usb_kbd.c \
-           mm.c rtc.c usysfd.c vfs.c proc.c fdtab.c sched.c loong.c libc_min.c \
+           mm.c rtc.c libc_min.c \
            blkdev.c virtio_blk.c virtio_blk_legacy.c virtio_scsi.c virtio_net.c \
-           net.c tcp.c smp.c nvme.c virtio_rng.c virtio_input.c pci.c \
+           net.c tcp.c smp.c nvme.c virtio_input.c pci.c \
            nic.c e1000.c rtl8139.c \
            gfx.c gfxterm.c desktop.c macdesktop.c imgdec.c virtio_gpu.c \
            deskextra.c browser.c"

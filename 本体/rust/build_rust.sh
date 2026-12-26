@@ -5,16 +5,27 @@
 #   rust/libloongrust_aarch64.a  内核用（aarch64-unknown-none，由 build.sh 链入）
 #   rust/libloongrust_host.a     宿主差分与单测用（x86_64-unknown-linux-gnu）
 #
-# 包含模块：
-#   gpt.rs      —— 通用 GPT 分区表驱动（对照基线 rust/baseline/gpt.c）
-#   deskgeom.rs —— Mac + 经典桌面共用几何/脏矩形内核（对照 gfx.h C inline）
-#   macwm.rs    —— macOS 桌面交互内核（对照基线 rust/baseline/macwm.c）
+# 包含模块（15 个，4,654 行 Rust；C 对照基线全部保留在 rust/baseline/）：
+#   arch.rs       —— MMIO/屏障唯一 unsafe 边界（read_volatile + dsb sy）
+#   gpt.rs        —— 通用 GPT 分区表驱动
+#   deskgeom.rs   —— Mac + 经典桌面共用几何/脏矩形内核（gfx.h 条件切换）
+#   macwm.rs      —— macOS 桌面窗口交互内核
+#   b64.rs        —— base64 编解码
+#   fdtab.rs      —— 每进程 FD 表 + OFD 引用计数
+#   proc.rs       —— 进程模型纯逻辑
+#   sched.rs      —— 五态调度器 + 每 CPU 运行队列
+#   vfs.rs        —— VFS 挂载表 + devfs + procfs
+#   loong.rs      —— LOONG 包管理器纯逻辑
+#   rtc.rs        —— PL031 历法换算与格式化（MMIO 在 C 薄门面）
+#   usysfd.rs     —— 统一 fd / pipe 环形缓冲（kmalloc/kfree 走 C 门面）
+#   virtio_rng.rs —— virtio-rng 熵源驱动（驱动层 Rust 化试点）
+#   deskextra.rs  —— 双桌面共享剪贴板与通知中心（截图在 C 薄壳）
 #
 # 设计约束：
 #   - 纯 rustc，无 Cargo.toml / 无外部 crate / 无网络依赖，与 build.sh 风格一致；
 #   - panic=abort、relocation-model=static、target-cpu=cortex-a57 与 CFLAGS 对齐；
-#   - 编译完成立即跑 3 组宿主单测 + 3 组 C vs Rust 逐字节差分守卫，失败即 fail fast；
-#   - 宿主差分链接 rust/host_stubs.c 的弱桩，解决 GPT 块设备门面符号解析。
+#   - 编译完成立即跑 12 组宿主单测 + 12 组 C vs Rust 逐字节差分守卫，失败即 fail fast；
+#   - 宿主差分链接 rust/host_stubs.c 的弱桩，解决块设备/串口/堆门面符号解析。
 set -e
 cd "$(dirname "$0")/.."
 
@@ -61,4 +72,24 @@ cc -std=gnu11 -O2 -I. test_macwm_host.c rust/host_stubs.c rust/libloongrust_host
 "$P/macwm_r" > "$P/macwm_r.out"
 diff -u "$P/macwm_c.out" "$P/macwm_r.out"
 
-echo '   [RUST GUARD] 3 组宿主单测 + 3 组 C vs Rust 逐字节差分 ALL PASS'
+# ---- 4~9) 纯逻辑批：base64 / FD 表 / 调度器 / 每核运行队列 / 进程模型 / VFS ----
+diff_pair() {
+    name=$1; test=$2; base=$3; rsrc=$4
+    echo "   diff: $test  C基线 vs Rust"
+    cc -std=gnu11 -O2 -I. "$test" $base -o "$P/${name}_c"
+    cc -std=gnu11 -O2 -I. "$test" $rsrc rust/host_stubs.c rust/libloongrust_host.a -o "$P/${name}_r"
+    "$P/${name}_c" > "$P/${name}_c.out"
+    "$P/${name}_r" > "$P/${name}_r.out"
+    diff -u "$P/${name}_c.out" "$P/${name}_r.out"
+}
+diff_pair b64     test_b64_host.c     rust/baseline/b64.c
+diff_pair fdtab   test_fdtab_host.c   rust/baseline/fdtab.c
+diff_pair sched   test_sched_host.c   rust/baseline/sched.c
+diff_pair schedmq test_sched_mq_host.c rust/baseline/sched.c
+diff_pair proc    test_proc_host.c    rust/baseline/proc.c
+diff_pair vfs     test_vfs_host.c     rust/baseline/vfs.c
+diff_pair loong   test_loong_host.c   rust/baseline/loong.c
+diff_pair rtc     test_mm_rtc_host.c  'mm.c rust/baseline/rtc.c' 'mm.c rtc.c'
+diff_pair usysfd  test_usysfd_host.c  'rust/baseline/usysfd.c mm.c' 'mm.c'
+
+echo '   [RUST GUARD] 12 组宿主单测 + 12 组 C vs Rust 逐字节差分 ALL PASS'

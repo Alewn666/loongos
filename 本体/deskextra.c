@@ -1,76 +1,10 @@
-/* 70.0-desk2：共享剪贴板、统一通知中心、截图工具实现。
- *
- * 与 69.0-desk 的 deskbridge.h 配合：外壳各管各的，状态只有一份。
- * 不引 kmalloc、不做动态分配；BMP 写盘走 fs_append 流式追加，避免大静态缓冲。
+/* 70.0-desk2：截图工具 C 薄壳（耦合 gfx_* / fs_* 门面）。
+ * 共享剪贴板与通知中心已迁至 rust/deskextra.rs（对照基线 rust/baseline/deskextra.c）。
  */
 #include "loongos.h"
 #include "fs.h"
 #include "gfx_draw.h"
 #include "deskextra.h"
-
-char g_clip_buf[CLIP_CAP];
-int  g_clip_len;
-
-struct desk_notice g_notices[NOTICE_N];
-int  g_notice_head, g_notice_count;
-int  g_notice_panel, g_notify_enabled = 1, g_snap_enabled = 1;
-
-/* ---- 共享剪贴板 ---- */
-int clip_copy(const char *s, int n)
-{
-    if (!s) return 0;
-    if (n < 0) { n = 0; while (s[n] && n < CLIP_CAP) n++; }
-    if (n <= 0) return 0;
-    if (n > CLIP_CAP - 1) n = CLIP_CAP - 1;
-    for (int i = 0; i < n; i++) g_clip_buf[i] = s[i];
-    g_clip_buf[n] = 0;
-    g_clip_len = n;
-    return n;
-}
-
-int clip_paste(char *dst, int cap)
-{
-    int len = 0;
-    if (dst && cap > 0) {
-        while (len < cap - 1 && dst[len]) len++;
-        for (int i = 0; i < g_clip_len && len < cap - 1; i++)
-            dst[len++] = g_clip_buf[i];
-        dst[len] = 0;
-    }
-    return len;
-}
-
-void clip_clear(void) { g_clip_len = 0; g_clip_buf[0] = 0; }
-
-/* ---- 统一通知中心 ---- */
-void notice_push(const char *text, int tone)
-{
-    if (!g_notify_enabled || !text) return;
-    int i = (g_notice_head + g_notice_count) % NOTICE_N;
-    if (g_notice_count == NOTICE_N) {
-        i = g_notice_head;                 /* 队列满：覆盖最旧一条 */
-        g_notice_head = (g_notice_head + 1) % NOTICE_N;
-    } else {
-        g_notice_count++;
-    }
-    struct desk_notice *n = &g_notices[i];
-    int k = 0;
-    while (text[k] && k < NOTICE_TEXT - 1) { n->text[k] = text[k]; k++; }
-    n->text[k] = 0;
-    n->stamp = (unsigned int)tick;
-    n->tone = (unsigned char)tone;
-}
-
-void notice_clear(void) { g_notice_head = 0; g_notice_count = 0; g_notice_panel = 0; }
-
-int desk_notice_recent(unsigned int now_tick)
-{
-    if (g_notice_count <= 0) return 0;
-    int i = (g_notice_head + g_notice_count - 1) % NOTICE_N;
-    return (now_tick - g_notices[i].stamp) < 40;   /* 40 个 10Hz tick = 4 秒 */
-}
-
-void desk_notify_panel_toggle(void) { g_notice_panel = !g_notice_panel; }
 
 /* ---- 截图：24-bit 顶向下 BMP，半尺寸避免超过内存盘单文件上限 ----
  * 1024x768 -> 512x384 = 590KB，行缓冲 1536B 放栈上。

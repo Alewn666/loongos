@@ -15,7 +15,7 @@ use core::cell::UnsafeCell;
 
 /* 内核当前由主核串行访问这些模块（与 C 版文件级 static 同一并发假设），
  * 用显式 Sync 声明表达这一不变式。 */
-pub(crate) struct KernelCell<T>(pub UnsafeCell<T>);
+pub struct KernelCell<T>(pub UnsafeCell<T>);
 unsafe impl<T> Sync for KernelCell<T> {}
 
 /* 只读 rodata 表（内部含指向 'static 字符串的裸指针），布局与 C 数组完全一致，
@@ -45,6 +45,17 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 #[no_mangle]
 pub extern "C" fn rust_eh_personality() {}
 
+#[path = "arch.rs"] mod arch;
 #[path = "gpt.rs"] mod gpt;
+#[path = "virtio_rng.rs"] mod virtio_rng;
+#[path = "deskextra.rs"] mod deskextra;
 #[path = "deskgeom.rs"] mod deskgeom;
 #[path = "macwm.rs"] mod macwm;
+#[path = "b64.rs"] mod b64;
+#[path = "fdtab.rs"] mod fdtab;
+#[path = "proc.rs"] mod proc;
+#[path = "sched.rs"] mod sched;
+#[path = "vfs.rs"] mod vfs;
+#[path = "loong.rs"] mod loong;
+#[path = "rtc.rs"] mod rtc;
+#[path = "usysfd.rs"] mod usysfd;

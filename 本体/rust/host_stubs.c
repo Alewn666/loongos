@@ -19,3 +19,15 @@ __attribute__((weak)) int blk_write(uint64_t lba, const void *buf, uint32_t nsec
 __attribute__((weak)) int fs_mount_disk(uint64_t part_lba, uint32_t nblocks) {
     (void)part_lba; (void)nblocks; return -1;
 }
+
+/* usysfd.rs 的 pipe 环依赖 kmalloc/kfree；宿主单测链接 mm.c 时强定义覆盖此弱桩 */
+__attribute__((weak)) void *kmalloc(uint32_t n) { (void)n; return 0; }
+__attribute__((weak)) void kfree(void *p) { (void)p; }
+
+/* virtio_rng.rs 的串口/PCI 门面弱桩 */
+__attribute__((weak)) void pci_enum(void) {}
+__attribute__((weak)) void kputs(const char *s) { (void)s; }
+__attribute__((weak)) void kputdec(uint32_t v) { (void)v; }
+
+/* deskextra.rs 的全局 tick 弱桩 */
+__attribute__((weak)) unsigned int tick = 0;
