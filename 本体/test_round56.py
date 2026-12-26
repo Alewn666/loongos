@@ -171,7 +171,8 @@ def run_mode(mode):
            int(mt.group(1)) > 0, res["meminfo"])
 
         ver, _ = s.collect("cat /proc/version", r"LoongOS", 20)
-        ck("4 cat /proc/version 返回版本串", "56.0-vfs" in ver, ver[:120])
+        ck("4 cat /proc/version 返回版本串",
+           bool(re.search(r"LoongOS \d+\.\d+-[A-Za-z0-9]+", ver)), ver[:120])
         lsp, _ = s.collect("ls /proc", r"mounts", 20)
         ck("5 ls /proc 列出 5 个伪文件",
            all(k in lsp for k in ("meminfo", "uptime", "version", "cpuinfo", "mounts")),

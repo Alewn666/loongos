@@ -116,7 +116,48 @@ static void sha256_block_hw(u32 h[8], const u8 *p)
 static void sha256_block_hw(u32 h[8], const u8 *p) { sha256_block_c(h, p); }
 #endif
 
-static int sha2_state = -1;     /* -1 未判定 / 0 无硬件 / 1 可用 */
+static int sha2_state = -1;     /* -1 未判定 / -2 判定中 / 0 无硬件 / 1 可用 */
+
+/* freestanding 内核不能依赖编译器 outline atomic（__aarch64_cas4）；内联 ldaxr/stlxr 自足 */
+static int sha2_cas(int expect, int desired)
+{
+#if defined(__aarch64__)
+    int old, status;
+    __asm__ volatile(
+        "1: ldaxr %w0, [%2]\n\t"
+        "cmp %w0, %w3\n\t"
+        "b.ne 2f\n\t"
+        "stlxr %w1, %w4, [%2]\n\t"
+        "cbnz %w1, 1b\n\t"
+        "2:"
+        : "=&r"(old), "=&r"(status)
+        : "r"(&sha2_state), "r"(expect), "r"(desired)
+        : "memory");
+    return old;
+#else
+    int old = sha2_state;
+    if (old == expect) sha2_state = desired;
+    return old;
+#endif
+}
+static int sha2_load(void)
+{
+#if defined(__aarch64__)
+    int v;
+    __asm__ volatile("ldar %w0, [%1]" : "=r"(v) : "r"(&sha2_state) : "memory");
+    return v;
+#else
+    return sha2_state;
+#endif
+}
+static void sha2_store(int v)
+{
+#if defined(__aarch64__)
+    __asm__ volatile("stlr %w0, [%1]" :: "r"(v), "r"(&sha2_state) : "memory");
+#else
+    sha2_state = v;
+#endif
+}
 
 static void sha256_blocks(u32 h[8], const u8 *p, u32 n, int hw)
 {
@@ -174,18 +215,25 @@ static int sha256_hw_selftest(void)
 
 static int sha2_usable(void)
 {
-    if (sha2_state < 0) {
+    int st = sha2_load();
+    if (st >= 0) return st;
+    if (st == -2) {
+        while ((st = sha2_load()) == -2) { }
+        return st;
+    }
+    if (sha2_cas(-1, -2) == -1) {
+        int has = 0;
 #if SHA256_HAVE_HW
         u64 isar = 0;
         __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar));
-        int has = (int)((isar >> 4) & 0xF) >= 1;   /* SHA2 字段 [7:4] */
+        has = (int)((isar >> 4) & 0xF) >= 1;   /* SHA2 字段 [7:4] */
         if (has) has = sha256_hw_selftest();
-        sha2_state = has;
-#else
-        sha2_state = 0;                            /* 宿主/非 ARM：纯 C */
 #endif
+        sha2_store(has);
+        return has;
     }
-    return sha2_state;
+    while ((st = sha2_load()) == -2) { }
+    return st;
 }
 
 /* 供 bench / 诊断查询：1=硬件路径可用，0=纯 C。 */

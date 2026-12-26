@@ -69,6 +69,8 @@ static inline void los_procexit(long code)            { u_procexit(code); }
 static inline long los_execve(const char *p, const char *argline) { return u_execve(p, argline); }
 static inline long los_yield(void)                    { return u_yield(); }
 static inline long los_getpid(void)                   { return u_getpid(); }
+/* 63.0-pm：抢占开关（1=开启用户态抢占，0=关回合作式） */
+static inline long los_preempt(int enable)            { return u_preempt(enable); }
 
 /* ---- 59.0-A 开发者 API（28~35 号，纯转发已有内核能力）---- */
 /* 时钟：clk 0=墙钟(Unix秒) 1=单调秒；成功 0 / 失败 -1 */
@@ -91,6 +93,25 @@ static inline long los_fsstat(struct ufsstat *s) { return sys_call(SYS_fsstat, (
 static inline long los_meminfo(struct umeminfo *m) { return sys_call(SYS_meminfo, (long)m, 0); }
 /* 单调运行时间：成功 0 / 失败 -1 */
 static inline long los_uptime(struct utime *t) { return sys_call(SYS_uptime, (long)t, 0); }
+
+/* ---- 67.0-sec 身份与权限 ---- */
+static inline long los_getuid(void)                    { return u_getuid(); }
+static inline long los_geteuid(void)                   { return u_geteuid(); }
+static inline long los_setuid(long uid)                { return u_setuid(uid); }
+static inline long los_chmod(const char *p, long mode) { return u_chmod(p, mode); }
+static inline long los_chown(const char *p, long uid)  { return u_chown(p, uid); }
+
+/* ---- 68.0-elf：liblos 用户态 C 运行库（由 tools/los-gcc 自动链接）---- */
+long  los_printf(const char *fmt, ...);
+void *los_malloc(unsigned long n);
+void  los_free(void *p);
+void *los_calloc(unsigned long n, unsigned long sz);
+void *los_realloc(void *p, unsigned long sz);
+void  los_memset(void *d, int v, unsigned long n);
+void  los_memcpy(void *d, const void *s, unsigned long n);
+int   los_strcmp(const char *a, const char *b);
+char *los_strcpy(char *d, const char *s);
+long  los_atoi(const char *s);
 
 /* ---- 便捷打印：把 utime 打印成 "秒.n纳秒" ---- */
 static inline void los_print_time(const struct utime *t)

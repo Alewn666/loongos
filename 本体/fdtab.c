@@ -140,7 +140,7 @@ int fdt_dup(struct fd_table *t, struct ofd *pool, u32 n, u32 src)
 int fdt_dup2(struct fd_table *t, struct ofd *pool, u32 n, u32 src, u32 dst)
 {
     int idx = fdt_get(t, src);
-    if (idx < 0 || dst >= FDT_NFD) return -1;
+    if (idx < 0 || (u32)idx >= n || !pool[idx].used || dst >= FDT_NFD) return -1;
     if (src == dst) return (int)dst;
     if (t->slot[dst]) {                 /* 先关掉 dst 原对象（含 ref--） */
         u32 old = (u32)t->slot[dst] - 1;
@@ -156,10 +156,20 @@ int fdt_fork(const struct fd_table *parent, struct fd_table *child,
              struct ofd *pool, u32 n)
 {
     int copied = 0;
+    for (u32 fd = 0; fd < FDT_NFD; fd++) child->slot[fd] = 0;
     for (u32 fd = 0; fd < FDT_NFD; fd++) {
         if (parent->slot[fd]) {
             u32 idx = (u32)parent->slot[fd] - 1;
-            if (idx >= n || !pool[idx].used) return -1;   /* 父表引用了坏 ofd */
+            if (idx >= n || !pool[idx].used) {             /* 父表引用了坏 ofd：回滚已复制的引用 */
+                for (u32 j = 0; j < FDT_NFD; j++) {
+                    if (child->slot[j]) {
+                        u32 k = (u32)child->slot[j] - 1;
+                        if (k < n) fdt_ofd_unref(&pool[k]);
+                        child->slot[j] = 0;
+                    }
+                }
+                return -1;
+            }
             child->slot[fd] = parent->slot[fd];           /* 同一 ofd */
             fdt_ofd_ref(&pool[idx]);                      /* 共享 -> ref++ */
             copied++;

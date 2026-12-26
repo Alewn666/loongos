@@ -57,13 +57,20 @@ int main(void)
     ok(proc_find(tab, NPROC, 2) == &tab[0], "find 定位槽位0");
     ok(proc_find(tab, NPROC, 99) == 0, "find 不存在的 pid 返回0");
 
-    /* 3. 表满：NPROC=4 → 槽位 2..3 给 pid 4,5，再分配失败 */
-    int p4 = proc_alloc(tab, NPROC, 1);
-    int p5 = proc_alloc(tab, NPROC, 1);
+    /* 3. 表满：动态填满 NPROC 槽，再分配失败（66.0-mp：NPROC 由 4 扩到 8）。
+       同时验证多层 fork：孙进程的 ppid 可以是子进程 pid，而非恒为 1。 */
+    int last = 3;
+    for (int slot = 2; slot < NPROC; slot++) {
+        int want = 2 + slot;
+        int got = proc_alloc(tab, NPROC, (slot == 2) ? 2 : 1);  /* 第 3 个槽作 pid2 的孙进程 */
+        ok2(got == want, "填满剩余槽位", got, want);
+        last = got;
+    }
+    ok2((int)proc_find(tab, NPROC, 4)->ppid == 2, "多层 fork：孙进程 ppid=2（非恒为1）",
+        (int)proc_find(tab, NPROC, 4)->ppid, 2);
     int pfull = proc_alloc(tab, NPROC, 1);
-    ok2(p4 == 4, "填满槽位 pid=4", p4, 4);
-    ok2(p5 == 5, "填满槽位 pid=5", p5, 5);
     ok2(pfull == -1, "表满返回-1", pfull, -1);
+    (void)last;
 
     /* 4. 僵尸状态机 */
     int zr = proc_zombie(tab, NPROC, 3, 7);

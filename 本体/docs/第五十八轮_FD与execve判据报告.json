@@ -1,15 +1,15 @@
 {
   "title": "LoongOS 第五十八轮 58.0-A 每进程FD表+完整execve 判据报告",
-  "kernel_md5": "e73dea147b024ea98e73c3eb5a35f261",
-  "elf_fd_md5": "5efdd077862cefacbfd421c62199e676",
-  "elf_exec_md5": "f36c53e861f71355f789114749979d10",
-  "elf_tgt_md5": "f6270dee7fee3b6bd8bb89de1179e11f",
-  "elf_bad_md5": "42774d968c9879029b168c3f0efdd093",
-  "generated": "2026-11-17 07:49:14",
+  "kernel_md5": "42fc565092d07e3221430e58b979c1ec",
+  "elf_fd_md5": "c53df9af2f68ff9960220247394462bf",
+  "elf_exec_md5": "2fa7171220385050f570b42fa1ca6c99",
+  "elf_tgt_md5": "d6cec461e6fdcf91d7beb62c6f2a1262",
+  "elf_bad_md5": "c837f220c6c99864843006130ab912ad",
+  "generated": "2026-12-23 21:48:54",
   "modes": {
     "TCG": {
       "mode": "TCG",
-      "cmd": "qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a57 -m 256M -kernel /workspace/安卓/loongos/本体/kernel.elf -nographic -no-reboot",
+      "cmd": "qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a57 -m 256M -kernel /workspace/LoongOS_用户版_20261122_1437/kernel.elf -nographic -no-reboot",
       "u58fd": {
         "pid_before": "1",
         "fork_ret": "2",
@@ -66,7 +66,7 @@
         {
           "name": "3 老 syscall 程序仍体面退出 code=0（fd 改动零扰动 pid=1）",
           "ok": true,
-          "detail": "5] stat_badptr_rc=-1\n[R55] chk stat_reject_badptr ok\n[R55] PASS=35\n[R55] FAIL=0\n[R55] ==== u55test done ====\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，shell 继续\n\n> "
+          "detail": "IL=0\n[R55] ==== u55test done ====\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308e28\n\n> "
         },
         {
           "name": "4 u58fd.elf 注入字节一致",
@@ -76,7 +76,7 @@
         {
           "name": "5 FD 程序跑完并体面退出 code=0（无 EL0 fault）",
           "ok": true,
-          "detail": "[R58FD] child_fail=0\n[R58FD] child_exit\n[R58FD] wait_ret=2\n[R58FD] status=5\n[R58FD] parent_open_fd=3\n[R58FD] parent_read=5\n[R58FD] parent_first=m\n[R58FD] pass=5\n[R58FD] fail=0\n[R58FD] done\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，shell 继续\n\n> "
+          "detail": "\n[R58FD] parent_open_fd=3\n[R58FD] parent_read=5\n[R58FD] parent_first=m\n[R58FD] pass=5\n[R58FD] fail=0\n[R58FD] done\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403082f4\n\n> "
         },
         {
           "name": "6 自报 pass/fail 归零",
@@ -121,7 +121,7 @@
         {
           "name": "14 二次 run 同样 pass=5 fail=0（OFD 池跨 run 干净）",
           "ok": true,
-          "detail": "FD] parent_open_fd=3\n[R58FD] parent_read=5\n[R58FD] parent_first=m\n[R58FD] pass=5\n[R58FD] fail=0\n[R58FD] done\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，shell 继续\n\n> "
+          "detail": "ass=5\n[R58FD] fail=0\n[R58FD] done\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403082f4\n\n> "
         },
         {
           "name": "15 u58tgt/u58exec 注入字节一致",
@@ -131,7 +131,7 @@
         {
           "name": "16 execve 成功：目标程序接管并体面退出（无 EL0 fault）",
           "ok": true,
-          "detail": "000040240000 → 进 EL0（syscall: x8=0 write/2 open/3 read/4 close/5 lseek · x8=1 exit）\n\n[R58CALL] pid_before=1\n[R58CALL] before_exec=1\n[R58EX] replaced=1\n[R58EX] pid=1\n[R58EX] argc=2\n[R58EX] argv0=/home/u58tgt\n[R58EX] argv1=HELLO\n[R58EX] target_exit=1\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，shell 继续\n\n> "
+          "detail": "=1 exit）\n\n[R58CALL] pid_before=1\n[R58CALL] before_exec=1\n[R58EX] replaced=1\n[R58EX] pid=1\n[R58EX] argc=2\n[R58EX] argv0=/home/u58tgt\n[R58EX] argv1=HELLO\n[R58EX] target_exit=1\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403080d4\n\n> "
         },
         {
           "name": "17 成功不返回原程序：无 exec_failed、无 exec_ret 行",
@@ -156,7 +156,7 @@
         {
           "name": "21 失败回滚：execve 坏路径返回 -1 且原程序继续（rollback_ok）",
           "ok": true,
-          "detail": "ret=-1 pid_after=1 tail=e=1\n[R58BAD] exec_ret=-1\n[R58BAD] rollback_ok=1\n[R58BAD] pid_after=1\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，shell 继续\n\n> "
+          "detail": "ret=-1 pid_after=1 tail=] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308098\n\n> "
         },
         {
           "name": "22 结束后 res 健康计数全 0（FD/execve 切换未触发异常）",
@@ -171,13 +171,5 @@
         "failed": []
       }
     }
-  },
-  "iso_md5": "c52406fcc1b39da3b3b34f2c49ed1210",
-  "kernel_upper_md5": "e73dea147b024ea98e73c3eb5a35f261",
-  "sync": {
-    "github": "待提交 ddab723(主体)+留痕提交; push origin main",
-    "nas": "已同步 2026-11-17 08:07: sync_nas.py 新增/更新22·跳过91·失败0; 入口 114.66.28.185:56484",
-    "nas_verify": "ISO c52406fc / fdtab.c 85cf542b / fdtab.h f174198b / test_round58.py cdb108e1 / kernel.elf e73dea14 / 报告 9c5249b9 本地=远端 (VERIFY_ALL_OK)",
-    "kvm": "未执行：宿主x86_64无aarch64 KVM；本轮仅同步，未在NAS启动判据；KVM列=—"
   }
 }

@@ -13,32 +13,46 @@
 
 > **名称与归属**：LoongOS 是个人独立项目，与龙芯中科（Loongson）、统信软件（UOS / deepin）、Canonical（Ubuntu）均无隶属、授权或合作关系。「玲珑」在别处也可能指统信的玲珑包格式，与本项目无关；名字里的 Loong 取「龙」意，不代表与任何龙芯产品或发行版存在关联。系统界面、图标与文案均为自绘自写，未使用第三方商标或界面素材。
 
+> **当前最新版本：LoongOS 71.0-smp（2026-12-26）** —— 新增通用 GPT 分区表驱动、每核运行队列多核调度与从核 EL0 用户态执行；桌面为 macOS 风格多窗口桌面（Finder / Safari / 备忘录 / 终端 / Spotlight）；并完成全仓代码审查修复。阶段报告见 [`本体/71.0-smp-B2_阶段报告.md`](本体/71.0-smp-B2_阶段报告.md)、[`本体/71.0-gpt_阶段报告.md`](本体/71.0-gpt_阶段报告.md)。
+
 ## 已经跑起来的能力
 
 | 子系统 | 实现位置 | 状态 |
 | --- | --- | --- |
 | 启动与页表 | `boot.S` / `uefi_stub.c` / `linker.ld` / `BOOTAA64.EFI` | UEFI 引导 + 自研 PE stub；ISO El Torito 卷内 `\payload.img` 承载内核 |
-| 中断与调度 | `kernel.c` / `smp.c` | GICv2/v3 运行时探测（读 PIDR2）、10Hz tick、抢占式多任务；SMP 代码已具备但**默认关闭**（见「诚实的边界」） |
+| 中断与调度 | `kernel.c` / `smp.c` / `sched.c` | GICv2/v3 运行时探测（读 PIDR2）、10Hz tick、抢占式多任务；**SMP 多核**：GICv2/GICv3 4 核上线（PSCI + SGI 工作队列）、每核独立运行队列 `smpsched`、从核 EL0 执行用户态 `smpel0`（多核调度默认关，`smpsched on` 显式启用） |
 | 显示 | `kernel.c` / `font8x16.h` / `font_cjk.h` / `gfx.c` | 8×16 英文 + 16×16 中文点阵；UEFI GOP **或** QEMU ramfb（裸 ELF 启动经 fw_cfg DMA 自建 800×600 显示底座）；渐变壁纸、顶栏、任务栏时钟、脏矩形重画 |
 | 输入 | `usb_kbd.c` | xHCI **多设备** HID：boot 键盘(8B) + 相对鼠标(4B) + 绝对平板(6B) 可同挂一个控制器；报告层识别 Ctrl+Shift+F1 |
+| macOS 风格桌面 | `macdesktop.c` / `macwm.c` / `deskbridge.h` / `deskextra.c` | 默认进入的 macOS 风格桌面：菜单栏 + Dock + 可拖拽/缩放/最小化/全屏多窗口；Finder（图标/列表、滚动）、Safari（网页文本与滚动）、备忘录（可编辑/保存）、终端（完整 shell）；Spotlight 搜索、壁纸；与经典桌面可互相切换；按脏区裁剪重绘 |
 | 图形桌面 | `gfx.c` / `gfx.h` / `gfx_draw_h` / `desktop.c` | 裁剪 / 命中 / z 序 / 脏矩形纯函数层 + **注册表驱动 App 框架**（多窗口 / 单实例 / 级联开窗 / 拖标题栏 / 点 × 关闭 / **窗口最小化（标题栏按钮收起，任务栏点击恢复或切换）** / **窗口缩放（拖右下角手柄，第四十九轮）** / 任务栏均分切换）；**开始按钮 = 真正 App 启动器**（点开列出 11 个 App + 关机/重启，点应用即开窗）；内置 **终端 / 安装系统 / 系统信息 / 图形演示 / 操作说明 / 计算器 / 系统监视器 / 设置 / 关于 / 文件管理器 / 文本编辑器**，安装系统向导（二次确认，10 秒超时自动撤销） |
 | 桌面手感 P3 | `desktop.c` / `kernel.c` / `gfxterm.c` / `gfx_draw.h` | 去掉主循环 `wfi`（改连续轮询 + 硬件计数器 60fps 帧节流），键鼠输入不再排队等 100ms 拍子；按钮**边沿事件队列**保证极短快速点击 / 短拖拽不丢；**白色闪烁插入光标**（打字后常亮 500ms，之后 500ms 亮/灭） |
 | 鼠标校准 | `kernel.c` / `desktop.c` | VNC 客户端送坐标带固定偏移时，`开始菜单 → 鼠标校准` 点靶心自动补偿；`mousecal` 命令查询/手设/清零，偏移存 `/etc/mousecal`，装盘重启仍生效 |
 | 图形终端 | `gfxterm.c` | 窗口内可跑**全部** shell 命令（含 `install yes`）；`uart_putc` 输出捕获进 12KB 历史缓冲，中英混排、UTF-8 输入、退格、滚轮翻页、白色闪烁光标 |
 | 文件进出通道 | `b64.h` / `kernel.c` / `test_b64_io.py` | `b64out <路径>` 把文件编成 76 字符折行的 base64 纯文本（复制即可带出系统），`b64in <路径>` 逐行粘贴还原成文件；任意字节 / UTF-8 中文均可往返。**第四十八轮起不再有 4KB 上限**——流式写盘，容量由文件系统决定（≈2MB）；带 `BEGIN/END` 帧标记校验总字节数，失败时目标文件原封不动；输入溢出检测、非法输入拒绝 |
 | 文件系统 | `fs.c` | 自带 fs，内存盘 / 磁盘持久化 |
-| 用户程序 | `kernel.c` / `user/*.c` | ELF 加载与 `run`；`write` / `open` / `read` / `close` / `lseek` / `exit` 等系统调用（`svc #0`）；`hello` `cat` `args` `bad` `hang` 五个样例 |
-| 存储 | `virtio_blk.c` / `virtio_blk_legacy.c` / `virtio_scsi.c` / `nvme.c` / `pci.c` | virtio-blk modern/legacy 双路径；**原生 NVMe**（Admin/IO SQ-CQ、PRP、CC/CSTS、Identify），`install yes` 装盘后重启文件仍在；virtio-scsi transitional 因 64 位 BAR 风险主动放弃 |
+| 用户程序 | `kernel.c` / `user/*.c` | ELF 加载与 `run`；`crt0.S` + `liblos` 用户库；完整 syscall、进程模型、每进程 FD 表与 `execve`；`u71_mpworker.c` 从核 EL0 worker |
+| 存储 | `virtio_blk.c` / `virtio_blk_legacy.c` / `virtio_scsi.c` / `nvme.c` / `pci.c` / `gpt.c` | virtio-blk modern/legacy 双路径；**原生 NVMe**（Admin/IO SQ-CQ、PRP、CC/CSTS、Identify），`install yes` 装盘后重启文件仍在；**通用 GPT 分区表驱动**（只走 `blk_*` 门面，主/备头 CRC 校验与损坏恢复、分区查询/创建/挂载/格式化，`gpt` 命令）；virtio-scsi transitional 因 64 位 BAR 风险主动放弃 |
 | 随机数 | `virtio_rng.c` | virtio-rng 设备识别与就绪（UEFI 5 拓扑回归覆盖） |
 | 网络 | `virtio_net.c` / `net.c` / `tcp.c` | virtio-net + TCP 协议栈 |
-| 加密 | `crypto.c` / `test_crypto.c` | 登录口令校验与哈希 |
+| 安全与加密 | `crypto.c` / `test_crypto.c` | 登录口令校验、SHA-2/HMAC 与常量时间比较；ELF 装入校验、LOONG 包内路径校验 |
 | 安装 | `build_iso.sh` / `build_image.sh` | 生成可写入硬盘的 ISO 与磁盘镜像；五方 md5 校验保证 ISO 内嵌内核与源码构建一致 |
 | 内核接口 | `loongos.h` | 跨模块声明的唯一事实来源；收敛散落在各 `.c` 的 127 处重复 `extern`，修掉类型漂移与幽灵声明 |
 | 块设备抽象 | `blkdev.h` / `blkdev.c` | `struct blkdev_ops` + `blk_drivers[]` 统一优先级表；新增驱动只改 3 处，不再动 `kernel.c` |
 | 资源调配 R | `kernel.c` / `desktop.c` / `test_resource_live.py` | 硬件唤醒频率与 `tick`(恒10Hz) 按 cycle 解耦；桌面空闲 `wfi` + 自适应调频（1000/250/120Hz），宿主 CPU **50%→0.6%**；`res` 命令看资源账 |
-| 电源管理 | `kernel.c` / `desktop.c` / `test_power.py` | 自研 EL1 内核无 ACPI/guest-agent，收不到虚拟机管理器的电源键；改用 **PSCI** `SYSTEM_OFF(0x84000008)` / `SYSTEM_RESET(0x84000009)` 主动触发，先于 `ID_AA64PFR0_EL1` 探测 conduit（HVC 优先、SMC 兜底、无则优雅返回）；`poweroff`/`shutdown`/`halt`/`reboot` 命令 + 桌面「关机/重启」按钮，等价管理器电源操作 |
+| 电源管理 | `kernel.c` / `desktop.c` | 自研 EL1 内核无 ACPI/guest-agent，收不到虚拟机管理器的电源键；改用 **PSCI** `SYSTEM_OFF(0x84000008)` / `SYSTEM_RESET(0x84000009)` 主动触发，先于 `ID_AA64PFR0_EL1` 探测 conduit（HVC 优先、SMC 兜底、无则优雅返回）；`poweroff`/`shutdown`/`halt`/`reboot` 命令 + 桌面「关机/重启」按钮，等价管理器电源操作 |
 | 构建与空间守卫 | `build.sh` / `bss_budget.txt` | `KERN_SRCS` 单一编译单元来源 + 未登记源文件守卫 + 分段预算/上界余量 + fw_cfg DMA 缓冲**段归属 + 地址≥镜像起点**守卫 |
 | 真实画面判据 | `test_framebuffer.py` | 直接对 QEMU screendump 做像素级判定（尺寸 800×600 / 颜色数 / 非背景占比），杜绝「串口一切正常但屏幕全黑」的静默假绿 |
+
+## 最新进展（67.0 → 71.0-smp，2026-12）
+
+| 版本 | 内容 |
+| --- | --- |
+| 67.0-sec / 68.0-elf | 安全加固（ELF 越界校验、路径校验、包路径规范化、系统调用参数校验）；用户态 `crt0.S` / `liblos` 与 EL0 测试程序 |
+| 69.0-desk / 70.0-desk2 | macOS 风格桌面（`macdesktop.c` / `macwm.c`）：Finder / Safari / 备忘录 / 终端、Spotlight、Dock、菜单栏、窗口拖拽/缩放/最小化/全屏，桌面按脏区裁剪重绘 |
+| 71.0-gpt | 通用 GPT 分区表驱动 `gpt.c/h`：不绑定磁盘驱动与文件系统，主/备 GPT 头 CRC32 校验与损坏恢复，`gpt` 命令（探测/挂载/格式化/创建）；宿主单测 + QEMU 端到端 + `sgdisk` 交叉校验 |
+| 71.0-smp（B1） | 每 CPU 独立运行队列 `sched_mq_*` + 跨核迁移/保守负载均衡；`g_mq` 接入 fork/exit；`smpsched` 观测/均衡/迁移命令（默认关闭，零扰动） |
+| 71.0-smp（B2） | 从核真实进入 EL0 执行用户态 `u71mp.elf`（共享用户地址空间 + 按核数据槽/栈，GICv2/GICv3 4 核三拓扑验证，`smpel0` 命令） |
+| 2026-12-26 全仓修复 | 覆盖内核/桌面/文件系统/网络/驱动的 P0/P1 审查项：帧缓冲与滚屏边界、缺字占位、ELF 越界、LOONG 路径与 IP 解析、`fs` 位图缓存与间接块扩展（1024 项）、FD 表/fork 回滚、TCP RX 满时 FIN 丢失、SMP GICv2/v3 SGI、NVMe/PCI/e1000/net、virtio-gpu/input/rng/net/scsi 队列与边界；`sh check.sh -l 0` 通过，BSS 余量 268 KB |
 
 ## 内核结构优化（2026-11-10）：为后续功能铺路，功能零变化
 
@@ -173,46 +187,37 @@ HAL     framebuffer(GOP/ramfb) │ USB xHCI │ 10Hz timer │ cntpct_el0 60fps 
 
 ```bash
 cd 本体
-# 「功能不变」的两道基线（内核结构性优化后必跑）
+sh check.sh -l 0                  # 构建 + 三道守卫（每次改代码先跑；BSS 预算表自动打印）
+sh check.sh -l 1                  # + 桌面交互核心（拖动/关闭/打开/窗口壳/最小化）
+sh check.sh -l 3                  # + 应用/行为黄金基线/文件系统/EL0/SMP/资源/长稳/装盘/网卡
+sh check.sh -l 4                  # + ISO 构建与冒烟（发布前；全量约 40~60 分钟）
+
+# 单跑常用项
 python3 test_behavior.py --compare golden_behavior.txt   # 启动日志 + 29 条命令逐字比对
-                                                        # build.sh 末尾自动打印内核空间预算表
-python3 test_stage4_fs.py          # 文件系统            28/28
-python3 test_stage5_qemu.py        # QEMU 启动            35/35
-python3 test_stage5b_elf.py        # ELF 用户程序         33/33
-python3 test_stage5c_cwd.py        # 工作目录             20/20
-python3 test_stage5d_redirect.py   # 重定向               31/31
-cc -Wall -Wextra -Werror test_wm_host.c -o /tmp/t && /tmp/t   # 图形纯函数 36/36
-cc -Wall -Wextra test_net_host.c -o /tmp/n && /tmp/n           # 网络协议栈 52/52
-python3 test_kbd.py                # USB 键盘
-python3 test_scsi_install.py       # SCSI / 安装
-python3 test_iso_boot.py           # ISO 引导
-bash test_uefi.sh                  # UEFI 5 拓扑：scsi 桥 / NVMe / virtio-rng / 综合
-python3 test_nvme_install.py       # NVMe 装盘 → MOUNTED-DISK → 重启文件仍在  ALL PASS
-python3 test_desktop_p2.py         # 桌面 P2 端到端 8/8：QMP 注入鼠标点击/拖拽、
-                                   # Ctrl+Shift+F1，screendump 抓图比对
-python3 test_mousecal.py           # 鼠标校准：串口命令/持久化 + 图形点靶心对齐
-python3 test_mousemove.py          # 只移动不点击：绝对/相对坐标下光标实时跟随（P2.2）
-python3 test_desktop_p3.py         # P3 手感验收：快速点击边沿 / 白色闪烁光标 /
-                                   # 纯移动跟随 / 键盘回显（可指定 KERNEL= 跑 P3 前后对照）
-bash test_drivers.sh               # 直启 TCG 抓设备识别
-cd ../x86 && python3 test_x86.py           # X86 端到端 6/6（Linux 风格输入 + 桌面）
-cd ../x86 && python3 test_x86_blink.py     # X86 白色闪烁光标专项（共用绘图层）
-python3 test_idle_cpu.py           # R 轮：宿主侧 /proc jiffies 测桌面空闲 CPU（50%->0.6%）
-python3 test_resource_live.py      # R 轮：QMP 读 guest 内存验证 wfi/tick/自适应调频 ALL PASS
+python3 test_smp.py                # SMP 三拓扑（GICv2 4核 / 单核回归 / GICv3 4核）
+python3 test_smp_el0.py            # 从核 EL0 用户态三拓扑验收
+python3 test_gpt.py                # GPT 驱动：创建/查询/格式化/挂载/重启读回 + sgdisk 校验
+python3 test_nvme_install.py       # NVMe 装盘 → 重启文件仍在
+python3 test_nic.py                # 网卡 8 型号
+python3 test_iso_boot.py           # ISO 引导冒烟
+python3 test_resource_live.py      # wfi/tick/自适应调频在线验证
+cc -Wall -Wextra -Werror test_wm_host.c -o /tmp/t && /tmp/t   # 图形纯函数宿主单测
+cc -Wall -Wextra test_net_host.c -o /tmp/n && /tmp/n           # 网络协议栈宿主单测
 ```
 
-另外还有 `bench_boot.py` 启动耗时基准，以及 `diag_serial.py`、`probe_mmio.py`、`probe_pte.py`、`probe_drag.py` 等一批排障脚本——写内核时踩过的坑基本都留了可复现的工具。测试脚本均用 `cd "$(dirname "$0")"`，clone 到任意目录都能跑。
+另外还有 `bench_boot.py` 启动耗时基准，以及 `diag_serial.py`、`probe_mmio.py`、`probe_pte.py` 等一批排障脚本——写内核时踩过的坑基本都留了可复现的工具。测试脚本均用 `cd "$(dirname "$0")"`，clone 到任意目录都能跑。
 
 ## 目录结构
 
 ```
 loongos/
 ├── 本体/                 # 内核源码、构建与测试（主体）
-│   ├── boot.S kernel.c smp.c fs.c crypto.c net.c tcp.c
+│   ├── boot.S kernel.c smp.c sched.c fs.c crypto.c net.c tcp.c gpt.c
 │   ├── loongos.h         # 跨模块声明唯一事实来源（2026-11-10 内核优化）
 │   ├── blkdev.h blkdev.c # 块设备统一抽象层：驱动表 + 统一门面
-│   ├── usb_kbd.c virtio_*.c nvme.c pci.c virtio_rng.c uefi_stub.c
+│   ├── usb_kbd.c virtio_*.c nvme.c pci.c e1000.c rtl8139.c nic.c uefi_stub.c
 │   ├── gfx.h gfx.c gfx_draw.h desktop.c desktop.h gfxterm.c gfxterm.h
+│   ├── macdesktop.c macwm.c deskbridge.h deskextra.c  # macOS 风格桌面与窗口管理
 │   ├── mm.c mm.h rtc.c rtc.h      # 第五十四轮：物理页分配器 + kmalloc / PL031 墙钟
 │   ├── test_round54.py test_mm_rtc_host.c  # 第五十四轮：双路判据 / 宿主单测
 │   ├── usys.h usysfd.h usysfd.c   # 第五十五轮：syscall ABI + 统一 fd/pipe 对象层
@@ -227,16 +232,19 @@ loongos/
 │   ├── loong.h loong.c test_loong_host.c # LOONG 包管理器纯逻辑(版本比较/索引解析/记账/状态机) / 宿主 89/89
 │   ├── test_loong.py             # LOONG 端到端判据(Docker 源→QEMU TCG→update/install/校验/落盘/运行)
 │   ├── test_round59.py           # 第五十八轮 58.0-B：抢占式调度地基双路判据
+│   ├── test_smp.py test_smp_el0.py  # SMP 三拓扑 / 从核 EL0 用户态验收
+│   ├── test_gpt.py test_gpt_host.c  # GPT 驱动端到端与宿主单测
+│   ├── test_sched_mq_host.c      # 71.0-smp 每核运行队列宿主单测
 │   ├── font8x16.h font_cjk.h linker.ld auth_cred.h
 │   ├── user/             # 用户态 ELF 样例（u55 管道、u56_vfs、u57_proc fork/wait、u58 FD/execve、u59 调度）
-│   ├── build.sh build_iso.sh build_image.sh build_pe.py
+│   ├── build.sh check.sh build_iso.sh build_image.sh build_pe.py
 │   ├── bss_budget.txt    # 内核空间预算基线（build.sh 自动维护，纳入版本库）
 │   ├── golden_behavior.txt  # 行为黄金基线：启动日志 + 29 条命令
 │   ├── run.sh run_full.sh make_disk.sh   # 最简 / 满配启动 / 磁盘镜像
 │   ├── test_stage*.py test_desktop_p2.py test_nvme_install.py
 │   ├── test_behavior.py  # 行为基线采集/逐字比对
 │   ├── test_idle_cpu.py test_resource_live.py  # R 轮资源调配量化/在线验证
-│   ├── test_uefi.sh test_drivers.sh test_wm_host.c test_net_host.c
+│   ├── test_nic.py test_wm_host.c test_net_host.c test_sched_mq_host.c
 │   ├── LOONGOS_*_TODO.md  # 各阶段任务清单（内核演进档案）
 │   └── docs/             # 桌面架构、检查与修复记录、内核空间预算与扩容指引、实测截图
 ├── loong-repo/           # LOONG 软件源：Docker 静态 HTTP 源 + 打包/索引工具 + NAS 部署说明
@@ -247,7 +255,7 @@ loongos/
 
 - 用户态系统调用：历史 0~5 号 `write` / `open` / `read` / `close` / `lseek` / `exit` 逐字不变；**第五十五轮扩到 20 个**，新增 `getcwd/chdir/getpid/stat/fstat/dup/dup2/pipe/mkdir/unlink/rename/kill/getdents/creat`（6~19 号），统一 fd 对象层 `usysfd.c`（文件/pipe/console），**pipe 环形缓冲用第五十四轮的 `kmalloc` 动态分配**、close 时 `kfree`（实测跨 run 零泄漏）。`user/u55_sh.c` 用真 pipe + dup2 装配 `ls|grep|wc` 全链路（数据真的流过内核 pipe 对象）。**关键边界：仍是「一次 `run` 一个 ELF、exit 回内核」的单进程模型**——没有 `fork`/`execve`/`wait`，管道是单进程内分阶段装配（非三进程并发），`u55_sh` 是管道演示程序、不是交互 shell；用户态仍无 `malloc`/`mmap`。桌面与窗口依旧是内核态静态结构、应用不是独立进程。EL0 有 30 秒看门狗。第五十四轮起内核有动态内存地基（`mm.c` 8MB 窗口 + 8 档 size-class，不占 BSS）。用户态 ELF 不随 ISO 分发，由判据脚本经 `b64in` 临时注入 `/home`。**第五十六轮起内核有 VFS 挂载层** `vfs.c/h`（挂载表 + `vnode_ops`）：开机挂 `/proc`（`meminfo`/`uptime`/`version`/`cpuinfo`/`mounts`，数据来自真实 `mm_stat`/`tick`）与 `/dev`（`null`/`zero`/`console`/`tty`），`cat`/`ls` 与用户态 `SYS_vfsread` 可读；老路径优先保证 29 条基线逐字不变。VFS 是渐进式接管两个挂载点，**未**把 `fs_*` 全量改成 `vfs_*`、未挂载真实 FAT32/EXT2，跨挂载点 `cp` 也未做。**第五十七轮起内核有进程模型地基** `proc.c/h`：每进程独立用户地址空间（复制 L3 表 + 独立物理页，切 `l2_ram[1]` 基址），合作式 `fork`/`wait`/`procexit`/`getpid`（syscall 22~25），800B 异常帧整体拷贝做上下文切换（boot.S 零改）；实测「子进程改自己全局变量=0x2222，父仍=0x1111」地址隔离、僵尸回收无残留、跨 run 零泄漏。**边界**：合作式非抢占、fork 全拷贝非 COW、仅一层 fork、`mmap` 未做。**第五十八轮 58.0-A 补齐两项 P0**：① `fdtab.c/h` 每进程 FD 表 + 打开文件描述(OFD)共享语义（fork 复制槽位并对共享 ofd `ref++`，父子同 fd 号指向同一 ofd，close/exit `ref--` 归零释放），子进程 `pid>=2` 的 open/read/close/lseek/fstat/dup/dup2 走自己的表，pid=1 老 g_fd 路径逐字不变；② 完整 `execve`（`load_elf_current()` ELF 校验/PT_LOAD/bss/参数区/陷阱帧改写，失败回滚、成功不返回、pid/fd/cwd 保留）。宿主 `test_fdtab_host.c` 47/47、`test_round58.py` TCG 22/22（含坏路径 execve 返回 -1 + rollback_ok 回滚验证）。**58.0-A 边界**：pid=1 仍走全局 g_fd、pipe 层仍全局、execve 第二参是打包参数行非 argv[]；抢占式调度（58.0-B）、COW/用户 shell（58.0-C）按用户新排期后置。
 - **「对齐 Linux/BSD」目前只做实了地基 + syscall 扩容 + VFS 伪文件系统 + 进程模型地基 + 每进程 FD 表/execve，不是全部完成**：第五十四轮落地优先级 0 的 `mm.c`（动态内存）、`rtc.c`（真实墙钟）、常量时间口令比较与低风险小项；第五十五轮把 **11 个点名 syscall 全部做实**（另补 3 个）+ `ls|grep|wc` 真管道；第五十六轮落地 **VFS 抽象 + `/dev` `/proc`**（procfs 真实数据、`cat /proc/meminfo` 对账一致）；第五十七轮落地 **进程模型地基**（`proc.c/h` + 每进程独立地址空间 + 合作式 `fork/wait/procexit` + 地址隔离实测）；第五十八轮 58.0-A 落地用户点名的两项 P0 —— **每进程 FD 表（`fdtab.c/h`，OFD 共享语义）+ 完整 execve（失败回滚/成功不返回）**，五轮均严守零新增 `cmd_*`。**抢占式调度、COW、用户态交互 shell、TTY/信号、socket、ZFS-lite、Jail-lite 等架构级能力未实现**；VFS 也未全量替换上层、跨挂载点 `cp` 未做。用户已明确新排期：重心从功能数量转向补内核六大核心能力，按 58.0-A（✅）→ 58.0-B（独立内核栈+抢占式调度，先单核）→ 58.0-C（COW+用户 shell）→ 59.0 TTY/信号 → 60.0 VM/mmap → 61.0 VFS/FAT32 → 62.0+ Socket/TCP/IPv6 → 64.0 安全体系 → 65.0+ SMP/生态 推进。逐项状态见 [演进路线逐项状态](本体/docs/演进路线_逐项状态.md) 与 [LOONGOS_ROUTE_TODO](本体/LOONGOS_ROUTE_TODO.md)；`test_round54.py` 22/22、`test_round55.py` 25/25、`test_round56.py` 19/19、`test_round57.py` 21/21、`test_round58.py` 22/22（均本地 TCG），全套回归 15/15，数据见 [第五十四轮报告](本体/docs/第五十四轮_地基能力判据报告.json)、[第五十七轮报告](本体/docs/第五十七轮_进程模型判据报告.json)、[第五十八轮报告](本体/docs/第五十八轮_FD与execve判据报告.json)。**真机 KVM 双路五轮均未复验**（本地 x86_64 无 KVM；NAS SSH 通道 2026-11-16 已恢复但本轮未在 NAS 启动判据），报告 KVM 列「—」= 未执行。
-- **多核 SMP 默认关闭，不是「已支持多核」**：QEMU 加 `-machine virt,virtualization=on` 时 PSCI 能拉起 `cpu1` 并在线，但从核定时期中断进不了处理程序，`wfi` 会满速空转烧核（实测 2.5 秒涨 5000 万+ 次）。本轮已修好从核向量表的 128B 槽距（原 IRQ 槽错落在 `+0x14` 而非 `0x280`）与 PSCI conduit 探测（无 EL3/EL2 时优雅跳过，不再刷异常转储）；剩下的是 GIC CPU interface 打通。`-DSMP_ENABLE` 仅供调试。
+- **多核 SMP 已能并行计算并从核执行用户态程序，但完整多核进程调度默认关闭**：GICv2/GICv3 4 核拓扑下从核上线、SGI 工作队列、`smpwork` 并行计算与从核 EL0 执行（`smpel0`）均已通过三拓扑验收；`smpsched` 提供每核运行队列、迁移与负载均衡，但 `g_smp_sched_on` 默认为 0，需显式 `smpsched on` 开启，单核旧路径零扰动。**边界**：从核共享同一用户地址空间（按核划分数据槽与独立 4KB 栈），未做每核独立页表与跨核文件系统锁；从核 EL0 程序不访问全局堆/文件层。
 - **磁盘别用 `virtio-scsi-pci` 测**：驱动对 transitional 设备主动放弃（真机 PCIe 上改写 64 位 BAR 会 external abort，代码里有 2026-10-25 实测记录）。QEMU 用 `-device virtio-blk-pci` 即走 virtio-blk 路径，8MB 盘能读写、能格式化、能持久挂载；NVMe 盘走 `nvme.c` 原生驱动，装盘与持久化已通过端到端验证。
 - **AAVMF 没有 NVMe 引导驱动**：NVMe 盘只能由内核起来后识别，不能作为 UEFI 启动盘；安装仍从 ISO/光盘引导。
 - **字库有已知缺陷**：`font_cjk.h` 里 `·`(U+00B7) 字形本身是两条竖线，部分框形字（口/回/窗）缺底横——是 885 个字形的历史数据问题，尚未整体更换；桌面文案已避开这些字。
@@ -258,7 +266,7 @@ loongos/
 - **文件进出通道**：`b64out`/`b64in` 经串口终端逐行粘贴 base64（每行字符数为 4 的倍数，单独一行 `.` 或空行结束）。第四十八轮起**不再有 4KB 上限**——`b64in` 攒满一块就流式写盘，容量由文件系统决定（10 直接块 + 512 间接块 ≈ 2MB）。没有 U 盘驱动（USB 只做键鼠）、没有应用层文件传输协议（TCP 只有协议栈），这仍是唯一的通用进出方式；交互提示走串口，图形终端里不建议用。`b64out` 输出带 `-- LOONGOS-B64 BEGIN <n> --` / `END <n> --` 帧标记，粘贴时校验总字节数，漏帧或字节不符即放弃；不带帧的旧格式仍兼容。所有失败路径都写同目录 `.b64tmp` 临时文件，**目标文件原封不动**、也不会留下半截文件；一次性粘贴过快导致输入 ring（8KB）溢出时同样明确放弃（`ring_dropped` 安全网保留）。超过 ~2MB 的文件仍需分块，或等更完整的通道。
 - **网页 VNC 的鼠标固定偏移**来自客户端画布留白 / 缩放没扣（VNC 走相对模式时，内核光标从屏幕中心累加位移，与客户端物理光标起点本就不同），内核改不了 VNC：`开始菜单 → 鼠标校准` 点一次靶心即可补偿，`mousecal` 命令可查询 / 手设 / 清零，并打印绝对/相对报告数判断 VNC 走哪种模式。偏移存 `/etc/mousecal`，未装盘（内存盘）时重启会丢。P2.2 已修复「相对位移被吞、鼠标不跟随」的回归。
 - 目标平台是 QEMU `virt` 与标准 UEFI aarch64，未适配具体实体 ARM 板卡的板级驱动。
-- 仓库里的 `BOOTAA64.EFI`、`kernel.elf` 与若干 `.o` 是构建产物，便于直接体验；源码以 `build.sh` 为准，新增编译产物不再纳入版本控制（见 `.gitignore`）。
+- 仓库里的 `BOOTAA64.EFI`、`kernel.elf` 是构建产物，便于直接体验；源码以 `build.sh` 为准，其余编译产物（`*.o`）不再纳入版本控制（见 `.gitignore`）。
 
 ## 文档索引
 

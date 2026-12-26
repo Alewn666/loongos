@@ -128,17 +128,17 @@ static u8   vs_lun[8];               /* 目标 LUN（SAM 简单寻址：lun[1]=t
 static int  vs_tgt, vs_lunid;
 
 /* 同步请求一次只用 3 个描述符，8 条足够；数组越小 BSS 越省（BSS 撞用户区会停机） */
-static struct vdesc vs_desc[128] __attribute__((aligned(4096), section(".bss.align4k")));  /* 与 virtio_blk.c 同规格：4KB 对齐、足量槽位 */
+static struct vdesc vs_desc[128] __attribute__((aligned(4096)));  /* 与 virtio_blk.c 同规格：4KB 对齐、足量槽位 */
 static struct {
     u16 flags, idx;
     u16 ring[128];
     u16 used_event;
-} vs_avail __attribute__((aligned(4096), section(".bss.align4k")));
+} vs_avail __attribute__((aligned(4096)));
 static struct {
     u16 flags, idx;
     struct vused_elem ring[128];
     u16 avail_event;
-} vs_used __attribute__((aligned(4096), section(".bss.align4k")));
+} vs_used __attribute__((aligned(4096)));
 
 static struct vs_req  vs_reqbuf __attribute__((aligned(64)));
 static struct vs_resp vs_respbuf __attribute__((aligned(64)));
@@ -198,7 +198,7 @@ static void vs_notify_queue(void)
 static u64 vs_lbase;                 /* BAR1 基址 */
 static int vs_legacy;
 static u16 vs_lqnum;
-static u8  vs_lq[8192] __attribute__((aligned(4096), section(".bss.align4k")));
+static u8  vs_lq[8192] __attribute__((aligned(4096)));
 static struct vdesc  *vs_ldesc;
 static volatile u16  *vs_lavail_idx;
 static volatile u16  *vs_lused_idx;
@@ -496,8 +496,8 @@ int vs_init(void)
         u32 d1 = cfg_rd(bus, dev, fn, (int)((cap + 4) & 0xfc));
         u32 baridx = d1 & 0xff;
         u32 off = cfg_rd(bus, dev, fn, (int)((cap + 8) & 0xfc));
-        if (id == 0x09) {
-            u64 base = bars[baridx & 7];
+        if (id == 0x09 && baridx < 6) {
+            u64 base = bars[baridx];
             kputs("[scsi] cap type="); kputdec(cfgtype);
             kputs(" bar="); kputdec(baridx);
             kputs(" off="); kputhex((u64)off);
@@ -694,6 +694,8 @@ u64 vs_capacity_bytes(void) { return vs_cap_sec * 512ull; }
 int vs_read(u64 lba, void *buf, u32 nsec)
 {
     if (!vs_ok) return -1;
+    /* CDB 为 READ(10)：LBA/传输长度都是 32 位，超过 2TB 会静默截断 */
+    if (lba > 0xffffffffull || (u64)nsec > 0x100000000ull - lba) return -2;
     u32 done = 0;
     while (done < nsec) {
         u32 chunk = (nsec - done > 8) ? 8 : (nsec - done);
@@ -715,6 +717,7 @@ int vs_read(u64 lba, void *buf, u32 nsec)
 int vs_write(u64 lba, const void *buf, u32 nsec)
 {
     if (!vs_ok) return -1;
+    if (lba > 0xffffffffull || (u64)nsec > 0x100000000ull - lba) return -2;
     u32 done = 0;
     while (done < nsec) {
         u32 chunk = (nsec - done > 8) ? 8 : (nsec - done);

@@ -33,7 +33,7 @@ typedef unsigned long  u64;
 #endif
 
 #define FDT_NFD    6u    /* 每进程 fd 0..5（与老 g_fd 的 NFDS=6 对齐） */
-#define FDT_NOFD   12u   /* 全局打开文件描述池容量（父子 fork 各占一份引用） */
+#define FDT_NOFD   32u   /* 全局打开文件描述池容量（66.0-mp：随 NPROC=8 扩容，多进程 fork 各占一份引用） */
 #define FDT_KIND_FREE  0
 #define FDT_KIND_CONS  1     /* fd 0/1/2 串口 console（伪 ofd，不占文件 ino） */
 #define FDT_KIND_FILE  2     /* 普通文件：ino/off/len 有效 */

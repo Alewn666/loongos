@@ -1,0 +1,138 @@
+{
+  "title": "LoongOS 69.0-desk 双桌面应用互通判据报告",
+  "total": 26,
+  "passed": 26,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "经典桌面就绪",
+      "ok": true,
+      "detail": "g_desktop_active=1"
+    },
+    {
+      "name": "开始菜单共 19 项（13 原生 + 4 托管 + 关机/重启）",
+      "ok": true,
+      "detail": "n=19"
+    },
+    {
+      "name": "菜单含 4 个 macOS 应用(14..17)",
+      "ok": true,
+      "detail": "aids=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17]"
+    },
+    {
+      "name": "菜单点『访达』",
+      "ok": true,
+      "detail": "idx=13"
+    },
+    {
+      "name": "访达在经典窗口本地打开",
+      "ok": true,
+      "detail": "slot=4 rect=[120, 62, 560, 380]"
+    },
+    {
+      "name": "未进入 macOS 桌面外壳（g_inited 仍 0）",
+      "ok": true,
+      "detail": "g_inited=0"
+    },
+    {
+      "name": "macOS 应用核心已就绪（g_core_inited=1）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "经典桌面仍接管屏幕（g_desktop_active=1）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "Finder 已载入真实根目录",
+      "ok": true,
+      "detail": "g_fpath=[47, 0] fent=3"
+    },
+    {
+      "name": "备忘录在经典窗口本地打开",
+      "ok": true,
+      "detail": "slot=5 rect=[120, 62, 560, 380]"
+    },
+    {
+      "name": "点击备忘录正文进入编辑",
+      "ok": true,
+      "detail": "text_focus=3"
+    },
+    {
+      "name": "键盘字符进入备忘录缓冲",
+      "ok": true,
+      "detail": "len 0 -> 1 last=[120]"
+    },
+    {
+      "name": "全程未进入 macOS 桌面",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "macOS 桌面就绪",
+      "ok": true,
+      "detail": "g_inited=1"
+    },
+    {
+      "name": "经典桌面未启动（G_inited=0）",
+      "ok": true,
+      "detail": "G_inited=0"
+    },
+    {
+      "name": "启动台打开『画板』(经典 App 在 mac 窗口)",
+      "ok": true,
+      "detail": "launchpad=True slot=1 rect=[52, 48, 500, 400]"
+    },
+    {
+      "name": "仍在 macOS 桌面（经典外壳未启动）",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "画板点击格子写入真实像素状态",
+      "ok": true,
+      "detail": "g_paint[5,5]=1"
+    },
+    {
+      "name": "画板 C 键清屏（键盘归当前窗口）",
+      "ok": true,
+      "detail": "g_paint[5,5]=0"
+    },
+    {
+      "name": "打开经典 App 后仍在 macOS 桌面",
+      "ok": true,
+      "detail": "G_inited=0"
+    },
+    {
+      "name": "启动台打开『贪吃蛇』",
+      "ok": true,
+      "detail": "slot=2"
+    },
+    {
+      "name": "贪吃蛇随 tick 自动推进（mac 主循环驱动）",
+      "ok": true,
+      "detail": "head_x [9, 8] -> [12, 11]"
+    },
+    {
+      "name": "启动台打开『日历』",
+      "ok": true,
+      "detail": "slot=3"
+    },
+    {
+      "name": "日历读真实月份初始化",
+      "ok": true,
+      "detail": "m=12"
+    },
+    {
+      "name": "日历 D 键翻到下月（键盘归当前窗口）",
+      "ok": true,
+      "detail": "12 -> 1 (expect 1)"
+    },
+    {
+      "name": "全程未进入经典桌面（G_inited=0）",
+      "ok": true,
+      "detail": "G_inited=0"
+    }
+  ]
+}

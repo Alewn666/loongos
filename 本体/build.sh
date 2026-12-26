@@ -18,18 +18,19 @@ CROSS=aarch64-linux-gnu-
 # 以前没暴露。boot.S 只负责开 NEON，这里负责让 C 代码在 ARM 上对齐安全。
 CFLAGS="-nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-strict-aliasing -mcpu=cortex-a57 -mstrict-align -O2 -Wall ${EXTRA_CFLAGS:-}"
 # 用户程序：独立 ELF，链在用户区（kernel.c 的 run 校验 vaddr 必须在 [USER_BASE,USER_END)）
-# ⚠️ USER_BASE 现为 0x4023c000（第五十八轮 C 为 LOONG 包管理器 0x40238000→0x4023c000），
-#    用户程序链在 -Ttext=0x40248000；该值必须落在 [USER_BASE,USER_END) 内，
+# ⚠️ USER_BASE 现为 0x40300000（第六十二轮图片解码 + 内嵌 dino.png 后上移），
+#    用户程序链在 -Ttext=0x40308000；该值必须落在 [USER_BASE,USER_END) 内，
 #    否则 cmd_run 报「入口不在用户区」。改 USER_BASE 时记得同步这里。
-UCFLAGS="-nostdlib -ffreestanding -static -fno-stack-protector -fno-pie -O2 -Wall -Ttext=0x40248000 -Wl,--build-id=none -Wl,-z,max-page-size=0x1000"
+UCFLAGS="-nostdlib -ffreestanding -static -fno-stack-protector -fno-pie -O2 -Wall -Ttext=0x40308000 -Wl,--build-id=none -Wl,-z,max-page-size=0x1000"
 
 # ---- 内核编译单元：唯一事实来源（顺序即链接顺序，勿随意重排）----
 KERN_SRCS="boot.S kernel.c fs.c crypto.c usb_kbd.c \
-           mm.c rtc.c usysfd.c vfs.c proc.c fdtab.c sched.c loong.c \
-           blkdev.c virtio_blk.c virtio_blk_legacy.c virtio_scsi.c virtio_net.c \
-           net.c tcp.c smp.c nvme.c virtio_rng.c pci.c \
+           mm.c rtc.c usysfd.c vfs.c proc.c fdtab.c sched.c loong.c libc_min.c \
+           blkdev.c gpt.c virtio_blk.c virtio_blk_legacy.c virtio_scsi.c virtio_net.c \
+           net.c tcp.c smp.c nvme.c virtio_rng.c virtio_input.c pci.c \
            nic.c e1000.c rtl8139.c \
-           gfx.c gfxterm.c desktop.c macwm.c macdesktop.c"
+           gfx.c gfxterm.c desktop.c macwm.c macdesktop.c imgdec.c virtio_gpu.c \
+           deskextra.c"
 # 由源码名派生目标文件名（.S / .c → .o）
 OBJS=""
 for s in $KERN_SRCS; do
@@ -80,12 +81,31 @@ ${CROSS}gcc $UCFLAGS -o build/u58bad.elf   user/u58_badexec.c
 ${CROSS}gcc $UCFLAGS -o build/u59sched.elf  user/u59_sched.c
 # 第五十九轮 59.0-A：开发者 API 演示程序（只编不内嵌，经 b64 注入 /home 后 run u60api.elf）
 ${CROSS}gcc $UCFLAGS -o build/u60api.elf   user/u60_api.c
+# 第六十三轮 63.0-pm：用户态抢占验证程序（只编不内嵌，经 b64 注入 /home 后 run u63preempt.elf）
+${CROSS}gcc $UCFLAGS -o build/u63preempt.elf user/u63_preempt.c
+# 第六十三轮 63.0-pm：定时器真抢占验证（忙等不 yield，靠时间片自动轮转）
+${CROSS}gcc $UCFLAGS -o build/u64tick.elf    user/u64_tickpreempt.c
+# 第六十六轮 66.0-mp：NPROC/SCHED_NPROC 8 槽 + 多层 fork + 8 实体抢占并发
+${CROSS}gcc $UCFLAGS -o build/u66mp.elf      user/u66_mp.c
+${CROSS}gcc $UCFLAGS -o build/u66preempt8.elf user/u66_preempt8.c
+# 第六十七轮 67.0-sec：用户态身份与 syscall 鉴权验证程序（只编不内嵌）
+${CROSS}gcc $UCFLAGS -o build/u67sec.elf    user/u67_sec.c
+# 第六十八轮 68.0-elf：用新工具链 tools/los-gcc 编译（crt0 + liblos，只编不内嵌）
+tools/los-gcc user/u68_elf.c build/u68elf.elf
+# 71.0-smp B2：从核 EL0 worker（自带 _start 接收 x0=cpu，不链 crt0/liblos）
+${CROSS}gcc -nostdlib -ffreestanding -static -fno-stack-protector -fno-pie \
+    -O2 -Wall -Ttext=0x40308000 -Wl,-e,_start -Wl,--build-id=none \
+    -Wl,-z,max-page-size=0x1000 -o build/u71mp.elf user/u71_mpworker.c
 # ELF 文件本身转目标文件（符号 _binary_<文件名>_start/_end，文件名里的 . 和 / 会变 _）
 ( cd build && ${CROSS}objcopy -I binary -O elf64-littleaarch64 -B aarch64 hello.elf hello_blob.o )
 ( cd build && ${CROSS}objcopy -I binary -O elf64-littleaarch64 -B aarch64 bad.elf  bad_blob.o  )
 ( cd build && ${CROSS}objcopy -I binary -O elf64-littleaarch64 -B aarch64 hang.elf hang_blob.o )
 ( cd build && ${CROSS}objcopy -I binary -O elf64-littleaarch64 -B aarch64 cat.elf  cat_blob.o  )
 ( cd build && ${CROSS}objcopy -I binary -O elf64-littleaarch64 -B aarch64 args.elf args_blob.o )
+# 先拷进 build/ 再 objcopy：符号名由输入路径派生，带 ../media/ 前缀会变成
+# _binary____media_dino_png_start，与 kernel.c 引用的 _binary_dino_png_start 不符。
+( cd build && cp -f ../media/dino.png ./dino.png && \
+  ${CROSS}objcopy -I binary -O elf64-littleaarch64 -B aarch64 dino.png dino_blob.o )
 ${CROSS}objdump -h build/hello.elf | head -8
 
 # --- 内核（构建前清 .o，别让陈旧目标文件混进来）---
@@ -97,11 +117,12 @@ for s in $KERN_SRCS; do
     # 运行时判定 + 自检把关，不支持的老核仍走纯 C。
     case "$s" in
         crypto.c) ${CROSS}gcc $CFLAGS -mcpu=cortex-a57+crypto -c "$s" -o "${s%.*}.o" ;;
+        imgdec.c) ${CROSS}gcc $CFLAGS -Icompat -c "$s" -o "${s%.*}.o" ;;
         *)        ${CROSS}gcc $CFLAGS -c "$s" -o "${s%.*}.o" ;;
     esac
 done
 ${CROSS}ld -T linker.ld -o kernel.elf $OBJS \
-    build/hello_blob.o build/bad_blob.o build/hang_blob.o build/cat_blob.o build/args_blob.o
+    build/hello_blob.o build/bad_blob.o build/hang_blob.o build/cat_blob.o build/args_blob.o build/dino_blob.o
 ${CROSS}objdump -h kernel.elf | head -12
 
 # --- 启动期 fw_cfg DMA 缓冲「真实 RAM 归属」守卫（2026-11-11 二次勘误后重写）------

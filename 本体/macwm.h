@@ -16,12 +16,23 @@
 
 #define MAC_NWIN    12      /* 桌面同时最多 12 个窗口 */
 #define MAC_NSPACE  8       /* 虚拟桌面（含 1 个桌面 + 最多 7 个全屏 Space） */
+#define MA_DEFW     560     /* 新窗口默认尺寸（与开机 Finder 一致，视觉统一） */
+#define MA_DEFH     380
+#define MA_DOCKH    62      /* 摆放时给 Dock 留的底部安全带（= 渲染层 DOCK_H，像素） */
 
 /* App 编号：稳定，对应 wm_core.js 的 APP 常量；追加新 App 只能放末尾 */
 enum mac_app {
     MA_FINDER = 0, MA_LAUNCHPAD, MA_SAFARI, MA_NOTES, MA_TERMINAL,
-    MA_CALC, MA_PHOTOS, MA_MUSIC, MA_SETTINGS, MA_MAIL, MA_N
+    MA_CALC, MA_PHOTOS, MA_MUSIC, MA_SETTINGS, MA_MAIL,
+    MA_INSTALL,     /* 第六十一轮：仅安装盘启动时由 ME_DOCKADD 动态加入 Dock */
+    /* 69.0-desk：跨桌面托管 —— 经典桌面原生 App 在 macOS 窗口里直接打开。
+       不占 Dock 位（dock_mask 只保留上面 0..MA_INSTALL），从启动台/聚焦搜索进入。 */
+    MA_CL_PAINT, MA_CL_SNAKE, MA_CL_CALENDAR, MA_CL_MONITOR, MA_CL_DEMO,
+    MA_CL_HELP, MA_CL_INFO, MA_CL_ABOUT, MA_CL_EDIT,
+    MA_N
 };
+#define MA_CLASSIC_FIRST MA_CL_PAINT   /* 第一个经典托管 App 编号 */
+#define MA_CLASSIC_N     (MA_N - MA_CLASSIC_FIRST)
 
 /* 窗口状态 */
 enum mac_wstate { MW_NORMAL = 1, MW_MIN = 2, MW_FULL = 3 };
@@ -46,7 +57,9 @@ enum mac_action {
     MACT_SLEEP, MACT_RESTART, MACT_SHUTDOWN, MACT_LOCK,
     MACT_NEWWINDOW, MACT_CLOSEWINDOW, MACT_MINIMIZE, MACT_FULLSCREEN,
     MACT_HIDE, MACT_QUIT, MACT_FRONTALL, MACT_FOCUSWIN,
-    MACT_SPOTLIGHT, MACT_LAUNCHPAD, MACT_GENERIC
+    MACT_SPOTLIGHT, MACT_LAUNCHPAD, MACT_GENERIC,
+    /* 第六十一轮：浏览类动作，只在 UI 层（macdesktop.c）处理，逻辑层不参与 */
+    MACT_BACK, MACT_FORWARD, MACT_PARENT, MACT_HOME, MACT_HELP
 };
 
 struct mac_bounds { short x, y, w, h; };
@@ -73,7 +86,7 @@ struct mac_state {
     struct mac_win   wins[MAC_NWIN];
     struct mac_space spaces[MAC_NSPACE];
     unsigned char mru[MA_N], mru_n;      /* 最近使用 App 顺序 */
-    unsigned short dock_mask;            /* bit i = App i 固定在 Dock */
+    unsigned int dock_mask;              /* bit i = App i 固定在 Dock（69.0-desk：MA_N 超 16 → 32 位） */
     unsigned char active_app;            /* ★ 菜单栏中间段绑定这个 */
     short         focused_win;           /* -1 = 无焦点窗口 */
     short         cur_space;             /* 当前 space 下标 */
@@ -83,6 +96,10 @@ struct mac_state {
     unsigned char spotlight_open, launchpad_open, forcequit_open;
     unsigned short t;
     unsigned char last_evt;
+    /* 60.0-V：桌面像素尺寸。逻辑层原来不知道屏幕多大，新窗口按 90+k*34 一路
+       错开，开到第 5 个就整条右边跑到屏外（计算器显示数字被切、终端右侧无边框）。
+       由渲染层开机时 mac_set_screen() 告诉逻辑层，摆放时把整窗夹回屏内。 */
+    short scr_w, scr_h;
 };
 
 /* App 静态定义（rodata） */
@@ -90,11 +107,13 @@ struct mac_appdef {
     const char *cn, *en;
     const char *const *menus;
     unsigned char nmenu, persistent, no_window, dock_zone; /* dock_zone: 1=left 2=mid */
+    short defw, defh;          /* 默认窗口尺寸；0 = 用 MA_DEFW/MA_DEFH */
 };
 extern const struct mac_appdef mac_defs[MA_N];
 
 /* ---------------- API ---------------- */
 void mac_init(struct mac_state *st);
+void mac_set_screen(struct mac_state *st, int w, int h);
 void mac_dispatch(struct mac_state *st, int evt, int a, int b);
 
 /* 派生查询（供渲染层 / 单测） */

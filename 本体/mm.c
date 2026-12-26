@@ -12,6 +12,7 @@
 #define MM_OWN_CTRL     0xFFu
 #define MM_OWN_LARGE0   0xFEu
 #define MM_OWN_LARGEN   0xFDu
+#define MM_OWN_PAGE     0xFCu   /* 66.0-mp：4KB 对齐单页（页表 / fork 用户页） */
 #define MM_OWN_FREE     0u
 
 /* 8 档块大小（含 16B 头）：32/64/128/256/512/1024/2048/4096 */
@@ -127,9 +128,9 @@ int mm_init(void *base, u32 bytes)
 void *kmalloc(u32 n)
 {
     if (!MM || MM->magic != MM_CTRL_MAGIC || n == 0) return 0;
-    /* 块头用 u16 记请求长度（保证 16B 头 / 8B 对齐），教学内核单次分配
-     * 上限 65535B；超界明确失败并计入 fail_cnt，不让统计悄悄失真。 */
-    if (n > 65535u) { MM->fail_cnt++; return 0; }
+    /* 堆窗口最大 8MB。先做 u64 上限检查，避免 n+16 或
+       (n+16+4095)/4096 在 u32 上回绕；超过窗口直接失败。 */
+    if ((u64)n + MM_BLK_HDR > (u64)MM->bytes) { MM->fail_cnt++; return 0; }
     u32 c = pick_class(n);
     if (c < MM_NCLASS) {
         if (!MM->free_head[c] && class_grow(c) != 0) return 0;
@@ -145,15 +146,20 @@ void *kmalloc(u32 n)
         if (MM->used_bytes > MM->peak_bytes) MM->peak_bytes = MM->used_bytes;
         return (u8 *)b + MM_BLK_HDR;
     }
-    /* 大块：连续页 + 页首页头 */
-    u32 need = (n + MM_BLK_HDR + MM_PAGE - 1) / MM_PAGE;
+    /* 大块：连续页 + 页首页头。need 用 u64 计算后再校验，
+       npages 不能再截断成 u8；块头 next 字段在大块里改存
+       (pages << 32 | 原始请求字节数)，释放时按真实长度记账。 */
+    u64 need64 = ((u64)n + MM_BLK_HDR + MM_PAGE - 1) / MM_PAGE;
+    if (need64 == 0 || need64 >= (u64)MM->npages) { MM->fail_cnt++; return 0; }
+    u32 need = (u32)need64;
     u32 p = page_alloc_contig(need);
     if (!p) { MM->fail_cnt++; return 0; }
     struct mm_blk *b = (struct mm_blk *)((u8 *)MM->base + (u64)p * MM_PAGE);
     b->magic  = MM_BLK_LARGE;
     b->cls    = 0xFF;
-    b->npages = (u8)need;
-    b->req    = (u16)(n > 65535u ? 65535u : n);
+    b->npages = 0;                 /* 大块元数据在 next，见 kfree/kmalloc_bytes */
+    b->req    = 0;
+    b->next   = ((u64)need << 32) | (u64)n;
     MM->owner[p] = MM_OWN_LARGE0;
     for (u32 k = 1; k < need; k++) MM->owner[p + k] = MM_OWN_LARGEN;
     MM->alloc_cnt++;
@@ -168,6 +174,37 @@ void *kzalloc(u32 n)
     void *p = kmalloc(n);
     if (p) mm_zero(p, n);
     return p;
+}
+
+/* 66.0-mp：直接分配 1 个 4KB 页并返回页对齐地址，无块头、无对齐浪费。
+   owner 记 MM_OWN_PAGE，审计/释放与 kmalloc 大块体系完全兼容。 */
+void *mm_alloc_page(void)
+{
+    if (!MM || MM->magic != MM_CTRL_MAGIC) return 0;
+    u32 p = page_alloc_contig(1);
+    if (!p) { MM->fail_cnt++; return 0; }
+    MM->owner[p] = MM_OWN_PAGE;
+    MM->alloc_cnt++;
+    MM->live_objs++;
+    MM->used_bytes += MM_PAGE;
+    if (MM->used_bytes > MM->peak_bytes) MM->peak_bytes = MM->used_bytes;
+    return (void *)(MM->base + (u64)p * MM_PAGE);
+}
+
+void mm_free_page(void *pg)
+{
+    if (!pg || !MM || MM->magic != MM_CTRL_MAGIC) return;
+    u64 a = (u64)(unsigned long)pg;
+    if (a < MM->base + MM_PAGE || a >= MM->base + (u64)MM->npages * MM_PAGE ||
+        (a & (MM_PAGE - 1))) { MM->badfree_cnt++; return; }
+    u32 p = (u32)((a - MM->base) / MM_PAGE);
+    if (MM->owner[p] != MM_OWN_PAGE || !bit_get(p)) { MM->badfree_cnt++; return; }
+    MM->owner[p] = MM_OWN_FREE;
+    bit_clr(p);
+    MM->free_pages++;
+    MM->free_cnt++;
+    MM->live_objs--;
+    MM->used_bytes -= MM_PAGE;
 }
 
 static int addr_in_heap(const void *p)
@@ -187,8 +224,11 @@ void kfree(void *p)
     }
     if (b->magic == MM_BLK_LARGE) {
         u32 pg = (u32)(((u64)(unsigned long)b - MM->base) / MM_PAGE);
-        u32 need = b->npages;
-        if (!need || pg + need > MM->npages) { MM->badfree_cnt++; return; }
+        u32 need = (u32)(b->next >> 32);
+        u32 req  = (u32)(b->next & 0xFFFFFFFFu);
+        if (!need || pg + need > MM->npages || req > need * MM_PAGE - MM_BLK_HDR) {
+            MM->badfree_cnt++; return;
+        }
         for (u32 k = 0; k < need; k++) {
             bit_clr(pg + k);
             MM->owner[pg + k] = MM_OWN_FREE;
@@ -196,8 +236,9 @@ void kfree(void *p)
         MM->free_pages += need;
         MM->free_cnt++;
         MM->live_objs--;
-        MM->used_bytes -= b->req;
+        MM->used_bytes -= req;
         b->magic = MM_BLK_FREE;
+        b->next = 0;
         return;
     }
     if (b->magic != MM_BLK_ALIVE || b->cls >= MM_NCLASS) {
@@ -250,6 +291,9 @@ static int mm_pressure(u32 tag)
     void *ptr[N];
     u32   req[N];
     int   bad = 0;
+    /* 64.0-pw：进入压测时的常驻基线（loong_init 的 2 个软件源缓存对象
+       常驻 6664 B）。零泄漏 = 回到该基线，而不是硬性要求空堆 0/0。 */
+    u32 base_used = MM->used_bytes, base_live = MM->live_objs;
     u32   a0 = MM->alloc_cnt, f0 = MM->free_cnt;
     u32   b0 = MM->badfree_cnt, e0 = MM->fail_cnt;
     /* ⚠️ 种子刻意固定、不带 tag：kmalloc_test 的两轮必须用**完全相同的
@@ -281,7 +325,7 @@ static int mm_pressure(u32 tag)
     }
     for (u32 i = 0; i < N; i++) kfree(ptr[i]);
 
-    if (MM->used_bytes != 0 || MM->live_objs != 0) bad++;
+    if (MM->used_bytes != base_used || MM->live_objs != base_live) bad++;
     if (MM->alloc_cnt - a0 != MM->free_cnt - f0) bad++;
     if (MM->alloc_cnt - a0 != N || MM->free_cnt - f0 != N) bad++;
     if (MM->badfree_cnt != b0 || MM->fail_cnt != e0) bad++;
@@ -292,8 +336,10 @@ int kmalloc_test(void)
 {
     if (!MM || MM->magic != MM_CTRL_MAGIC) return 1;
     int bad = 0;
-    /* 调用前必须是空堆，否则「回到基线」的判据无意义 */
-    if (MM->used_bytes != 0 || MM->live_objs != 0) bad++;
+    /* 64.0-pw：记录调用前常驻基线（loong_init 的软件源缓存常驻 2 对象 /
+       6664 B），后续以「回到基线」判定零泄漏，不再假定空堆。 */
+    u32 base_used = MM->used_bytes, base_live = MM->live_objs;
+    u32 base_delta = MM->alloc_cnt - MM->free_cnt;
 
     /* ① 第一轮：预热所有档 + 1000 次模式写校验 + 零泄漏 */
     bad += mm_pressure(0x11u);
@@ -317,8 +363,10 @@ int kmalloc_test(void)
     }
     /* ④ 峰值必须被记录过（证明水位统计真的在跑，不是恒 0） */
     if (MM->peak_bytes == 0) bad++;
-    /* ⑤ 最终堆完整性 */
+    /* ⑤ 最终堆完整性 + 常驻基线未增长（alloc-free 与进入时一致） */
     if (kmalloc_audit() != 0) bad++;
+    if (MM->used_bytes != base_used || MM->live_objs != base_live ||
+        MM->alloc_cnt - MM->free_cnt != base_delta) bad++;
     return bad;
 }
 
@@ -352,3 +400,19 @@ void mm_stat(u32 *total_pages, u32 *free_pages, u32 *used_bytes,
 u64 mm_heap_base(void) { return MM ? MM->base : 0; }
 u32 mm_heap_bytes(void) { return MM ? MM->bytes : 0; }
 u32 mm_used_bytes(void) { return (MM && MM->magic == MM_CTRL_MAGIC) ? MM->used_bytes : 0; }
+
+/* 第六十二轮：查询一个块的可用字节数（供 stb_image 的 REALLOC_SIZED 使用） */
+u32 kmalloc_bytes(void *p)
+{
+    if (!p || !MM || MM->magic != MM_CTRL_MAGIC) return 0;
+    struct mm_blk *b = (struct mm_blk *)((u8 *)p - MM_BLK_HDR);
+    if (!addr_in_heap((void *)b) || ((u64)(unsigned long)b & 7)) return 0;
+    if (b->magic == MM_BLK_LARGE) {
+        u32 need = (u32)(b->next >> 32);
+        u32 req  = (u32)(b->next & 0xFFFFFFFFu);
+        if (!need || req > need * MM_PAGE - MM_BLK_HDR) return 0;
+        return req;
+    }
+    if (b->magic != MM_BLK_ALIVE) return 0;
+    return b->req;
+}

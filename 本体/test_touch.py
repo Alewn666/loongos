@@ -23,11 +23,15 @@
      抬起 → 窗口跟手移动
   T5 手机无物理键盘：软键盘事件(HID)敲 whoami → 触屏聚焦的终端输出 root
 
-坐标依源码实算（800x600, TASKBAR_H=42, MENU_ROW=26, NAPP=10+关机+重启=12项）：
-  菜单 h=8+12*26+8=328, m={10,230,232,328}; 项 i 中心 (126, 249+i*26)
-    A_TERM=0 → (126,249)   A_CALC=4 → (126,353)   A_FILES=8 → (126,457)
+坐标依源码实算（800x600, TASKBAR_H=42, MENU_ROW=26）：
+  P4 桌面拓展后 NAPP=14（A_INSTALL 无安装盘时隐藏 → 13 个 App + 关机/重启 = 15 项），
+  菜单 h=8+15*26+8=406, m={10,152,232,406}; 项 i 中心 (126, 171+i*26)
+    A_TERM=0 → (126,171)   A_CALC=4 → (126,275)   A_FILES=8 → (126,379)
   开始按钮 {10,566,78,26} → (49,579)
   终端窗口 {40,44,460,340}, 标题栏 y∈[44,72] → (200,55)
+⚠️ 64.0-pw 修复：旧脚本写死 12 项菜单的 y=249+i*26，P4 加日历/画板/贪吃蛇后
+  菜单整体抬高了 78px，导致「开始→终端」实际点中操作说明、T4 假阳性、T5 敲字
+  进了无键盘回调的窗口。现在改为按源码常量推导，并追加 T4 终端标题栏位移判据。
 ⚠️ 连续开 App 会不断改变窗口堆叠，T1~T3 之后 (200,130) 已落在新开的
   「文件管理器」内容区而非任何窗口标题栏。因此 T4/T5 不猜堆叠：先用触屏
   「开始→终端」把既有终端(single 实例)抬到最顶层并聚焦，之后 (200,55)
@@ -50,13 +54,18 @@ for p in (LOG, QMP):
     except OSError: pass
 
 W, H = 800, 600
+TASKBAR_H, MENU_ROW, MENU_N = 42, 26, 19   # 69.0-desk：13 原生 + 4 托管 macOS App(无安装盘) + 关机 + 重启
+MENU_H = 8 + MENU_N * MENU_ROW + 8
+MENU_TOP = H - TASKBAR_H - MENU_H
+menu_y = lambda i: MENU_TOP + 8 + i * MENU_ROW + 11
 START = (49, 579)
-CALC = (126, 353)
-FILES = (126, 457)
+CALC = (126, menu_y(4))
+FILES = (126, menu_y(8))
 TERM_TITLE = (200, 55)       # 终端标题栏（聚焦到顶层后，仅终端覆盖此点）
-TERM_MENU = (126, 249)       # 开始菜单第 1 项「终端」
+TERM_MENU = (126, menu_y(0)) # 开始菜单第 1 项「终端」
+TERM_TITLE_BOX = (40, 44, 500, 72)   # 终端原始标题栏带，拖动后应显著变化
 DRAG_PATH = [(240, 95), (280, 135), (320, 175)]   # 从 (200,55) 往右下滑动
-MENU_BOX = (12, 232, 240, 556)
+MENU_BOX = (12, MENU_TOP + 2, 240, H - TASKBAR_H - 2)
 FULL_BOX = (0, 0, W, H - 42)
 
 
@@ -264,10 +273,11 @@ def main():
         drag(q, *TERM_TITLE, DRAG_PATH)                 # ④ 触屏按住滑动
         DA = q.shot("04_dragged"); shots.append(DA)
         d4 = diff(DB, DA, FULL_BOX)
-        t4 = d4 > 0.03
-        print("  T4 触屏拖动窗口 → 全屏差异=%.3f  %s" %
-              (d4, "窗口跟手移动 ✓" if t4 else "未移动 FAIL"))
-        if not t4: fails.append("T4 触屏拖动未移动窗口")
+        d4t = diff(DB, DA, TERM_TITLE_BOX)
+        t4 = d4 > 0.03 and d4t > 0.05
+        print("  T4 触屏拖动窗口 → 全屏差异=%.3f 终端标题栏位移=%.3f  %s" %
+              (d4, d4t, "窗口跟手移动 ✓" if t4 else "未移动 FAIL"))
+        if not t4: fails.append("T4 触屏拖动未移动终端窗口")
 
         # ⑤ 手机无物理键盘：终端已在 T4 被聚焦；不再点 (200,55)——窗口已被
         #    拖走，那个点不再是终端。直接注入软键盘(HID)事件。

@@ -308,11 +308,12 @@ def run_mode(mode):
                          "live": live, "used_bytes": ub, "alloc": ac, "free": fc,
                          "fail": ec, "badfree": bfc}
         # 每次 u55sh 用 2 个 pipe，各 kmalloc 1 个 1024B ring；连跑多次后 alloc
-        # 累计数应 >= 3，但 live/used_bytes 必须归零、alloc==free —— 这是「ring
-        # 真的走了第54轮动态堆、且 close/ufd_reset 零泄漏」的量化证据。
-        ck("连跑 3 次全通过 + mmstat 零泄漏（audit=0 live=0 used=0 alloc==free fail=0 badfree=0）",
-           all(seq) and audit == 0 and live == 0 and ub == 0 and
-           ac == fc and ac >= 3 and ec == 0 and bfc == 0,
+        # 累计数应 >= 3，但 live/used_bytes 必须停在 loong_init() 开机常驻基线
+        # （2 对象 / 6664 B）、alloc-free==live —— 这是「ring 真的走了第54轮
+        # 动态堆、且 close/ufd_reset 零泄漏」的量化证据。
+        ck("连跑 3 次全通过 + mmstat 零泄漏（audit=0 常驻基线不增长 alloc-free==live fail=0 badfree=0）",
+           all(seq) and audit == 0 and live == 2 and ub == 6664 and
+           ac - fc == live and ac >= 3 and ec == 0 and bfc == 0,
            "seq=%s audit=%s live=%s used=%s alloc=%s free=%s fail=%s badfree=%s" %
            (seq, audit, live, ub, ac, fc, ec, bfc))
 

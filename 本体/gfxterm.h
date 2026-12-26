@@ -18,6 +18,8 @@ void gfxterm_init(void);                 /* 桌面启动时：清历史 + 写欢
 void gfxterm_stop(void);                 /* 桌面退出时：关捕获 */
 void gfxterm_putc(char c);               /* uart_putc 挂钩（放最前面，\r 自动忽略） */
 void gfxterm_key(char c);                /* 输入行编辑，回车执行命令 */
+const char *gfxterm_line(void);          /* 当前输入行（70.0-desk2 剪贴板） */
+void gfxterm_paste(const char *s);       /* 把文本追加到当前输入行 */
 void gfxterm_exec(const char *line);     /* 直接执行一条命令（开始菜单 / 按钮用） */
 void gfxterm_draw(struct gfx_rect r, int focused);   /* 画终端窗口内容区 */
 int  gfxterm_dirty(void);                /* 0 无 / 1 仅输入行 / 2 整窗口，读后清标志 */
@@ -25,5 +27,6 @@ void gfxterm_scroll(int delta);          /* delta>0 向上翻历史，<0 向下 
 void gfxterm_blink(unsigned long long now_ms);  /* P3.3 按真实时间推进闪烁相位 */
 struct gfx_rect gfxterm_input_rect(void);      /* 输入行矩形（供精确脏区重绘） */
 void gfxterm_live(int on);                     /* 长命令(如 install)期间逐行立即刷屏，避免界面假死 */
+void gfxterm_clear(void);                      /* 62.0-ux：clear 命令清屏 */
 
 #endif /* LOONGOS_GFXTERM_H */

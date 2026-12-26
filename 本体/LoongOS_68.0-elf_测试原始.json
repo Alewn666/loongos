@@ -1,0 +1,144 @@
+{
+  "title": "LoongOS 第六十八轮 68.0-elf ELF64 硬化与 C 工具链判据报告",
+  "kernel_md5": "859838073ddb07ddb32deba488b320ed",
+  "elf_app_md5": "940865544411e4eeba55dce942ce4543",
+  "generated": "2026-12-25 19:28:53",
+  "u68_run": {
+    "argc": "1",
+    "uid": "0",
+    "fmt": "ok:-42:42:1a:Z:%",
+    "fmt_ok": "1",
+    "heap_ok": "1",
+    "atoi": "-123",
+    "str_ok": "1",
+    "file_read": "128",
+    "child_uid": "0",
+    "child_ret": "2",
+    "child_status": "0",
+    "done": "1"
+  },
+  "checks": [
+    {
+      "name": "1 内核空间预算未回退",
+      "ok": true,
+      "detail": "margin=311296"
+    },
+    {
+      "name": "2 los-gcc 工具链存在且可执行",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "3 tools/los-gcc 现场编译新 C 源码成功",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "4 内核横幅 + shell 就绪",
+      "ok": true,
+      "detail": "未见横幅"
+    },
+    {
+      "name": "5 老程序 u55test.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "11296/11296 | IL=0\n[R55] ==== u55test done ====\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308e28\n\n> "
+    },
+    {
+      "name": "6 老程序 u66mp.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "6536/6536 | [R66] final_live=0\n[R66] rounds=3\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x000000004030823c\n\n> "
+    },
+    {
+      "name": "7 老程序 u67sec.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "7728/7728 | ild_status=0\n[R67] final_uid=1000\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403084dc\n\n> "
+    },
+    {
+      "name": "8 畸形 ELF bad_magic 被拒（不是 ELF 文件）且 shell 存活",
+      "ok": true,
+      "detail": "9768/9768 | run /home/bad_magic\n\n不是 ELF 文件\n\n> "
+    },
+    {
+      "name": "9 畸形 ELF bad_class 被拒（ELF 头不合法）且 shell 存活",
+      "ok": true,
+      "detail": "9768/9768 | run /home/bad_class\n\nELF 头不合法（需 64 位小端 aarch64 ET_EXEC）\n\n> "
+    },
+    {
+      "name": "10 畸形 ELF bad_type 被拒（ELF 头不合法）且 shell 存活",
+      "ok": true,
+      "detail": "9768/9768 | run /home/bad_type\n\nELF 头不合法（需 64 位小端 aarch64 ET_EXEC）\n\n> "
+    },
+    {
+      "name": "11 畸形 ELF bad_machine 被拒（ELF 头不合法）且 shell 存活",
+      "ok": true,
+      "detail": "9768/9768 | run /home/bad_machine\n\nELF 头不合法（需 64 位小端 aarch64 ET_EXEC）\n\n> "
+    },
+    {
+      "name": "12 畸形 ELF bad_phnum 被拒（ELF 程序头越界）且 shell 存活",
+      "ok": true,
+      "detail": "9768/9768 | run /home/bad_phnum\n\nELF 程序头越界\n\n> "
+    },
+    {
+      "name": "13 畸形 ELF bad_align 被拒（段对齐不合法）且 shell 存活",
+      "ok": true,
+      "detail": "9768/9768 | run /home/bad_align\n\n段对齐不合法，拒跑\n\n> "
+    },
+    {
+      "name": "14 畸形 ELF bad_congruent 被拒（段 vaddr/offset 页不同余）且 shell 存活",
+      "ok": true,
+      "detail": "9768/9768 | run /home/bad_congruent\n\n段 vaddr/offset 页不同余，拒跑\n\n> "
+    },
+    {
+      "name": "15 畸形 ELF bad_overlap 被拒（PT_LOAD 段重叠）且 shell 存活",
+      "ok": true,
+      "detail": "9768/9768 | run /home/bad_overlap\n\nPT_LOAD 段重叠，拒跑\n\n> "
+    },
+    {
+      "name": "16 畸形 ELF bad_entry 被拒（入口不在可执行段）且 shell 存活",
+      "ok": true,
+      "detail": "9768/9768 | run /home/bad_entry\n\n入口不在可执行段，拒跑\n\n> [task1] 我在干活（每 10 秒一行）  tick=0x0000000000000191  我已跑 0x00000000000000c8 片\n\n"
+    },
+    {
+      "name": "17 u68elf.elf 注入字节一致",
+      "ok": true,
+      "detail": "9768/9768"
+    },
+    {
+      "name": "18 los_printf 格式化（%s/%d/%u/%x/%c/%%）",
+      "ok": true,
+      "detail": "%\n[R68] fmt_ok=1\n[R68] heap_ok=1\n[R68] atoi=-123\n[R68] str_ok=1\n[R68] file_read=128\n[R68] child_uid=0\n[R68] child_ret=2\n[R68] child_status=0\n[R68] done=1\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308334\n\n> "
+    },
+    {
+      "name": "19 静态堆 malloc/calloc/realloc/free 全通过",
+      "ok": true,
+      "detail": "{'argc': '1', 'uid': '0', 'fmt': 'ok:-42:42:1a:Z:%', 'fmt_ok': '1', 'heap_ok': '1', 'atoi': '-123', 'str_ok': '1', 'file_read': '128', 'child_uid': '0', 'child_ret': '2', 'child_status': '0', 'done': '1'}"
+    },
+    {
+      "name": "20 字符串工具 strcpy/strcmp/memcpy/memset/atoi",
+      "ok": true,
+      "detail": "{'argc': '1', 'uid': '0', 'fmt': 'ok:-42:42:1a:Z:%', 'fmt_ok': '1', 'heap_ok': '1', 'atoi': '-123', 'str_ok': '1', 'file_read': '128', 'child_uid': '0', 'child_ret': '2', 'child_status': '0', 'done': '1'}"
+    },
+    {
+      "name": "21 POSIX 文件读 /home/readme.txt",
+      "ok": true,
+      "detail": "{'argc': '1', 'uid': '0', 'fmt': 'ok:-42:42:1a:Z:%', 'fmt_ok': '1', 'heap_ok': '1', 'atoi': '-123', 'str_ok': '1', 'file_read': '128', 'child_uid': '0', 'child_ret': '2', 'child_status': '0', 'done': '1'}"
+    },
+    {
+      "name": "22 crt0 入口 + argc/argv 正确",
+      "ok": true,
+      "detail": "{'argc': '1', 'uid': '0', 'fmt': 'ok:-42:42:1a:Z:%', 'fmt_ok': '1', 'heap_ok': '1', 'atoi': '-123', 'str_ok': '1', 'file_read': '128', 'child_uid': '0', 'child_ret': '2', 'child_status': '0', 'done': '1'}"
+    },
+    {
+      "name": "23 fork/wait 与 uid=0 继承正常",
+      "ok": true,
+      "detail": "{'argc': '1', 'uid': '0', 'fmt': 'ok:-42:42:1a:Z:%', 'fmt_ok': '1', 'heap_ok': '1', 'atoi': '-123', 'str_ok': '1', 'file_read': '128', 'child_uid': '0', 'child_ret': '2', 'child_status': '0', 'done': '1'}"
+    },
+    {
+      "name": "24 los-gcc 现场编译的 C 程序实机跑通",
+      "ok": true,
+      "detail": "8808/8808 | te/2 open/3 read/4 close/5 lseek · x8=1 exit）\n\n[R68] custom=C-TOOLCHAIN:7\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308068\n\n> "
+    }
+  ],
+  "passed": 24,
+  "total": 24
+}

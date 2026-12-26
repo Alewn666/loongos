@@ -20,8 +20,9 @@ import time
 import glob
 import subprocess
 
-ROOT = "/workspace/安卓/loongos/本体"
+ROOT = os.path.dirname(os.path.abspath(__file__))
 KERNEL = os.environ.get("KERNEL", os.path.join(ROOT, "kernel.elf"))
+BOOT = os.environ.get("BOOT", "")          # 64.0-pw：classic / macdesktop / 空=默认
 WINDOW = float(os.environ.get("WINDOW", "8"))
 SETTLE = float(os.environ.get("SETTLE", "2"))       # 就绪后再静置，避开首帧全屏绘制
 TAG = os.environ.get("TAG", "cur")
@@ -47,7 +48,10 @@ def wait_ready(timeout=25):
     end = time.time() + timeout
     while time.time() < end:
         try:
-            if "图形桌面已就绪" in open(LOG, "rb").read().decode("utf8", "replace"):
+            txt = open(LOG, "rb").read().decode("utf8", "replace")
+            # 64.0-pw：默认开机是 macOS 风格桌面，经典桌面用「图形桌面已就绪」；
+            # 两种文案都认，避免升级默认桌面后本基线脚本误报 FAIL。
+            if "图形桌面已就绪" in txt or "macOS 风格桌面已就绪" in txt:
                 return True
         except OSError:
             pass
@@ -69,11 +73,12 @@ def main():
         "-cpu", "cortex-a57", "-m", "256", "-smp", "1",
         "-kernel", KERNEL, "-display", "none", "-serial", "file:" + LOG,
         "-device", "ramfb", "-device", "qemu-xhci,id=xhci",
-        "-fw_cfg", "name=opt/loongos.boot,string=classic",
         "-device", "usb-tablet,bus=xhci.0,port=1",
         "-device", "usb-mouse,bus=xhci.0,port=2",
         "-device", "usb-kbd,bus=xhci.0,port=3",
     ]
+    if BOOT:
+        cmd += ["-fw_cfg", "name=opt/loongos.boot,string=" + BOOT]
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     HZ = os.sysconf("SC_CLK_TCK") or 100
     try:

@@ -1,0 +1,123 @@
+{
+  "title": "LoongOS 第六十六轮 66.0-mp 8 进程与多层 fork 判据报告",
+  "kernel_md5": "be9c3117d90122f8c70d29852192c04d",
+  "elf_mp_md5": "123419157a426ca883c274e07f536865",
+  "elf_p8_md5": "9f27a92c84ef4bf5c3dd23c287531b58",
+  "generated": "2026-12-25 18:44:18",
+  "u66mp": {
+    "root_pid": "1",
+    "child_pid": "2",
+    "child_round": "2",
+    "grand_pid": "3",
+    "grand_round": "2",
+    "grand_ret": "3",
+    "grand_status": "22",
+    "child_ret": "2",
+    "child_status": "12",
+    "final_live": "0",
+    "rounds": "3"
+  },
+  "u66preempt8": {
+    "preempt_ret": "0",
+    "forks_ok": "7",
+    "live": "8",
+    "max_pid": "8",
+    "ctx": "8",
+    "expires": "8",
+    "yields": "0"
+  },
+  "checks": [
+    {
+      "name": "1 内核横幅 + shell 就绪",
+      "ok": true,
+      "detail": "未见横幅"
+    },
+    {
+      "name": "老程序 u55test.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "11296/11296 | IL=0\n[R55] ==== u55test done ====\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308e28\n\n> "
+    },
+    {
+      "name": "老程序 u57proc.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "9576/9576 | 7] pass=5\n[R57] fail=0\n[R57] done\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403081e0\n\n> "
+    },
+    {
+      "name": "老程序 u63preempt.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "7000/7000 | after=1\n[R63] pass=8\n[R63] fail=0\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403082d8\n\n> "
+    },
+    {
+      "name": "老程序 u64tick.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "6744/6744 | =2\n[R64] expires=2\n[R64] yields=0\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308204\n\n> "
+    },
+    {
+      "name": "u66mp.elf 注入字节一致",
+      "ok": true,
+      "detail": "6536/6536"
+    },
+    {
+      "name": "u66mp 体面退出（无 EL0 fault）",
+      "ok": true,
+      "detail": "[R66] child_ret=2\n[R66] child_status=12\n[R66] final_live=0\n[R66] rounds=3\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x000000004030823c\n\n> "
+    },
+    {
+      "name": "3 轮父→子→孙三级链都实际执行",
+      "ok": true,
+      "detail": "child=[2, 2, 2] grand=[3, 3, 3]"
+    },
+    {
+      "name": "孙退出码逐级精确写回（20/21/22）",
+      "ok": true,
+      "detail": "[20, 21, 22]"
+    },
+    {
+      "name": "子退出码逐级精确写回（10/11/12）",
+      "ok": true,
+      "detail": "[10, 11, 12]"
+    },
+    {
+      "name": "多层 fork 后调度视图零残留",
+      "ok": true,
+      "detail": "final_live=0"
+    },
+    {
+      "name": "多层 fork 后堆账健康（audit=0 fail=0 badfree=0）",
+      "ok": true,
+      "detail": "0000000042000000 bytes=8388608 page=4096B\n\n[mm ] pages  = 2048 free=2043 used=5\n\n[mm ] objs   = live=2 used_bytes=6664 peak_bytes=2112008\n\n[mm ] counts = alloc=2316 free=2314 fail=0 badfree=0\n\n[mm ] audit  = 0  (0=健康)\n\n[mm ] BSS 余量=315392 B（堆不占 BSS，余量不受影响）\n\n> "
+    },
+    {
+      "name": "u66preempt8.elf 注入字节一致",
+      "ok": true,
+      "detail": "6584/6584"
+    },
+    {
+      "name": "u66preempt8 体面退出（无 EL0 fault）",
+      "ok": true,
+      "detail": "1\n[R66] live=8\n[R66] max_pid=8\n[R66] ctx=8\n[R66] expires=8\n[R66] yields=0\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308224\n\n> "
+    },
+    {
+      "name": "7 个子进程全部 fork 成功、无 fork_fail",
+      "ok": true,
+      "detail": "forks_ok=7"
+    },
+    {
+      "name": "8 个调度实体全部实际轮转打印（pid 1..8）",
+      "ok": true,
+      "detail": "alive=[1, 2, 3, 4, 5, 6, 7, 8] live=8 max_pid=8"
+    },
+    {
+      "name": "纯定时器真抢占（ctx>=8 expires>=8 yields==0）",
+      "ok": true,
+      "detail": "ctx=8 expires=8 yields=0"
+    },
+    {
+      "name": "8 进程并发后堆账健康（audit=0 fail=0 badfree=0）",
+      "ok": true,
+      "detail": "0000000042000000 bytes=8388608 page=4096B\n\n[mm ] pages  = 2048 free=2043 used=5\n\n[mm ] objs   = live=2 used_bytes=6664 peak_bytes=7375368\n\n[mm ] counts = alloc=4115 free=4113 fail=0 badfree=0\n\n[mm ] audit  = 0  (0=健康)\n\n[mm ] BSS 余量=315392 B（堆不占 BSS，余量不受影响）\n\n> "
+    }
+  ],
+  "passed": 18,
+  "total": 18
+}

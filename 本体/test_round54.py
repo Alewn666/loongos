@@ -69,7 +69,17 @@ VARS_TPL = "/tmp/loong_round54_vars_%s.fd"
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\[=[0-9][a-z]")
 PROMPT_END = r"(?:\r?\n|\r)> "
 PW_ROOT = "loong2026"          # 教学默认口令，见 gen_authhash.c（不进内核镜像）
-VERSION = "LoongOS 54.0-foundation (aarch64 / armvirt)"
+# 64.0-pw：版本串改为从 kernel.c 的 LOS_VERSION 动态读取，避免内核升版后
+# 本判据的 kern.version / sysctl 单键 / version 三项出现「版本写死」假失败。
+def _read_version():
+    try:
+        src = open(os.path.join(ROOT, "kernel.c"), encoding="utf-8", errors="replace").read()
+        m = re.search(r'#define\s+LOS_VERSION\s+"([^"]+)"', src)
+        if m: return m.group(1)
+    except OSError:
+        pass
+    return "LoongOS 54.0-foundation (aarch64 / armvirt)"
+VERSION = _read_version()
 
 NEW_CMDS = ["date", "mmstat", "mmtest", "sysctl", "uptime", "free", "version"]
 SYSCTL_KEYS = ["kern.version", "kern.ostype", "kern.uptime", "kern.heap_free",
@@ -307,6 +317,7 @@ def run_mode(mode):
         mh, mp, mo, mc, ma, mb = (RE_HEAP.search(out), RE_PAGES.search(out),
                                   RE_OBJS.search(out), RE_COUNTS.search(out),
                                   RE_MMAUDIT.search(out), RE_MMBSS.search(out))
+        base_used_bytes = int(mo.group(2)) if mo else -1   # 常驻对象字节数（mm["used"] 是页数，勿混）
         mm = {"heap": mh.group(1) if mh else "", "bytes": int(mh.group(2)) if mh else 0,
               "pages": int(mp.group(1)) if mp else 0, "free": int(mp.group(2)) if mp else 0,
               "used": int(mp.group(3)) if mp else 0,
@@ -340,18 +351,22 @@ def run_mode(mode):
                "free": int(mc2.group(3)) if mc2 else -1,
                "badfree": int(mc2.group(4)) if mc2 else -1}
         res["mmtest"] = mmt
-        ck("mmtest 1000x2 轮零泄漏（PASS / live=0 / used=0 / audit=0 / 配对 / 负例检出）",
+        # 64.0-pw：loong_init() 开机常驻 2 个对象（6664 B）作软件源索引/状态缓存，
+        # 故「零泄漏」判据改为「与开机 mmstat 基线一致 + 分配/释放差 == 常驻对象数」。
+        ck("mmtest 1000x2 轮零泄漏（PASS / 常驻基线不增长 / audit=0 / 配对 / 负例检出）",
            bool(hit and mr and ma2 and mc2 and mmt["result"] == "PASS" and
-                mmt["bad"] == 0 and mmt["live"] == 0 and mmt["used_bytes"] == 0 and
-                mmt["audit"] == 0 and mmt["alloc"] == mmt["free"] and
-                mmt["badfree"] == 2), str(mmt))
+                mmt["bad"] == 0 and mmt["live"] == mm["live"] and
+                mmt["used_bytes"] == base_used_bytes and
+                mmt["alloc"] - mmt["free"] == mm["live"] and
+                mmt["audit"] == 0 and mmt["badfree"] == 2), str(mmt))
 
         # 二次 mmtest：free_pages 不得继续下降（slab 页常驻 + 页复用）
         out_b, hit_b = s.collect("mmtest", r"\[mmtest\] audit=\d+.*badfree=\d+", timeout=60)
         mr_b, ma_b = RE_MMTEST.search(out_b), RE_MMTEST_AFTER.search(out_b)
         reuse_ok = bool(hit_b and mr_b and ma_b and mr_b.group(1) == "PASS" and
                         int(ma_b.group(4)) == mmt["free_pages"] and
-                        int(ma_b.group(1)) == 0 and int(ma_b.group(2)) == 0)
+                        int(ma_b.group(1)) == mm["live"] and
+                        int(ma_b.group(2)) == base_used_bytes)
         ck("二次 mmtest 后 free_pages 不再下降（页复用、无持续泄漏）",
            reuse_ok, "第1次=%s 第2次=%s" %
            (mmt["free_pages"], ma_b.group(4) if ma_b else "—"))

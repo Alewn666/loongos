@@ -65,8 +65,15 @@ def main():
 
         print("== run /bin/hello：正常用户程序 ==")
         send("run /bin/hello\r", 2.0)
-        # 入口前缀随 build.sh 的 -Ttext 走（USER_BASE 上挪 0x401D0000 后为 0x401d1030）
-        check("装载日志带 entry", "[run] 装载 /bin/hello entry=0x00000000402")  # USER_BASE 上调后的地址
+        # 入口地址从 hello.elf 现读：USER_BASE / -Ttext 每上调一次，写死前缀就过期一次
+        try:
+            _eh = subprocess.check_output(
+                ["aarch64-linux-gnu-readelf", "-h", os.path.join(HERE, "build", "hello.elf")],
+                text=True)
+            _ent = int(_eh.split("Entry point address:")[1].split()[0], 16)
+        except Exception:
+            _ent = 0x40308030
+        check("装载日志带 entry", "[run] 装载 /bin/hello entry=0x%016x" % _ent)
         check("syscall 输出①", "你好！我是 /bin/hello")
         check("syscall 输出②（用户区地址）", "我住在 0x401C0000 起的用户区")
         check("syscall 输出③", "跟内核说话只能走 syscall")

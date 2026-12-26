@@ -249,6 +249,7 @@ efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
                     UINTN rl = (UINTN)isize;
                     st = f2->Read(f2, &rl, (VOID *)(UINTN)addr);
                     if (!EFI_ERROR(st) && rl == (UINTN)isize) {
+                        clean_dcache((UINT64)addr, (UINT64)addr + isize);
                         g_bi.img_addr = (UINT64)addr;
                         g_bi.img_size = isize;
                         o_line(SystemTable, L"[stub] payload.img bytes", isize, 0, 0);
@@ -274,11 +275,24 @@ efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     }
     entry = eh->e_entry;
 
-    /* 5. 算内核要占的物理范围，检查是否与自己重叠 */
+    /* 5. 算内核要占的物理范围，先严格校验 program header 的边界 */
+    if (eh->e_phentsize < sizeof(Elf64_Phdr) || eh->e_phnum > 1024 ||
+        eh->e_phoff > fsize ||
+        (UINT64)eh->e_phnum * (UINT64)eh->e_phentsize > (UINT64)fsize - eh->e_phoff) {
+        o_reset(); o_str(L"[stub] bad phdr table bounds\r\n"); o_flush(SystemTable);
+        return EFI_LOAD_ERROR;
+    }
     ph = (Elf64_Phdr *)((UINT8 *)buf + eh->e_phoff);
     klo = ~(UINT64)0; khi = 0;
     for (UINT16 i = 0; i < eh->e_phnum; i++) {
         if (ph[i].p_type != PT_LOAD) continue;
+        if (ph[i].p_filesz > ph[i].p_memsz ||
+            ph[i].p_offset > fsize ||
+            ph[i].p_filesz > (UINT64)fsize - ph[i].p_offset ||
+            ph[i].p_paddr > ~(UINT64)0 - ph[i].p_memsz) {
+            o_reset(); o_str(L"[stub] bad PT_LOAD bounds\r\n"); o_flush(SystemTable);
+            return EFI_LOAD_ERROR;
+        }
         if (ph[i].p_paddr < klo) klo = ph[i].p_paddr;
         if (ph[i].p_paddr + ph[i].p_memsz > khi) khi = ph[i].p_paddr + ph[i].p_memsz;
     }
@@ -318,6 +332,10 @@ efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     if (EFI_ERROR(st)) return st;
     st = gBS->GetMemoryMap(&map_size, mapbuf, &map_key, &desc_size, &desc_ver);
     if (EFI_ERROR(st)) return st;
+    if (desc_size < sizeof(EFI_MEMORY_DESCRIPTOR)) {
+        o_reset(); o_str(L"[stub] bad memory-map descriptor size\r\n"); o_flush(SystemTable);
+        return EFI_LOAD_ERROR;
+    }
 
     /* 诊断：内核装载地址是否落在一段 RAM 里 */
     {

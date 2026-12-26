@@ -44,8 +44,8 @@ static volatile u32 *ecam(int bus, int dev, int fn, int reg)
     return (volatile u32 *)(PCI_ECAM_BASE + ((u64)bus << 20) + ((u64)dev << 15)
                             + ((u64)fn << 12) + (reg & 0xffc));
 }
-static u32 cfg_rd(int b, int d, int f, int r) { return *ecam(b, d, f, r); }
-static void cfg_wr(int b, int d, int f, int r, u32 v) { *ecam(b, d, f, r) = v; dsb(); }
+static u32 cfg_rd(int b, int d, int f, int r) { return rd32((u64)(unsigned long)ecam(b, d, f, r)); }
+static void cfg_wr(int b, int d, int f, int r, u32 v) { wr32((u64)(unsigned long)ecam(b, d, f, r), v); dsb(); }
 
 /* 探测某 BAR 大小（写全 1 读回，mask 取反 +1）；返回字节数（0=未用）。
    注意：探测会临时改写当前地址，函数内立即还原，不影响已分配资源。 */
@@ -77,9 +77,22 @@ static void assign_endpoint(int b, int d, int f, u32 *lo, u32 *hi)
         int assigned = 0;
         for (int i = 0; i < 6; i++)
             if ((cfg_rd(b, d, f, PCI_BAR0 + i * 4) & ~0xfu) != 0u) { assigned = 1; break; }
-        if (assigned) {                       /* 已分配：只开 MSE+BME，改写 BAR */
+        if (assigned) {                       /* 已分配：只开 MSE+BME，不改写 BAR */
             u32 cmd = cfg_rd(b, d, f, PCI_CMD);
             cfg_wr(b, d, f, PCI_CMD, cmd | PCI_CMD_MSE | PCI_CMD_BME);
+            /* 必须把已有 BAR 区间写回出参；否则调用方读到栈垃圾，
+               桥窗口会被算错（Clang 已报 garbage value）。 */
+            u32 alo = 0xFFFFFFFFu, ahi = 0;
+            for (int i = 0; i < 6; i++) {
+                u32 sz = bar_size(b, d, f, i);
+                if (!sz) continue;
+                u32 addr = cfg_rd(b, d, f, PCI_BAR0 + i * 4) & 0xfffffff0u;
+                if (addr && addr < alo) alo = addr;
+                if (addr && addr + sz > ahi) ahi = addr + sz;
+                if ((cfg_rd(b, d, f, PCI_BAR0 + i * 4) & 0x6u) == 0x4u && i < 5) i++;
+            }
+            if (lo) *lo = alo;
+            if (hi) *hi = ahi;
             return;
         }
     }
@@ -105,7 +118,7 @@ static void assign_endpoint(int b, int d, int f, u32 *lo, u32 *hi)
 static void enum_bus(int bus, u32 *lo, u32 *hi)
 {
     u32 local_lo = 0xFFFFFFFFu, local_hi = 0;
-    u32 dev_mmio_lo, dev_mmio_hi;
+    u32 dev_mmio_lo = 0xFFFFFFFFu, dev_mmio_hi = 0;
     for (int d = 0; d < 32; d++) {
         u32 v = cfg_rd(bus, d, 0, PCI_VENDOR);
         if ((v & 0xffff) == 0xffff) continue;
@@ -126,16 +139,16 @@ static void enum_bus(int bus, u32 *lo, u32 *hi)
                 if (dev_mmio_lo < dev_mmio_hi) {
                     /* 对齐到 1MB 给桥内存窗口，并把游标推过这段 */
                     u32 win_end = align_up(dev_mmio_hi, 0x100000u);
-                    /* 32 位内存窗口 base/limit（bits[31:20] 进寄存器，bit0=1 标 32 位空间） */
+                    /* 32 位内存窗口 base/limit 位于同一 dword（0x20 低 16 位 base，高 16 位 limit）；
+                       必须一次组合写入，分别写 0x20/0x22 会因 ECAM 4B 对齐落回同一格而互相覆盖。 */
                     u32 base  = (dev_mmio_lo >> 16) & 0xFFF0u;
                     u32 limit = ((dev_mmio_hi - 1) >> 16) & 0xFFF0u;
-                    cfg_wr(bus, d, f, 0x20, base | 0x1u);     /* memory base（低 16 位） */
-                    cfg_wr(bus, d, f, 0x22, limit | 0x1u);    /* memory limit */
-                    cfg_wr(bus, d, f, 0x24, 0);               /* memory base 高 32 位 = 0 */
-                    cfg_wr(bus, d, f, 0x26, 0);               /* memory limit 高 32 位 = 0 */
+                    cfg_wr(bus, d, f, 0x20, base | (limit << 16));
+                    cfg_wr(bus, d, f, 0x24, 0);               /* prefetchable base 高 32 位 = 0 */
+                    cfg_wr(bus, d, f, 0x26, 0);               /* prefetchable limit 高 32 位 = 0 */
                     if (dev_mmio_lo < local_lo) local_lo = dev_mmio_lo;
                     if (win_end > local_hi) local_hi = win_end;
-                    g_mmio = win_end;
+                    if (win_end > g_mmio) g_mmio = win_end;
                 }
             } else {
                 assign_endpoint(bus, d, f, &dev_mmio_lo, &dev_mmio_hi);

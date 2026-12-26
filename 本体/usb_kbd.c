@@ -248,6 +248,53 @@ static void pci_cfg_write32(int bus, int dev, int fn, int reg, u32 val)
     wr32(ecam_ptr(bus, dev, fn, reg), val);   /* wr32 内含 barrier() */
 }
 
+/* 根端口/PCI 桥的 32 位内存窗口是否覆盖 BAR；不覆盖就扩窗。
+ * 飞牛 VM 的 UEFI 会把 xHCI BAR 放到 0x10e00000，但 root port 窗口只到
+ * 0x10dfffff —— guest 一读 BAR 就吃 external abort（ESR 0x96000010，
+ * FAR=0x10e00000），表现为 USB 键鼠全不枚举。这里在驱动读 BAR 之前
+ * 找到 secondary bus 等于 xHCI bus 的桥，把 memory base/limit 覆盖到 BAR。
+ * 只扫 bus 0（xHCI 在 root port 后面；多级桥仍走原枚举，不乱碰不存在的 bus）。
+ */
+static int pci_cover_bar_window(int target_bus, u64 bar, u32 size)
+{
+    if ((bar >> 32) || bar + size > 0x3f000000ULL)
+        return -1;
+    for (int d = 0; d < 32; d++) {
+        for (int f = 0; f < 8; f++) {
+            int vid = pci_cfg_read32(0, d, f, PCI_VENDOR_ID);
+            if (vid == 0xffff || vid == 0)
+                continue;
+            int cls = pci_cfg_read32(0, d, f, PCI_CLASS);
+            if ((((u32)cls >> 16) & 0xffff) != 0x0604)
+                continue;
+            int sec = (pci_cfg_read32(0, d, f, 0x18) >> 8) & 0xff;
+            if (sec != target_bus)
+                continue;
+            u32 w = pci_cfg_read32(0, d, f, 0x20);
+            u64 base  = ((u64)((w & 0xffff) & 0xfff0)) << 16;
+            u64 limit = ((u64)(((w >> 16) & 0xffff) & 0xfff0)) << 16;
+            if (!base && !limit)
+                limit = 0xfffff;
+            else
+                limit |= 0xfffff;
+            u64 end = bar + size - 1;
+            if (bar < base)  base  = bar & ~0xfffffULL;
+            if (end > limit) limit = end | 0xfffffULL;
+            if (base >= limit)
+                return -1;
+            u32 nw = (((u32)(base >> 16)) & 0xfff0) | 0x1u;
+            nw |= ((((u32)(limit >> 16)) & 0xfff0) | 0x1u) << 16;
+            pci_cfg_write32(0, d, f, 0x20, nw);
+            u32 cmd = pci_cfg_read32(0, d, f, PCI_COMMAND);
+            pci_cfg_write32(0, d, f, PCI_COMMAND, cmd | PCI_CMD_MSE | PCI_CMD_BME);
+            put("[usb ] 根端口扩窗: bus="); putdec(target_bus);
+            put(" bar="); puthex(bar); put(" base="); puthex(base); put(" limit="); puthex(limit); put("\n");
+            return 0;
+        }
+    }
+    return -1;
+}
+
 /* 找一个 xHCI 控制器；返回 bus/dev/fn，失败返回 -1
  *
  * ⚠️ 必须从根总线 0 出发、沿 PCI 桥（含 PCIe root port）递归扫：
@@ -350,7 +397,7 @@ static u64 pci_setup_bar0(int bus, int dev, int fn)
 static void cmd_doorbell(void)
 {
     barrier();
-    xhci_db[0] = 0;   /* doorbell 0 = 命令环 */
+    wr32(xhci_db, 0);   /* doorbell 0 = 命令环 */
     barrier();
 }
 
@@ -376,6 +423,7 @@ static int cmd_submit(u64 param, u32 status, u32 control)
 }
 
 /* ---------- 事件环 ---------- */
+static u32 evt_last_status;          /* 最近一个事件的 status dword（residual 在低 24 位） */
 static int evt_poll_one(u32 *type_out, u32 *ccode_out, u32 *slot_out, u32 *ep_out, u64 *param_out)
 {
     struct trb *t = &evt_ring[evt_deq];
@@ -386,6 +434,7 @@ static int evt_poll_one(u32 *type_out, u32 *ccode_out, u32 *slot_out, u32 *ep_ou
     barrier();
     if (type_out)   *type_out = (ctl >> TRB_TYPE_SH) & TRB_TYPE_M;
     if (ccode_out)  *ccode_out = (t->status >> 24) & 0xff;
+    evt_last_status = t->status;
     if (slot_out)   *slot_out = (ctl >> TRB_SLOTID_SH) & 0xff;
     if (ep_out)     *ep_out = (ctl >> TRB_EPID_SH) & 0x1f;
     if (param_out)  *param_out = t->param;
@@ -422,17 +471,21 @@ static int evt_wait_cmd(u32 *ccode_out, u32 *slot_out)
     return 0;
 }
 
-/* 等传输事件（EP0 / 键盘） */
-static int evt_wait_transfer(int epid, u32 *ccode_out, u32 *len_out)
+/* 等传输事件（EP0 / 键盘）；slot_wanted 必须匹配，避免多设备时吞错完成事件。 */
+static int evt_wait_transfer(int epid, u32 slot_wanted, u32 xfer_len,
+                             u32 *ccode_out, u32 *len_out)
 {
     u64 deadline = cntpct() + cntfrq() * 5;
     while (cntpct() < deadline) {
         u32 type, cc, slot, ep;
         u64 param;
         if (evt_poll_one(&type, &cc, &slot, &ep, &param)) {
-            if (type == ER_TRANSFER && (int)ep == epid) {
+            if (type == ER_TRANSFER && (int)ep == epid && slot == slot_wanted) {
                 if (ccode_out) *ccode_out = cc;
-                if (len_out)   *len_out = param & 0xffffff;   /* 事件长度不一定可靠 */
+                if (len_out) {
+                    u32 residual = evt_last_status & 0xffffff;
+                    *len_out = (xfer_len >= residual) ? xfer_len - residual : 0;
+                }
                 return 1;
             }
             if (type == ER_PORT_STATUS) {
@@ -470,7 +523,7 @@ static int ep0_submit_trb(u32 type, u64 param, u32 status, u32 control_extra)
 static void ep_doorbell(int dci)
 {
     barrier();
-    xhci_db[G_dev[G_cur].slot] = (u32)dci;   /* doorbell[slot] = 端点 DCI */
+    wr32(xhci_db + G_dev[G_cur].slot, (u32)dci);   /* doorbell[slot] = 端点 DCI */
     barrier();
 }
 
@@ -503,7 +556,7 @@ static int ctrl_xfer(u8 bmRequestType, u8 bRequest, u16 wValue, u16 wIndex,
     ep_doorbell(1);   /* EP0 = DCI 1 */
 
     u32 cc = 0;
-    if (!evt_wait_transfer(1, &cc, 0)) {
+    if (!evt_wait_transfer(1, (u32)G_dev[G_cur].slot, wLength, &cc, 0)) {
         put("[xhci] ctrl 超时\n");
         return -1;
     }
@@ -569,8 +622,8 @@ static int parse_config(u8 *buf, int total, int *ep_num, u16 *maxpkt,
     while (off + 2 <= total) {
         u8 len = buf[off];
         u8 type = buf[off + 1];
-        if (!len)
-            break;
+        if (len < 2 || off + len > total)
+            break;                       /* 畸形描述符：不能读越过 total 的字节 */
         if (type == USB_DT_IFACE && len >= 9) {
             struct usb_iface_desc *d = (struct usb_iface_desc *)(buf + off);
             cur_iface = d->bInterfaceNumber;
@@ -588,6 +641,7 @@ static int parse_config(u8 *buf, int total, int *ep_num, u16 *maxpkt,
                    cur_iface == hid_iface && hid_iface >= 0) {
             struct usb_ep_desc *e = (struct usb_ep_desc *)(buf + off);
             u16 mps = e->wMaxPacketSize & 0x7ff;
+            if (mps > 8) mps = 8;       /* hid_buf 只有 8B，不能让 DMA 写越界 */
             if ((e->bmAttributes & 3) == 3 && (e->bEndpointAddress & 0x80)) {
                 /* 平板报告 6B，端点至少要有 6B；键盘/鼠标天然满足 */
                 if (!(want == 3 && mps < 6)) {
@@ -635,25 +689,26 @@ static int port_reset(int port, int *speed_out)
 {
     u64 deadline;
 
+    volatile u32 *portsc = (volatile u32 *)((u8 *)xhci_op + XOP_PORTSC(port));
     /* 等 CCS 出现 */
     deadline = cntpct() + cntfrq() * 3;
     while (cntpct() < deadline) {
-        u32 ps = xhci_op[XOP_PORTSC(port) / 4];
+        u32 ps = rd32(portsc);
         if (ps & PORTSC_CCS)
             break;
     }
-    u32 ps = xhci_op[XOP_PORTSC(port) / 4];
+    u32 ps = rd32(portsc);
     if (!(ps & PORTSC_CCS))
         return -1;
 
     /* PR=1 复位 */
-    xhci_op[XOP_PORTSC(port) / 4] = ps | PORTSC_PR;
+    wr32(portsc, ps | PORTSC_PR);
     barrier();
 
     /* 等 PRC */
     deadline = cntpct() + cntfrq() * 3;
     while (cntpct() < deadline) {
-        ps = xhci_op[XOP_PORTSC(port) / 4];
+        ps = rd32(portsc);
         if (ps & PORTSC_PRC)
             break;
     }
@@ -661,10 +716,10 @@ static int port_reset(int port, int *speed_out)
         return -1;
 
     /* 清 PRC/CSC/PEC（写 1 清） */
-    xhci_op[XOP_PORTSC(port) / 4] = ps | PORTSC_PRC | PORTSC_CSC | PORTSC_PEC;
+    wr32(portsc, ps | PORTSC_PRC | PORTSC_CSC | PORTSC_PEC);
     barrier();
 
-    ps = xhci_op[XOP_PORTSC(port) / 4];
+    ps = rd32(portsc);
     *speed_out = (ps >> PORTSC_SPEED_SH) & PORTSC_SPEED_M;
     if (!(ps & PORTSC_PED))
         return -1;
@@ -745,7 +800,23 @@ static void kbd_report(struct hid_dev *d, const u8 *rep)
             desktop_hotkey_exit();
             continue;
         }
+        /* 62.0-ux：方向键没有 ASCII，转成终端约定的 ESC [ A/B/C/D。
+           串口 shell 与图形终端都按这套序列解析（↑/↓ 翻历史）。 */
+        if (k == 0x52 || k == 0x51 || k == 0x50 || k == 0x4F) {
+            char dir = (k == 0x52) ? 'A' : (k == 0x51) ? 'B' : (k == 0x4F) ? 'C' : 'D';
+            kbd_feed(27); kbd_feed('['); kbd_feed(dir);
+            continue;
+        }
+        /* 70.0-desk2：F12 截图保存 /home/shotN.bmp 并推送统一通知。
+           Ctrl+字母 → 标准控制字符（Ctrl+C=0x03 复制，Ctrl+V=0x16 粘贴，
+           Ctrl+N=0x0E 通知中心），由桌面文本焦点/外壳层消费。 */
+        if (k == 0x45 && !ctrl && !shift) {
+            desktop_hotkey_shot();
+            continue;
+        }
         char c = hid_to_ascii(k, shift);
+        if (c && ctrl && c >= 'a' && c <= 'z')
+            c = (char)(c - 'a' + 1);
         if (c)
             kbd_feed(c);
     }
@@ -780,8 +851,9 @@ static void hid_arm(int idx)
 {
     struct hid_dev *d = &G_dev[idx];
     struct trb *t = &hid_ring[idx][d->enq];
+    for (int i = 0; i < 8; i++) hid_buf[idx][i] = 0;   /* 短包不留上一轮陈旧字节 */
     t->param = (u64)hid_buf[idx];
-    t->status = d->maxpkt;           /* 请求设备声明的最大包长 */
+    t->status = d->maxpkt;           /* 请求设备声明的最大包长（parse_config 已夹到 8） */
     t->control = (TR_NORMAL << TRB_TYPE_SH) | TRB_IOC |
                  (d->cycle ? TRB_C : 0);
     d->enq++;
@@ -803,6 +875,7 @@ static void hid_arm(int idx)
    没有指针事件时 QEMU 的 HID 设备回 NAK，xHCI 不会产生事件，不占 CPU。 */
 void usb_kbd_poll(void)
 {
+    virtio_input_poll();
     for (;;) {
         u32 type, cc, slot, ep;
         u64 param;
@@ -843,12 +916,13 @@ int usb_kbd_init(void)
         put("[usb ] BAR0 分配失败\n");
         return -1;
     }
+    pci_cover_bar_window(bus, bar, 0x4000);
     pci_cfg_write32(bus, dev, fn, PCI_COMMAND, PCI_CMD_MSE | PCI_CMD_BME);
     put("[usb ] BAR0="); puthex(bar); put("\n");
 
     /* 3. 寄存器基址 */
     xhci_cap = (volatile u32 *)bar;
-    u8 caplen = (u8)(xhci_cap[XCAP_CAPLENGTH / 4] & 0xff);
+    u8 caplen = (u8)(rd32((volatile u32 *)((u8 *)xhci_cap + XCAP_CAPLENGTH)) & 0xff);
     cap_len = caplen;
     xhci_op = (volatile u32 *)((u8 *)xhci_cap + caplen);
     u32 rtsoff = (rd32((volatile u32 *)((u8 *)xhci_cap + XCAP_RTSOFF)) >> 0) & 0xffffffe0UL;

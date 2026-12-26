@@ -115,8 +115,10 @@ static void arp_record(u32 ip, const u8 mac[6])
         if (g_arp[i].valid && g_arp[i].ip == ip) { mem_cpy(g_arp[i].mac, mac, 6); return; }
     for (int i = 0; i < ARP_N; i++)
         if (!g_arp[i].valid) { g_arp[i].valid = 1; g_arp[i].ip = ip; mem_cpy(g_arp[i].mac, mac, 6); return; }
-    /* 满了就覆盖 0 号（无 LRU，教学够用） */
-    g_arp[0].valid = 1; g_arp[0].ip = ip; mem_cpy(g_arp[0].mac, mac, 6);
+    /* 满了按轮转覆盖（近似 LRU），不再永远挤掉 0 号 */
+    static int rr;
+    int at = rr++ & (ARP_N - 1);
+    g_arp[at].valid = 1; g_arp[at].ip = ip; mem_cpy(g_arp[at].mac, mac, 6);
 }
 
 /* ---------------- 帧发送 ---------------- */
@@ -124,15 +126,16 @@ static u8 g_txframe[14 + 1500];
 
 static int eth_send2(const u8 dst[6], u16 type, const u8 *payload, int plen)
 {
-    if (plen > 1500) return -1;
+    if (plen < 0 || plen > 1500) return -1;
     mem_cpy(g_txframe, dst, 6);
     mem_cpy(g_txframe + 6, g_mac, 6);
     put16(g_txframe + 12, type);
     mem_cpy(g_txframe + 14, payload, (u32)plen);
     int total = 14 + plen;
     if (total < 60) { for (int i = total; i < 60; i++) g_txframe[i] = 0; total = 60; }  /* 以太网最小帧填充 */
-    st_tx++;
-    return nic_active_send(g_txframe, total);
+    int r = nic_active_send(g_txframe, total);
+    if (r == 0) st_tx++;                         /* 发送成功才计 TX 统计 */
+    return r;
 }
 
 /* 发 ARP 请求：who has <ip> */
@@ -210,7 +213,10 @@ static int ip_send(u32 dst_ip, u8 proto, const u8 *payload, int plen, const u8 *
 /* UDP 发送（DHCP 用：src_ip/dst_ip 可为广播） */
 static int udp_send(u32 src_ip, u32 dst_ip, u16 sport, u16 dport, const u8 *payload, int plen)
 {
-    u8 udp[20 + 1480];
+    /* 以太网 MTU 1500：IP 头 20 + UDP 头 8，载荷上限 1472 */
+    if (plen < 0 || plen > 1472) return -1;
+    if (!payload && plen) return -1;
+    u8 udp[8 + 1472];
     put16(udp + 0, sport); put16(udp + 2, dport);
     put16(udp + 4, (u16)(8 + plen));
     udp[6] = udp[7] = 0;
@@ -223,7 +229,7 @@ static int udp_send(u32 src_ip, u32 dst_ip, u16 sport, u16 dport, const u8 *payl
 
     if (src_ip == 0 || dst_ip == 0xffffffffu) {
         /* 广播：直接拼以太网层（不走 ip_send 的 ARP） */
-        u8 pkt[20 + 1480];
+        u8 pkt[20 + 8 + 1472];
         pkt[0] = 0x45; pkt[1] = 0;
         put16(pkt + 2, (u16)(20 + ulen));
         put16(pkt + 4, 0); put16(pkt + 6, 0);

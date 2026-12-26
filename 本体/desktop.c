@@ -27,6 +27,9 @@
 #include "desktop.h"
 #include "gfxterm.h"
 #include "path.h"      /* 纯函数路径层：修 H1，所有拼接带 cap，见 path.h 注释 */
+#include "deskbridge.h" /* 69.0-desk：双桌面应用互通桥（编号 + 对端宿主接口） */
+#include "macwm.h"      /* MA_*：经典桌面宿主里托管的 macOS 应用编号 */
+#include "deskextra.h"  /* 70.0-desk2：共享剪贴板 / 统一通知中心 / 窗口吸附 */
 /* P4 桌面拓展：日历 App 读 PL031 墙钟。先立守卫，避免 rtc.h 的 typedef 与本文件重复定义。 */
 #define LOONGOS_RTC_TYPES
 #include "rtc.h"
@@ -120,6 +123,11 @@ static int G_resize = -1;               /* 正在缩放的窗口索引 */
 static int G_rz_w0, G_rz_h0;            /* 按下时的窗口宽高 */
 static int G_rz_mx0, G_rz_my0;          /* 按下时的鼠标坐标 */
 static int G_menu_on;
+/* 70.0-desk2：窗口吸附（拖到左右边缘中部停顿 → 半屏；再拖回中间 → 还原） */
+static struct gfx_rect G_snap_prev[NWIN];
+static int G_snap_side[NWIN];           /* 0=未吸附 1=左半 -1=右半 */
+static int G_snap_edge, G_snap_armed;
+static u64 G_snap_edge_t0;
 static int G_cal_on;                    /* 鼠标校准覆盖层是否显示 */
 static int G_cal_done;                  /* 已算出偏移，等待用户点一下返回 */
 static char G_cal_msg[64];              /* 校准结果（ASCII，字库必定有） */
@@ -149,19 +157,8 @@ struct gapp {
     void (*key)(char c, int win);
     void (*scroll)(int dy, int win);
 };
-/* App 编号（同时是 G_apps 下标）
- * ⚠️ 第四十五轮 A_INSTALL 追加在末尾：不打乱既有 App 编号，避免窗口状态 /
- *    行为基线里的窗口 z 序、任务栏顺序跟着变。 */
-enum {
-    A_TERM = 0, A_INFO, A_DEMO, A_HELP,
-    A_CALC, A_MON, A_SET, A_ABOUT, A_FILES, A_EDIT,
-    A_INSTALL,               /* 10：既有编号，判据/行为基线依赖，绝不改动 */
-    /* P4 桌面拓展：新 App 一律追加在末尾，不打乱上面任何编号 */
-    A_CALENDAR,              /* 11 日历：PL031 墙钟月历，可翻月 */
-    A_PAINT,                 /* 12 画板：网格画布，触屏/鼠标涂鸦 */
-    A_SNAKE,                 /* 13 贪吃蛇：WASD / 方向键，自动推进 */
-    NAPP
-};
+/* App 编号（同时是 G_apps 下标）统一在 deskbridge.h 的 enum 中（含 69.0-desk
+ * 追加的 4 个 macOS 托管槽位），两份桌面共用同一份编号，避免两边错位。 */
 static const struct gapp *G_apps[NAPP];
 /* 安装系统 App 状态（仅安装盘可见/可用） */
 static int G_inst_disk;                 /* 当前选中的目标盘号 */
@@ -364,16 +361,28 @@ static int open_app(int app_id)
             if (G_win[i].z < G_win[slot].z) slot = i;
     }
     int big = (app_id == A_TERM);
-    struct gfx_rect r = {
-        40 + (G_open_seq % 6) * 26, TOPBAR_H + 6 + (G_open_seq % 5) * 24,
-        big ? 460 : 380, big ? 340 : 300 };
+    int hostmac = (app_id >= A_MAC_FINDER);
+    struct gfx_rect r;
+    if (hostmac) {
+        /* 69.0-desk：托管的 macOS 应用按它自己的窗口比例开（560x380 居中），
+           内容区布局（Finder 侧栏 / Safari 地址栏 / 备忘录列表）才不挤。 */
+        r = (struct gfx_rect){(gfx_width() - 560) / 2, TOPBAR_H + 24, 560, 380};
+    } else {
+        r = (struct gfx_rect){40 + (G_open_seq % 6) * 26,
+                              TOPBAR_H + 6 + (G_open_seq % 5) * 24,
+                              big ? 460 : 380, big ? 340 : 300};
+    }
     clamp_win(&r);
     G_win[slot].r = r;
     G_win[slot].app_id = app_id;
     G_win[slot].visible = 1;
     G_win[slot].minimized = 0;
     G_win[slot].data = 0;
-    G_maximized[slot] = 0;          /* 复用槽位不继承旧 App 的最大化状态 */
+    G_maximized[slot] = 0;          /* 复用槽位不继承旧 App 的最大化/吸附状态 */
+    G_snap_side[slot] = 0;
+    G_snap_prev[slot] = (struct gfx_rect){0, 0, 0, 0};
+    if (G_drag == slot) G_drag = -1;
+    if (G_resize == slot) G_resize = -1;
     G_win[slot].seq = G_open_seq++;
     G_focus = slot;
     raise_focus_shim();
@@ -431,7 +440,26 @@ static int top_win_at(int x, int y)
 
 /* —— 终端（复用 gfxterm） —— */
 static void term_draw(struct gfx_rect cr, int f, int w){ (void)f;(void)w; gfxterm_draw(cr, f); }
-static void term_key(char c, int w){ (void)w; gfxterm_key(c); }
+static void term_key(char c, int w)
+{
+    (void)w;
+    /* 70.0-desk2：Ctrl+C 复制输入行、Ctrl+V 粘贴剪贴板（两套桌面共用） */
+    if (c == 3) {
+        clip_copy(gfxterm_line(), -1);
+        notice_push("已复制终端输入行", 0);
+        gfx_damage(full_screen());
+        return;
+    }
+    if (c == 22) {
+        if (g_clip_len > 0) {
+            gfxterm_paste(g_clip_buf);
+            notice_push("已粘贴到终端", 0);
+            gfx_damage(full_screen());
+        }
+        return;
+    }
+    gfxterm_key(c);
+}
 static void term_scroll(int dy, int w){ (void)w; gfxterm_scroll(dy > 0 ? 2 : -2); }
 
 /* —— 安装系统（第四十五轮：仅安装盘可见，可选目标硬盘） ——
@@ -728,6 +756,21 @@ static void set_draw(struct gfx_rect cr, int f, int w)
     app_button(cr, 14, 94, 162, 26, "关于本机", C_BTN);
     app_button(cr, 14, 128, 162, 26, "系统监视器", C_BTN);
     app_button(cr, 14, 162, 162, 26, "文件管理器", C_BTN);
+    /* 70.0-desk2：共享剪贴板 / 通知中心 / 窗口吸附 / 截图开关 */
+    app_button(cr, 14, 196, 162, 26, "清空剪贴板", C_BTN);
+    app_button(cr, 196, 196, 162, 26, g_notify_enabled ? "通知：开" : "通知：关", C_BTN);
+    app_button(cr, 14, 230, 162, 26, g_snap_enabled ? "吸附：开" : "吸附：关", C_BTN);
+    app_button(cr, 196, 230, 162, 26, "立即截图", C_BTN);
+    char prev[40];
+    int n = 0;
+    const char *lb = "剪贴板: ";
+    while (lb[n]) { prev[n] = lb[n]; n++; }
+    for (int i = 0; i < g_clip_len && n < 36; i++) {
+        char ch = g_clip_buf[i];
+        prev[n++] = (ch >= 32 && ch < 127) ? ch : '?';
+    }
+    prev[n] = 0;
+    gfx_text(cr.x + 14, cr.y + 264, prev, C_WIN_DIM, C_TRANSP);
     gfx_clip_pop();
 }
 static void set_press(struct gfx_rect cr, int lx, int ly, int w)
@@ -742,6 +785,20 @@ static void set_press(struct gfx_rect cr, int lx, int ly, int w)
         open_app(A_MON);
     } else if (app_hit(lx, ly, 14, 162, 162, 26)) {
         open_app(A_FILES);
+    } else if (app_hit(lx, ly, 14, 196, 162, 26)) {
+        clip_clear(); notice_push("剪贴板已清空", 0);
+        gfx_damage(full_screen());
+    } else if (app_hit(lx, ly, 196, 196, 162, 26)) {
+        g_notify_enabled = !g_notify_enabled;
+        notice_push(g_notify_enabled ? "通知中心已开启" : "通知中心已关闭", 0);
+        gfx_damage(full_screen());
+    } else if (app_hit(lx, ly, 14, 230, 162, 26)) {
+        g_snap_enabled = !g_snap_enabled;
+        notice_push(g_snap_enabled ? "窗口吸附已开启" : "窗口吸附已关闭", 0);
+        gfx_damage(full_screen());
+    } else if (app_hit(lx, ly, 196, 230, 162, 26)) {
+        desk_screenshot();
+        gfx_damage(full_screen());
     }
 }
 
@@ -945,13 +1002,11 @@ static void snake_init(int w)
     (void)w;
     if (!snk_inited) snake_reset();
 }
-/* 由主循环 tick 驱动；返回 1 表示棋盘状态变化需要重绘 */
-static int snake_tick(void)
+/* 走一步（不依赖某套桌面的窗口池）：经典桌面用 snake_tick 按 G_win 判断，
+   macOS 桌面托管时由 classic_host_tick 直接驱动，两边共用同一份棋盘逻辑。 */
+static int snake_step(void)
 {
-    int slot = -1;
-    for (int i = 0; i < NWIN; i++)
-        if (G_win[i].visible && !G_win[i].minimized && G_win[i].app_id == A_SNAKE) { slot = i; break; }
-    if (slot < 0 || snk_over) return 0;
+    if (snk_over) return 0;
     int nx = snk_x[0], ny = snk_y[0];
     if (snk_dir == 1) nx++; else if (snk_dir == 2) nx--;
     else if (snk_dir == 3) ny--; else ny++;
@@ -978,6 +1033,15 @@ static int snake_tick(void)
         }
     }
     return 1;
+}
+/* 由经典桌面主循环 tick 驱动：仅当经典窗口池里有可见的贪吃蛇窗口时推进 */
+static int snake_tick(void)
+{
+    int slot = -1;
+    for (int i = 0; i < NWIN; i++)
+        if (G_win[i].visible && !G_win[i].minimized && G_win[i].app_id == A_SNAKE) { slot = i; break; }
+    if (slot < 0) return 0;
+    return snake_step();
 }
 static void snake_draw(struct gfx_rect cr, int f, int w)
 {
@@ -1395,6 +1459,25 @@ static void ed_key(char c, int w)
 {
     (void)w;
     if (ed_readonly) return;   /* 只读：任何键都不碰缓冲，绝不插坏 UTF-8 序列 */
+    /* 70.0-desk2：Ctrl+C 复制全文、Ctrl+V 在光标处插入共享剪贴板 */
+    if (c == 3) {
+        clip_copy(ed_buf, ed_len);
+        notice_push("已复制编辑器内容", 0);
+        gfx_damage(full_screen());
+        return;
+    }
+    if (c == 22) {
+        if (g_clip_len > 0 && ed_len + g_clip_len < (int)sizeof(ed_buf) - 1) {
+            int n = g_clip_len;
+            for (int i = ed_len; i > ed_cur; i--) ed_buf[i + n - 1] = ed_buf[i - 1];
+            for (int i = 0; i < n; i++) ed_buf[ed_cur + i] = g_clip_buf[i];
+            ed_cur += n; ed_len += n; ed_buf[ed_len] = 0;
+            ed_dirty = 1; ed_set_msg(0);
+            notice_push("已粘贴到编辑器", 0);
+            gfx_damage(full_screen());
+        }
+        return;
+    }
     if (c == '\b' || c == 0x7f) {                 /* 退格 */
         if (ed_cur > 0) {
             for (int i = ed_cur; i < ed_len; i++) ed_buf[i-1] = ed_buf[i];
@@ -1416,6 +1499,57 @@ static void ed_key(char c, int w)
 static void ed_scroll_h(int dy, int w){ (void)w; ed_scroll += (dy>0?-3:3); if(ed_scroll<0)ed_scroll=0; gfx_damage(full_screen()); }
 static void ed_init(int w){ (void)w; ed_load(); }
 
+/* =================== 69.0-desk：经典桌面托管 macOS 应用 ===================
+ * 两套桌面不再互相跳转：在经典桌面里点 macOS 原生应用（访达/Safari/备忘录/
+ * 图片），就在经典桌面的窗口体系里本地开窗。窗口标题栏、任务栏按钮、拖动、
+ * 缩放、最大化全部走经典桌面既有机制；只有内容区委托给 macdesktop.c 的宿主
+ * 接口。mac 侧状态（g_ms）与资料（/home、/proc）照常真实读写。 */
+static int mapp_of_win(int win)
+{
+    if (win < 0 || win >= NWIN) return -1;
+    switch (G_win[win].app_id) {
+        case A_MAC_FINDER: return MA_FINDER;
+        case A_MAC_SAFARI: return MA_SAFARI;
+        case A_MAC_NOTES:  return MA_NOTES;
+        case A_MAC_PHOTOS: return MA_PHOTOS;
+        default:           return -1;
+    }
+}
+static void mapp_init(int win)
+{
+    int ma = mapp_of_win(win);
+    if (ma >= 0) (void)mac_host_open(ma);
+}
+static void mapp_draw(struct gfx_rect cr, int f, int win)
+{
+    int ma = mapp_of_win(win);
+    if (ma < 0) return;
+    mac_host_mouse(G_mx, G_my);
+    mac_host_draw(ma, cr, f);
+}
+static void mapp_press(struct gfx_rect cr, int lx, int ly, int win)
+{
+    int ma = mapp_of_win(win);
+    if (ma < 0) return;
+    mac_host_mouse(G_mx, G_my);
+    mac_host_click(ma, cr, cr.x + lx, cr.y + ly);
+    gfx_damage(full_screen());
+}
+static void mapp_key(char c, int win)
+{
+    int ma = mapp_of_win(win);
+    if (ma < 0) return;
+    mac_host_key(ma, (unsigned char)c);
+    gfx_damage(full_screen());
+}
+static void mapp_scroll(int dy, int win)
+{
+    int ma = mapp_of_win(win);
+    if (ma < 0) return;
+    mac_host_scroll(ma, dy);
+    gfx_damage(full_screen());
+}
+
 /* =================== App 注册表 =================== */
 static const struct gapp G_app_defs[NAPP] = {
     [A_TERM]    = {"终端",       C_BLUE,   1, 0, term_draw,   0,          term_key, term_scroll},
@@ -1433,6 +1567,11 @@ static const struct gapp G_app_defs[NAPP] = {
     [A_CALENDAR]= {"日历",       C_VIOLET, 1, cal_init, cal_draw, 0, cal_key, 0},
     [A_PAINT]   = {"画板",       C_RED,    1, 0, paint_draw, paint_press, paint_key, 0},
     [A_SNAKE]   = {"贪吃蛇",     C_TEAL,   1, snake_init, snake_draw, 0, snake_key, 0},
+    /* 69.0-desk：经典桌面里直接打开的 macOS 原生应用（不切桌面） */
+    [A_MAC_FINDER] = {"访达",     C_BLUE,   1, mapp_init, mapp_draw, mapp_press, mapp_key, mapp_scroll},
+    [A_MAC_SAFARI] = {"Safari",   C_TEAL,   1, mapp_init, mapp_draw, mapp_press, mapp_key, mapp_scroll},
+    [A_MAC_NOTES]  = {"备忘录",   C_ORANGE, 1, mapp_init, mapp_draw, mapp_press, mapp_key, mapp_scroll},
+    [A_MAC_PHOTOS] = {"图片",     C_VIOLET, 1, mapp_init, mapp_draw, mapp_press, mapp_key, mapp_scroll},
 };
 static void apps_register(void)
 {
@@ -1622,6 +1761,62 @@ static void draw_menu(struct gfx_rect r)
     }
 }
 
+/* 70.0-desk2：统一通知中心（经典桌面外壳视图，与 macOS 桌面共用同一队列） */
+static struct gfx_rect notice_bubble_rect(void)
+{
+    return (struct gfx_rect){gfx_width() - 250, gfx_height() - TASKBAR_H - 44, 240, 38};
+}
+static struct gfx_rect notice_panel_rect(void)
+{
+    return (struct gfx_rect){gfx_width() - 310, gfx_height() - TASKBAR_H - 196, 300, 186};
+}
+static struct gfx_rect notice_clear_rect(void)
+{
+    struct gfx_rect p = notice_panel_rect();
+    return (struct gfx_rect){p.x + p.w - 76, p.y + p.h - 30, 66, 22};
+}
+static void note_short(char *dst, const char *src, int cap)
+{
+    int n = 0;
+    while (src[n] && n < cap - 1) { dst[n] = src[n]; n++; }
+    dst[n] = 0;
+}
+static void draw_notice(struct gfx_rect r)
+{
+    if (!g_notice_panel && !desk_notice_recent((unsigned int)tick)) return;
+    if (g_notice_panel) {
+        struct gfx_rect p = notice_panel_rect();
+        if (!gfx_overlap(r, p)) return;
+        gfx_fill((struct gfx_rect){p.x + 3, p.y + 3, p.w, p.h}, C_SHADOW);
+        gfx_fill(p, C_MENU_BG);
+        gfx_rect_draw(p, C_TB_LINE, 1);
+        gfx_fill((struct gfx_rect){p.x, p.y, p.w, 2}, C_TEAL);
+        gfx_text(p.x + 12, p.y + 8, "通知中心", C_ACCENT, C_TRANSP);
+        int shown = 0;
+        for (int k = g_notice_count - 1; k >= 0 && shown < 5; k--, shown++) {
+            int i = (g_notice_head + k) % NOTICE_N;
+            char txt[28];
+            note_short(txt, g_notices[i].text, sizeof txt);
+            gfx_text(p.x + 12, p.y + 32 + shown * 24, txt,
+                     g_notices[i].tone == 1 ? C_ACCENT : C_WIN_TEXT, C_TRANSP);
+        }
+        if (g_notice_count == 0)
+            gfx_text(p.x + 12, p.y + 44, "暂无通知", C_WIN_DIM, C_TRANSP);
+        struct gfx_rect cb = notice_clear_rect();
+        draw_button_rect(cb, "清空", C_BTN, C_WHITE);
+        return;
+    }
+    struct gfx_rect b = notice_bubble_rect();
+    if (!gfx_overlap(r, b)) return;
+    gfx_fill((struct gfx_rect){b.x + 2, b.y + 2, b.w, b.h}, C_SHADOW);
+    gfx_fill(b, C_MENU_BG);
+    gfx_rect_draw(b, C_TB_LINE, 1);
+    int i = (g_notice_head + g_notice_count - 1) % NOTICE_N;
+    char txt[28];
+    note_short(txt, g_notices[i].text, sizeof txt);
+    gfx_text(b.x + 10, b.y + 10, txt, C_ACCENT, C_TRANSP);
+}
+
 /* 脏矩形感知：脏区与光标包围盒不相交则跳过（光标只在自己那一小块里画） */
 static void draw_cursor(struct gfx_rect r)
 {
@@ -1692,6 +1887,7 @@ static void redraw(struct gfx_rect r)
 #ifdef GFX_PROFILE
     u64 t5 = dsk_cntpct();
 #endif
+    draw_notice(r);
     draw_cursor(r);
 #ifdef GFX_PROFILE
     u64 t6 = dsk_cntpct();
@@ -1704,6 +1900,22 @@ static void redraw(struct gfx_rect r)
 static void handle_press(void)
 {
     int x = G_mx, y = G_my;
+
+    /* 70.0-desk2：通知面板优先消费点击（气泡点开、面板内清空、点外收起） */
+    if (g_notice_panel) {
+        if (gfx_hit(notice_clear_rect(), x, y)) {
+            notice_clear(); gfx_damage(full_screen()); return;
+        }
+        if (gfx_hit(notice_panel_rect(), x, y)) { gfx_damage(full_screen()); return; }
+        g_notice_panel = 0;
+        gfx_damage(full_screen());
+        return;
+    }
+    if (desk_notice_recent((unsigned int)tick) && gfx_hit(notice_bubble_rect(), x, y)) {
+        desk_notify_panel_toggle();
+        gfx_damage(full_screen());
+        return;
+    }
 
     if (G_cal_on) {
         if (G_cal_done) { G_cal_on = 0; G_cal_done = 0; gfx_damage(full_screen()); return; }
@@ -1848,6 +2060,21 @@ static int poll_mouse(void)
             /* 只重画窗口旧∪新包围盒（含阴影），不再整屏 —— 彻底消除拖动卡顿 */
             gfx_damage(gfx_union(old, win_extent(G_drag)));
         }
+        /* 70.0-desk2：边缘停顿计数（中部安全带，约 0.23s 才武装吸附）。
+           快速甩到边缘仍按旧版夹回屏内，避免与既有边缘夹取语义冲突。 */
+        if (G_drag >= 0) {
+            int edge = 0;
+            if (g_snap_enabled && G_my >= 80 && G_my <= gfx_height() - 120) {
+                if (G_mx <= 6) edge = 1;
+                else if (G_mx >= gfx_width() - 6) edge = -1;
+            }
+            if (edge && edge != G_snap_edge) G_snap_edge_t0 = dsk_cntpct();
+            G_snap_edge = edge;
+            G_snap_armed = edge && ((dsk_cntpct() - G_snap_edge_t0) * 1000 /
+                                    (dsk_cntfrq() ? dsk_cntfrq() : 62500000ull)) >= 230;
+        } else {
+            G_snap_edge = 0; G_snap_armed = 0;
+        }
         if (G_resize >= 0 && moved) {
             struct gfx_rect *r = &G_win[G_resize].r;
             struct gfx_rect old = win_extent(G_resize);
@@ -1862,7 +2089,32 @@ static int poll_mouse(void)
         int pressed  = (st & 1) && !(G_mprev & 1);
         int released = !(st & 1) && (G_mprev & 1);
         if (pressed)  handle_press();
-        if (released) { G_drag = -1; G_resize = -1; }
+        if (released) {
+            /* 70.0-desk2：拖到屏幕左/右边缘释放 → 吸附半屏；再拖回中间释放 → 还原 */
+            if (G_drag >= 0 && g_snap_enabled) {
+                struct gfx_rect *r = &G_win[G_drag].r;
+                int half = (gfx_width() - 6) / 2;
+                if (G_snap_armed && G_snap_edge) {
+                    int side = G_snap_edge;
+                    if (!G_snap_side[G_drag]) G_snap_prev[G_drag] = *r;
+                    G_snap_side[G_drag] = side;
+                    r->w = half;
+                    r->h = gfx_height() - TOPBAR_H - TASKBAR_H - 8;
+                    r->x = side > 0 ? 2 : gfx_width() - half - 6;
+                    r->y = TOPBAR_H + 4;
+                    clamp_win(r);
+                    gfx_damage(full_screen());
+                    notice_push(side > 0 ? "窗口吸附：左半屏" : "窗口吸附：右半屏", 0);
+                } else if (G_snap_side[G_drag]) {
+                    *r = G_snap_prev[G_drag];
+                    G_snap_side[G_drag] = 0;
+                    clamp_win(r);
+                    gfx_damage(full_screen());
+                }
+            }
+            G_snap_armed = 0; G_snap_edge = 0;
+            G_drag = -1; G_resize = -1;
+        }
         G_mprev = st;
         changed = 1;
     }
@@ -1888,6 +2140,17 @@ static void focus_nth_visible(int nth)
 }
 static void handle_key(char c)
 {
+    /* 70.0-desk2：Ctrl+N 切换统一通知面板（两套桌面共用） */
+    if (c == 14) { desk_notify_panel_toggle(); gfx_damage(full_screen()); return; }
+    /* 经典窗口托管 macOS 应用时，Ctrl+C / Ctrl+V 委托 mac 侧文本焦点 */
+    if ((c == 3 || c == 22) && G_focus >= 0) {
+        int ma = mapp_of_win(G_focus);
+        if (ma >= 0) {
+            mac_host_clip_key(ma, c);
+            gfx_damage(full_screen());
+            return;
+        }
+    }
     /* 聚焦"有键盘输入"的 App（终端 / 编辑器 / 计算器，注册了 key 回调）时，
        所有按键（含 W A S D、数字、Tab）一律原样交给它，绝不被桌面热键抢走。
        否则像终端里敲 whoami、ls /dev/sda1、Tab 补全 这类输入会被桌面吞掉。 */
@@ -2075,4 +2338,58 @@ void desktop_run(void)
         }
 #endif
     }
+}
+
+/* ============================================================================
+ * 69.0-desk：经典桌面导出给 macOS 桌面的宿主接口
+ * ----------------------------------------------------------------------------
+ * macOS 桌面窗口里直接渲染/交互经典 App（画板/贪吃蛇/日历/监视器/演示/说明/
+ * 系统信息/关于/文本编辑器），不再切回经典桌面。首次调用补做 apps_register，
+ * 保证即使开机直接进 macOS 桌面，经典 App 定义也已就绪。
+ * ==========================================================================*/
+static int classic_host_ready;
+static unsigned int classic_host_inited;
+
+static void classic_host_ensure(void)
+{
+    if (!classic_host_ready) {
+        apps_register();
+        classic_host_ready = 1;
+    }
+}
+void classic_host_draw(int app, struct gfx_rect c, int focused)
+{
+    classic_host_ensure();
+    if (app < 0 || app >= NAPP || !G_apps[app]) return;
+    if (!(classic_host_inited & (1u << app))) {
+        classic_host_inited |= 1u << app;
+        if (G_apps[app]->init) G_apps[app]->init(0);
+    }
+    gfx_clip_push(c);
+    if (G_apps[app]->draw) G_apps[app]->draw(c, focused, 0);
+    gfx_clip_pop();
+}
+void classic_host_click(int app, struct gfx_rect c, int x, int y)
+{
+    classic_host_ensure();
+    if (app < 0 || app >= NAPP || !G_apps[app] || !G_apps[app]->press) return;
+    G_apps[app]->press(c, x - c.x, y - c.y, 0);
+}
+int classic_host_key(int app, int ch)
+{
+    classic_host_ensure();
+    if (app < 0 || app >= NAPP || !G_apps[app] || !G_apps[app]->key) return 0;
+    G_apps[app]->key((char)ch, 0);
+    return 1;
+}
+void classic_host_scroll(int app, int dy)
+{
+    classic_host_ensure();
+    if (app < 0 || app >= NAPP || !G_apps[app] || !G_apps[app]->scroll) return;
+    G_apps[app]->scroll(dy, 0);
+}
+int classic_host_tick(int app)
+{
+    if (app == A_SNAKE) return snake_step();
+    return 0;
 }

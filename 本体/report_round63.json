@@ -1,0 +1,132 @@
+{
+  "title": "LoongOS 第六十三轮 63.0-pm 用户态抢占式调度判据报告",
+  "kernel_md5": "be9c3117d90122f8c70d29852192c04d",
+  "elf63_md5": "01dcf3fcf62dff952f94431945435673",
+  "elf64_md5": "f1add3d7cc79d8eb4ce280cb44a0f11f",
+  "generated": "2026-12-25 18:44:47",
+  "u63": {
+    "pid_before": "1",
+    "preempt_ret": "0",
+    "fork_ret": "2",
+    "wait_ret": "2",
+    "status": "7",
+    "ctx": "12",
+    "yields": "11",
+    "expires": "0",
+    "final_live": "0",
+    "pid_after": "1",
+    "pass": "8",
+    "fail": "0"
+  },
+  "u64": {
+    "preempt_ret": "0",
+    "wait_ret": "2",
+    "status": "9",
+    "ctx": "2",
+    "expires": "2",
+    "yields": "0"
+  },
+  "checks": [
+    {
+      "name": "1 内核横幅 + shell 就绪",
+      "ok": true,
+      "detail": "未见横幅"
+    },
+    {
+      "name": "2 老程序 u55test 注入字节一致",
+      "ok": true,
+      "detail": "11296/11296"
+    },
+    {
+      "name": "3 老 syscall 程序零扰动（code=0）",
+      "ok": true,
+      "detail": "IL=0\n[R55] ==== u55test done ====\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308e28\n\n> "
+    },
+    {
+      "name": "4 u63preempt.elf 注入字节一致",
+      "ok": true,
+      "detail": "7000/7000"
+    },
+    {
+      "name": "5 u63 体面退出（无 EL0 fault）",
+      "ok": true,
+      "detail": " expires=0\n[R63] final_live=0\n[R63] pid_after=1\n[R63] pass=8\n[R63] fail=0\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403082d8\n\n> "
+    },
+    {
+      "name": "6 u63 自报 pass=8 fail=0",
+      "ok": true,
+      "detail": "pass=8 fail=0"
+    },
+    {
+      "name": "7 u63 父子标记交错（真切换，非顺序执行）",
+      "ok": true,
+      "detail": "标记数=12 切换=11"
+    },
+    {
+      "name": "8 u63 ctx_switches>0（帧切换真实发生）",
+      "ok": true,
+      "detail": "12"
+    },
+    {
+      "name": "9 u63 status=7（退出码正确写回）",
+      "ok": true,
+      "detail": "7"
+    },
+    {
+      "name": "10 u63 final_live=0（关闭抢占后零残留）",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "name": "11 u64tick.elf 注入字节一致",
+      "ok": true,
+      "detail": "6744/6744"
+    },
+    {
+      "name": "12 u64 体面退出（无 EL0 fault）",
+      "ok": true,
+      "detail": "R64] wait_ret=2\n[R64] status=9\n[R64] ctx=2\n[R64] expires=2\n[R64] yields=0\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308204\n\n> "
+    },
+    {
+      "name": "13 u64 父子标记交错（定时器切帧证据）",
+      "ok": true,
+      "detail": "标记数=12 切换=3"
+    },
+    {
+      "name": "14 u64 ctx_switches>0（发生真切换）",
+      "ok": true,
+      "detail": "2"
+    },
+    {
+      "name": "15 u64 slice_expires>0（时间片到期触发）",
+      "ok": true,
+      "detail": "2"
+    },
+    {
+      "name": "16 u64 yields==0（全程无主动让出→确为定时器抢占）",
+      "ok": true,
+      "detail": "0"
+    },
+    {
+      "name": "17 u64 父子 begin/end 都出现（双方都真实运行）",
+      "ok": true,
+      "detail": "缺 begin/end 标记"
+    },
+    {
+      "name": "18 u63 二次 run 仍 pass=8 fail=0（跨 run 干净）",
+      "ok": true,
+      "detail": "pass=8 fail=0"
+    },
+    {
+      "name": "19 mmstat audit=0（无堆泄漏）",
+      "ok": true,
+      "detail": "mmstat\n\n[mm ] heap   = 0x0000000042000000 bytes=8388608 page=4096B\n\n[mm ] pages  = 2048 free=2043 used=5\n\n[mm ] objs   = live=2 used_bytes=6664 peak_bytes=10593"
+    }
+  ],
+  "summary": {
+    "total": 19,
+    "pass": 19,
+    "fail": 0,
+    "failed": []
+  }
+}

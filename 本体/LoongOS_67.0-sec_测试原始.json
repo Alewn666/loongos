@@ -1,0 +1,211 @@
+{
+  "title": "LoongOS 第六十七轮 67.0-sec 用户态身份与 syscall 鉴权判据报告",
+  "kernel_md5": "be9c3117d90122f8c70d29852192c04d",
+  "elf_sec_md5": "295c015d4508534a65a09f55fb54b198",
+  "generated": "2026-12-25 18:43:59",
+  "root_run": {
+    "start_uid": "0",
+    "start_euid": "0",
+    "shadow_root": "1",
+    "stat_shadow_root": "1",
+    "kill_same_uid": "0",
+    "drop_to_1000": "0",
+    "uid_after_drop": "1000",
+    "kill_other_uid": "-1",
+    "root_child_ret": "2",
+    "root_child_status": "0",
+    "shadow_low": "0",
+    "stat_shadow_low": "0",
+    "escalate_back": "-1",
+    "kill_root": "0",
+    "chown_denied": "-1",
+    "own_create": "0",
+    "own_chmod": "0",
+    "own_stat": "0",
+    "own_stat_mode": "1",
+    "own_stat_uid": "1000",
+    "child_uid": "1000",
+    "child_euid": "1000",
+    "child_shadow": "0",
+    "child_escalate": "-1",
+    "child_kill": "0",
+    "child_ret": "2",
+    "child_status": "0",
+    "final_uid": "1000"
+  },
+  "demo_run": {
+    "start_uid": "1000",
+    "start_euid": "1000",
+    "shadow_demo": "0",
+    "escalate": "-1",
+    "uid_after_escalate": "1000",
+    "setuid_self": "0",
+    "shadow_low": "0",
+    "stat_shadow_low": "0",
+    "escalate_back": "-1",
+    "kill_root": "0",
+    "chown_denied": "-1",
+    "own_create": "0",
+    "own_chmod": "0",
+    "own_stat": "0",
+    "own_stat_mode": "1",
+    "own_stat_uid": "1000",
+    "child_uid": "1000",
+    "child_euid": "1000",
+    "child_shadow": "0",
+    "child_escalate": "-1",
+    "child_kill": "0",
+    "child_ret": "2",
+    "child_status": "0",
+    "final_uid": "1000"
+  },
+  "checks": [
+    {
+      "name": "1 内核空间预算未回退",
+      "ok": true,
+      "detail": "margin=315392"
+    },
+    {
+      "name": "2 内核横幅 + shell 就绪",
+      "ok": true,
+      "detail": "未见横幅"
+    },
+    {
+      "name": "3 老程序 u55test.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "11296/11296 | IL=0\n[R55] ==== u55test done ====\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308e28\n\n> "
+    },
+    {
+      "name": "4 老程序 u57proc.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "9576/9576 | 7] pass=5\n[R57] fail=0\n[R57] done\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403081e0\n\n> "
+    },
+    {
+      "name": "5 老程序 u63preempt.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "7000/7000 | after=1\n[R63] pass=8\n[R63] fail=0\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403082d8\n\n> "
+    },
+    {
+      "name": "6 老程序 u66mp.elf 注入一致且零扰动",
+      "ok": true,
+      "detail": "6536/6536 | [R66] final_live=0\n[R66] rounds=3\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x000000004030823c\n\n> "
+    },
+    {
+      "name": "7 u67sec.elf 注入字节一致",
+      "ok": true,
+      "detail": "7728/7728"
+    },
+    {
+      "name": "8 root 身份启动 (uid=0/euid=0)",
+      "ok": true,
+      "detail": "{'start_uid': '0', 'start_euid': '0', 'shadow_root': '1', 'stat_shadow_root': '1', 'kill_same_uid': '0', 'drop_to_1000': '0', 'uid_after_drop': '1000', 'kill_other_uid': '-1', 'root_child_ret': '2', 'root_child_status': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "9 root 可读私密 /etc/shadow（open+stat）",
+      "ok": true,
+      "detail": "{'start_uid': '0', 'start_euid': '0', 'shadow_root': '1', 'stat_shadow_root': '1', 'kill_same_uid': '0', 'drop_to_1000': '0', 'uid_after_drop': '1000', 'kill_other_uid': '-1', 'root_child_ret': '2', 'root_child_status': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "10 setuid(1000) 降权成功且 uid 已变",
+      "ok": true,
+      "detail": "{'start_uid': '0', 'start_euid': '0', 'shadow_root': '1', 'stat_shadow_root': '1', 'kill_same_uid': '0', 'drop_to_1000': '0', 'uid_after_drop': '1000', 'kill_other_uid': '-1', 'root_child_ret': '2', 'root_child_status': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "11 降权后读 /etc/shadow 被拒（open+stat）",
+      "ok": true,
+      "detail": "{'start_uid': '0', 'start_euid': '0', 'shadow_root': '1', 'stat_shadow_root': '1', 'kill_same_uid': '0', 'drop_to_1000': '0', 'uid_after_drop': '1000', 'kill_other_uid': '-1', 'root_child_ret': '2', 'root_child_status': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "12 降权后 setuid(0) 提权被拒",
+      "ok": true,
+      "detail": "{'start_uid': '0', 'start_euid': '0', 'shadow_root': '1', 'stat_shadow_root': '1', 'kill_same_uid': '0', 'drop_to_1000': '0', 'uid_after_drop': '1000', 'kill_other_uid': '-1', 'root_child_ret': '2', 'root_child_status': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "13 跨 uid 信号隔离（root→root 子允许，降权后→root 子拒绝）",
+      "ok": true,
+      "detail": "{'start_uid': '0', 'start_euid': '0', 'shadow_root': '1', 'stat_shadow_root': '1', 'kill_same_uid': '0', 'drop_to_1000': '0', 'uid_after_drop': '1000', 'kill_other_uid': '-1', 'root_child_ret': '2', 'root_child_status': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "14 降权后 chown 被拒",
+      "ok": true,
+      "detail": "{'start_uid': '0', 'start_euid': '0', 'shadow_root': '1', 'stat_shadow_root': '1', 'kill_same_uid': '0', 'drop_to_1000': '0', 'uid_after_drop': '1000', 'kill_other_uid': '-1', 'root_child_ret': '2', 'root_child_status': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "15 自有文件可建/可 chmod 私密/属主为 1000",
+      "ok": true,
+      "detail": "{'start_uid': '0', 'start_euid': '0', 'shadow_root': '1', 'stat_shadow_root': '1', 'kill_same_uid': '0', 'drop_to_1000': '0', 'uid_after_drop': '1000', 'kill_other_uid': '-1', 'root_child_ret': '2', 'root_child_status': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "16 fork 子继承 uid=1000 且受同样约束（同 uid 信号允许）",
+      "ok": true,
+      "detail": "{'start_uid': '0', 'start_euid': '0', 'shadow_root': '1', 'stat_shadow_root': '1', 'kill_same_uid': '0', 'drop_to_1000': '0', 'uid_after_drop': '1000', 'kill_other_uid': '-1', 'root_child_ret': '2', 'root_child_status': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "17 wait 回收子退出码 0 + final_uid=1000",
+      "ok": true,
+      "detail": "{'start_uid': '0', 'start_euid': '0', 'shadow_root': '1', 'stat_shadow_root': '1', 'kill_same_uid': '0', 'drop_to_1000': '0', 'uid_after_drop': '1000', 'kill_other_uid': '-1', 'root_child_ret': '2', 'root_child_status': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "18 su demo 切换身份成功",
+      "ok": true,
+      "detail": "su demo\n\n现在是 demo（uid=1000），文件按这个身份管\n\n> "
+    },
+    {
+      "name": "19 whoami 确认 demo",
+      "ok": true,
+      "detail": "whoami\n\ndemo (uid=1000)\n\n> "
+    },
+    {
+      "name": "20 demo 下 shell 读私密文件被拒",
+      "ok": true,
+      "detail": "cat /etc/shadow\n\n权限不够：私密文件，只有属主和 root 能看\n\n> "
+    },
+    {
+      "name": "21 demo 下 run /etc/shadow 被拒",
+      "ok": true,
+      "detail": "run /etc/shadow\n\n读文件失败（权限不够？）\n\n> "
+    },
+    {
+      "name": "22 demo 目录注入 u67sec 一致",
+      "ok": true,
+      "detail": "7728/7728"
+    },
+    {
+      "name": "23 demo 身份启动 uid=1000",
+      "ok": true,
+      "detail": "{'start_uid': '1000', 'start_euid': '1000', 'shadow_demo': '0', 'escalate': '-1', 'uid_after_escalate': '1000', 'setuid_self': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "24 demo 读私密 /etc/shadow 被拒（open+stat）",
+      "ok": true,
+      "detail": "{'start_uid': '1000', 'start_euid': '1000', 'shadow_demo': '0', 'escalate': '-1', 'uid_after_escalate': '1000', 'setuid_self': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "25 demo setuid(0) 提权被拒且 uid 不变",
+      "ok": true,
+      "detail": "{'start_uid': '1000', 'start_euid': '1000', 'shadow_demo': '0', 'escalate': '-1', 'uid_after_escalate': '1000', 'setuid_self': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "26 demo setuid(自身) 允许（Unix 语义）",
+      "ok": true,
+      "detail": "{'start_uid': '1000', 'start_euid': '1000', 'shadow_demo': '0', 'escalate': '-1', 'uid_after_escalate': '1000', 'setuid_self': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "27 demo 提权回 root / chown 被拒，同 uid pid=1 信号允许",
+      "ok": true,
+      "detail": "{'start_uid': '1000', 'start_euid': '1000', 'shadow_demo': '0', 'escalate': '-1', 'uid_after_escalate': '1000', 'setuid_self': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "28 demo 自有文件建/chmod/属主正确",
+      "ok": true,
+      "detail": "{'start_uid': '1000', 'start_euid': '1000', 'shadow_demo': '0', 'escalate': '-1', 'uid_after_escalate': '1000', 'setuid_self': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    },
+    {
+      "name": "29 demo fork 子继承 1000 且受约束 + wait 回收",
+      "ok": true,
+      "detail": "{'start_uid': '1000', 'start_euid': '1000', 'shadow_demo': '0', 'escalate': '-1', 'uid_after_escalate': '1000', 'setuid_self': '0', 'shadow_low': '0', 'stat_shadow_low': '0', 'escalate_back': '-1', 'kill_root': '0', 'chown_denied': '-1', 'own_create': '0', 'own_chmod': '0', 'own_stat': '0', 'own_stat_mode': '1', 'own_stat_uid': '1000', 'child_uid': '1000', 'child_euid': '1000', 'child_shadow': '0', 'child_escalate': '-1', 'child_kill': '0', 'child_ret': '2', 'child_status': '0', 'final_uid': '1000'}"
+    }
+  ],
+  "passed": 29,
+  "total": 29
+}

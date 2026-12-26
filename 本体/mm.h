@@ -49,6 +49,12 @@ typedef unsigned long  u64;
 int   mm_init(void *base, u32 bytes);
 void *kmalloc(u32 n);
 void  kfree(void *p);
+/* 66.0-mp：4KB 页对齐单页分配/释放（无 16B 头、无对齐浪费）。
+   供每进程页表与 fork 用户页使用：原 proc_alloc_page 用 kmalloc(8KB) 取
+   中间 4KB 页，浪费 50% 堆，8MB 窗口容不下 7 个并发子进程。 */
+void *mm_alloc_page(void);
+void  mm_free_page(void *pg);
+u32   kmalloc_bytes(void *p);
 void *kzalloc(u32 n);
 
 /* 堆自检：返回发现的不一致数（0 = 健康） */

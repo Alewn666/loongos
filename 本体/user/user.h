@@ -105,4 +105,17 @@ static inline long u_execve(const char *p, const char *argline) {
 static inline long u_yield(void)                     { return sys_call(SYS_yield, 0, 0); }
 static inline long u_schedstat(struct uschedstat *s) { return sys_call(SYS_schedstat, (long)s, 0); }
 
+/* 第六十三轮 63.0-pm：抢占开关（SYS_preempt 定义在 ../usys.h）
+ * preempt(1) 开启用户态抢占；preempt(0) 关回合作式。 */
+static inline long u_preempt(int enable)             { return sys_call(SYS_preempt, enable, 0); }
+/* 59.0-A 开发者 API：忙等休眠（struct utime 定义在 ../usys.h） */
+static inline long u_nanosleep(const void *t)         { return sys_call(SYS_nanosleep, (long)t, 0); }
+
+/* 第六十七轮 67.0-sec：用户态身份与文件权限（syscall 38~42） */
+static inline long u_getuid(void)                     { return sys_call(SYS_getuid, 0, 0); }
+static inline long u_geteuid(void)                    { return sys_call(SYS_geteuid, 0, 0); }
+static inline long u_setuid(long uid)                 { return sys_call(SYS_setuid, uid, 0); }
+static inline long u_chmod(const char *p, long mode)  { return sys_call(SYS_chmod, (long)p, mode); }
+static inline long u_chown(const char *p, long uid)   { return sys_call(SYS_chown, (long)p, uid); }
+
 #endif

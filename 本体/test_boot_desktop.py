@@ -83,8 +83,9 @@ def main():
         check("mac 状态有效 active_app",a0 is not None and 0<=a0<10,"active_app=%s"%a0)
         # 点苹果菜单展开
         q.click(9,10); time.sleep(0.3)
-        # 点 Classic Desktop（苹果菜单第9项，y≈24+10+8*26=242）
-        q.click(100,248); time.sleep(1.5)
+        # 点 Classic Desktop（苹果菜单现为 3 项：关于本机/系统设置/经典桌面，
+        # 第三项中心 y = 24 + 8 + 2*26 + 12 ≈ 96）
+        q.click(100,96); time.sleep(1.5)
         # 原桌面接管：g_desktop_active==1
         da=q.byte(A["g_desktop_active"]) if "g_desktop_active" in A else None
         ok_classic = (da==1) or wait_log("图形桌面已就绪",12)

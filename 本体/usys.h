@@ -63,7 +63,24 @@ typedef unsigned long  u64;
 #define SYS_meminfo       34   /* meminfo(struct umeminfo*) -> 0 / -1（kmalloc 堆统计） */
 #define SYS_uptime        35   /* uptime(struct utime*) -> 0 / -1（单调递增时间） */
 
-#define SYS_max       36    /* 号上限（不含） */
+/* ---- 第六十三轮 63.0-pm：用户态抢占式调度 ----
+ * preempt(enable)：enable=1 开启用户进程抢占调度（fork 的子立即入 runqueue、
+ * 定时器在 EL0 边界按时间片轮转）；enable=0 关闭并回到合作式。返回 0 / -1。
+ * 纯开关，不改 0~35 任何分支，只在 svc_dispatch 末尾追加。 */
+#define SYS_preempt       36   /* preempt(int enable) -> 0 / -1 */
+
+/* ---- 第六十七轮 67.0-sec：用户态身份与 syscall 鉴权（syscall 38~42）----
+ * 把阶段 5 仅在 shell/fs 层生效的 DAC 身份下沉到每个 EL0 进程：
+ *   - 每进程 uid（pid=1 用 g_init_uid，子进程用 proc.uid），fork 继承；
+ *   - 每次进 svc 按当前进程 uid 注入 fs_setuid，返回前恢复 shell 身份；
+ *   - 老 syscall 0~36 在 root 下逐字不变，非 root 自动受 fs 层 DAC 约束。 */
+#define SYS_getuid        38   /* getuid() -> 当前进程 uid */
+#define SYS_geteuid       39   /* geteuid() -> 当前有效 uid（教学版同 getuid） */
+#define SYS_setuid        40   /* setuid(uid) -> root 可任意；非 root 只能设为自己 */
+#define SYS_chmod         41   /* chmod(path, mode) -> 0 / -1（属主或 root） */
+#define SYS_chown         42   /* chown(path, uid) -> 0 / -1（仅 root） */
+
+#define SYS_max       43    /* 号上限（不含） */
 
 /* 时间结构（16B，秒+纳秒，定长无指针） */
 struct utime {

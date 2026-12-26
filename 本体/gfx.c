@@ -37,6 +37,8 @@ static void (*G_redraw)(struct gfx_rect r);
 
 void gfx_init(void *fb, int w, int h, int stride)
 {
+    if (!fb || w <= 0 || h <= 0) return;
+    if (stride < w) stride = w;          /* 行跨度不能短于宽度，否则每行越界 */
     G_fb = (volatile u32 *)fb;
     G_w = w; G_h = h; G_stride = stride ? stride : w;
     G_clip_n = 1;
@@ -49,6 +51,11 @@ int gfx_ready(void)      { return G_fb != 0 && G_w > 0 && G_h > 0; }
 int gfx_width(void)      { return G_w; }
 int gfx_height(void)     { return G_h; }
 int gfx_screen_owned(void) { return G_owned; }
+uint32_t gfx_pixel_at(int x, int y)
+{
+    if (!G_fb || x < 0 || y < 0 || x >= G_w || y >= G_h) return 0;
+    return (uint32_t)(G_fb[y * G_stride + x] & 0x00ffffffu);
+}
 
 void gfx_take_screen(void)
 {
@@ -180,22 +187,26 @@ static int isqrt_small(int v)
 void gfx_roundrect(struct gfx_rect r, u32 rgb, int rad)
 {
     if (!G_fb) return;
-    r = drawable(r);
-    if (!gfx_rect_valid(r)) return;
+    /* 几何一律按「未裁剪」的原始矩形算，裁剪只交给 gfx_fill 逐行做。
+       60.0-X 修正：以前先 drawable() 再算圆角，局部重绘时 r.w/r.h 变成脏区的
+       宽高，圆角半径和缩进全被按小块重算 —— 脏区只盖窗口一角时就会出现直角
+       缺口或错位的圆弧。 */
+    struct gfx_rect o = gfx_rect_norm(r);
+    if (!gfx_rect_valid(o)) return;
     if (rad < 0) rad = 0;
-    if (rad > r.w / 2) rad = r.w / 2;
-    if (rad > r.h / 2) rad = r.h / 2;
-    if (rad == 0) { gfx_fill(r, rgb); return; }
-    if (r.h > 2 * rad)
-        gfx_fill((struct gfx_rect){r.x, r.y + rad, r.w, r.h - 2 * rad}, rgb);
+    if (rad > o.w / 2) rad = o.w / 2;
+    if (rad > o.h / 2) rad = o.h / 2;
+    if (rad == 0) { gfx_fill(o, rgb); return; }
+    if (o.h > 2 * rad)
+        gfx_fill((struct gfx_rect){o.x, o.y + rad, o.w, o.h - 2 * rad}, rgb);
     int rr = rad * rad;
     for (int y = 0; y < rad; y++) {
         int yy = rad - 1 - y;
         int off = rad - isqrt_small(rr - yy * yy);
-        int w = r.w - 2 * off;
+        int w = o.w - 2 * off;
         if (w <= 0) continue;
-        gfx_fill((struct gfx_rect){r.x + off, r.y + y, w, 1}, rgb);
-        gfx_fill((struct gfx_rect){r.x + off, r.y + r.h - 1 - y, w, 1}, rgb);
+        gfx_fill((struct gfx_rect){o.x + off, o.y + y, w, 1}, rgb);
+        gfx_fill((struct gfx_rect){o.x + off, o.y + o.h - 1 - y, w, 1}, rgb);
     }
 }
 
@@ -307,21 +318,38 @@ void gfx_cursor(int x, int y)
     }
 }
 
+/* 文本插入光标（I-beam）：热点在「I」的竖笔中心，用于地址栏/终端等可输入区 */
+void gfx_cursor_ibeam(int x, int y)
+{
+    if (!G_fb) return;
+    gfx_fill((struct gfx_rect){x-3, y,     7, 2}, 0x14141C);   /* 上横（描边） */
+    gfx_fill((struct gfx_rect){x-2, y+1,   5, 1}, 0xFFFFFF);
+    gfx_fill((struct gfx_rect){x-1, y+2,   3, 12}, 0x14141C);  /* 竖笔 */
+    gfx_fill((struct gfx_rect){x,   y+3,   1, 10}, 0xFFFFFF);
+    gfx_fill((struct gfx_rect){x-3, y+14,  7, 2}, 0x14141C);   /* 下横（描边） */
+    gfx_fill((struct gfx_rect){x-2, y+14,  5, 1}, 0xFFFFFF);
+}
+
 /* 垂直线性渐变：逐行插值后整行批量填充（壁纸/标题栏/按钮立体感） */
 void gfx_vgrad(struct gfx_rect r, u32 top, u32 bottom)
 {
     if (!G_fb) return;
-    r = drawable(r);
-    if (!gfx_rect_valid(r)) return;
-    int h = r.h;
+    /* 渐变的 t 必须按原始高度算。以前先裁剪再取 h —— 脏区只有窗口一条时，
+       整条渐变被压缩进那条脏区，局部重绘会在壁纸/标题栏上留下色块。 */
+    struct gfx_rect o = gfx_rect_norm(r);
+    if (!gfx_rect_valid(o)) return;
+    struct gfx_rect c = drawable(o);
+    if (!gfx_rect_valid(c)) return;
+    int H0 = o.h;
     int r0=(int)((top>>16)&255), g0=(int)((top>>8)&255), b0=(int)(top&255);
     int r1=(int)((bottom>>16)&255), g1=(int)((bottom>>8)&255), b1=(int)(bottom&255);
-    for (int i = 0; i < h; i++) {
-        int t = h > 1 ? (i * 255) / (h - 1) : 0;
-        u32 c = GFX_RGB(r0 + (r1 - r0) * t / 255,
-                        g0 + (g1 - g0) * t / 255,
-                        b0 + (b1 - b0) * t / 255);
-        gfx_fill((struct gfx_rect){r.x, r.y + i, r.w, 1}, c);
+    for (int y = c.y; y < c.y + c.h; y++) {
+        int i = y - o.y;
+        int t = H0 > 1 ? (i * 255) / (H0 - 1) : 0;
+        u32 col = GFX_RGB(r0 + (r1 - r0) * t / 255,
+                          g0 + (g1 - g0) * t / 255,
+                          b0 + (b1 - b0) * t / 255);
+        gfx_fill((struct gfx_rect){c.x, y, c.w, 1}, col);
     }
 }
 
@@ -352,23 +380,24 @@ void gfx_blend(struct gfx_rect r, u32 rgb, int alpha)
 void gfx_blend_roundrect(struct gfx_rect r, u32 rgb, int rad, int alpha)
 {
     if (!G_fb || alpha <= 0) return;
-    r = gfx_intersect(G_clip[G_clip_n - 1], r);
-    r = gfx_clip(r, G_w, G_h);
-    if (!gfx_rect_valid(r)) return;
+    /* 同 gfx_roundrect：圆角几何按原始矩形算，gfx_blend 自己会裁剪。
+       阴影/毛玻璃底板都是局部重绘的常客，按脏区重算半径会让投影缺角。 */
+    struct gfx_rect o = gfx_rect_norm(r);
+    if (!gfx_rect_valid(o)) return;
     if (rad < 0) rad = 0;
-    if (rad > r.w / 2) rad = r.w / 2;
-    if (rad > r.h / 2) rad = r.h / 2;
-    if (rad == 0) { gfx_blend(r, rgb, alpha); return; }
-    if (r.h > 2 * rad)
-        gfx_blend((struct gfx_rect){r.x, r.y + rad, r.w, r.h - 2 * rad}, rgb, alpha);
+    if (rad > o.w / 2) rad = o.w / 2;
+    if (rad > o.h / 2) rad = o.h / 2;
+    if (rad == 0) { gfx_blend(o, rgb, alpha); return; }
+    if (o.h > 2 * rad)
+        gfx_blend((struct gfx_rect){o.x, o.y + rad, o.w, o.h - 2 * rad}, rgb, alpha);
     int rr = rad * rad;
     for (int y = 0; y < rad; y++) {
         int yy = rad - 1 - y;
         int off = rad - isqrt_small(rr - yy * yy);
-        int w = r.w - 2 * off;
+        int w = o.w - 2 * off;
         if (w <= 0) continue;
-        gfx_blend((struct gfx_rect){r.x + off, r.y + y, w, 1}, rgb, alpha);
-        gfx_blend((struct gfx_rect){r.x + off, r.y + r.h - 1 - y, w, 1}, rgb, alpha);
+        gfx_blend((struct gfx_rect){o.x + off, o.y + y, w, 1}, rgb, alpha);
+        gfx_blend((struct gfx_rect){o.x + off, o.y + o.h - 1 - y, w, 1}, rgb, alpha);
     }
 }
 
@@ -405,11 +434,13 @@ int gfx_text_w(const char *s)
     return w;
 }
 
-/* 画一个码点（含裁剪与背景填充）。返回绘制后的 x。 */
+/* 画一个码点（含裁剪与背景填充）。返回绘制后的 x。
+ * 位深由 fb_query_glyph 的 bpp 出参决定：ASCII 仍 1bpp（VGA 点阵，8px 下最锐），
+ * CJK 60.0-W 起是 4bpp（思源黑体 16 级灰度），边缘做 alpha 混合。 */
 static int glyph(int x, int y, u32 cp, u32 fg, u32 bg)
 {
-    const u8 *bmp; int w = 0, h = 0, rb = 0;
-    if (fb_query_glyph(cp, &bmp, &w, &h, &rb) != 0) { w = 8; h = 16; bmp = 0; }
+    const u8 *bmp; int w = 0, h = 0, rb = 0, bpp = 1;
+    if (fb_query_glyph(cp, &bmp, &w, &h, &rb, &bpp) != 0) { w = 8; h = 16; bmp = 0; bpp = 1; }
     /* 第四十七轮：整个字形只算一次可视范围，不再逐像素 gfx_clip。
        原实现每个亮点都要构造 1x1 矩形 → gfx_clip → gfx_hit，一个 8x16 字形
        最多 128 次裁剪；桌面满屏文字实测 9.5us/字，是渲染最大头。 */
@@ -427,9 +458,28 @@ static int glyph(int x, int y, u32 cp, u32 fg, u32 bg)
         for (int yy = cy0; yy < cy1; yy++) {
             const u8 *rowb = bmp + (yy - y) * rb;
             uint32_t *dst = base + (u64)(u32)yy * (u32)G_stride;
-            for (int xx = cx0; xx < cx1; xx++) {
-                int c = xx - x;
-                if ((rowb[c >> 3] >> (7 - (c & 7))) & 1) dst[xx] = fg;
+            if (bpp == 4) {
+                /* 4bpp：每字节两个像素（高 4 位在左）。实心/全透明像素走快路径，
+                   只有笔画边缘的 1..14 级要做三通道混合 —— 小字号大多数字形
+                   80% 以上像素是 0 或 15，实测混合开销只占一小部分。 */
+                for (int xx = cx0; xx < cx1; xx++) {
+                    int c = xx - x;
+                    u8 byte = rowb[c >> 1];
+                    int a = (c & 1) ? (byte & 0x0F) : (byte >> 4);
+                    if (!a) continue;
+                    if (a == 15) { dst[xx] = fg; continue; }
+                    u32 d = dst[xx];
+                    u32 A = (u32)a * 17, IA = 255 - A;
+                    u32 r = ((((fg >> 16) & 0xFF) * A + ((d >> 16) & 0xFF) * IA) >> 8) & 0xFF;
+                    u32 g = ((((fg >>  8) & 0xFF) * A + ((d >>  8) & 0xFF) * IA) >> 8) & 0xFF;
+                    u32 b = ((( fg        & 0xFF) * A + ( d        & 0xFF) * IA) >> 8) & 0xFF;
+                    dst[xx] = (r << 16) | (g << 8) | b;
+                }
+            } else {
+                for (int xx = cx0; xx < cx1; xx++) {
+                    int c = xx - x;
+                    if ((rowb[c >> 3] >> (7 - (c & 7))) & 1) dst[xx] = fg;
+                }
             }
         }
         __asm__ volatile("" ::: "memory");
@@ -459,12 +509,72 @@ int gfx_text(int x, int y, const char *s, u32 fg, u32 bg)
 }
 
 /* ---- 脏矩形 ---- */
+
+/* 第六十二轮：位图缩放绘制（最近邻）。src 为 0x00RRGGBB 的像素数组，
+ * 从顶行开始、每行 sw 像素；dst 为目标矩形。直接写帧缓冲，不走逐像素 gfx_fill。
+ * stretch=1 拉伸填满 dst；stretch=2 等比裁切铺满（壁纸用）。 */
+void gfx_image_draw(const u32 *src, int sw, int sh, struct gfx_rect dst, int stretch)
+{
+    if (!G_fb || !src || sw <= 0 || sh <= 0 || !gfx_rect_valid(dst)) return;
+    struct gfx_rect r = drawable(dst);
+    if (!gfx_rect_valid(r)) return;
+    uint32_t *base = (uint32_t *)(uintptr_t)G_fb;
+    long sxa = (long)sw * 1000L / dst.w;     /* 每像素的源步长（千分之一） */
+    long sya = (long)sh * 1000L / dst.h;
+    int ox = 0, oy = 0;
+    if (stretch == 2) {                       /* 等比裁切：居中取最大内接区域 */
+        long sw2 = (long)dst.w * sh / dst.h;  /* 目标宽度对应的源宽 */
+        if (sw2 > sw) {                       /* 源太宽 → 裁左右 */
+            ox = (int)((sw - (long)sh * dst.w / dst.h) / 2);
+            if (ox < 0) ox = 0;
+            sxa = (long)sh * 1000L / dst.h;
+        } else {                              /* 源太高 → 裁上下 */
+            int sh2 = (int)((long)dst.h * sw / dst.w);
+            oy = (sh2 < sh) ? (sh - sh2) / 2 : 0;
+            sya = (long)sh2 * 1000L / dst.h;  /* 只把裁出的纵向区域铺满目标 */
+        }
+        (void)sw2;
+    }
+    for (int y = r.y; y < r.y + r.h; y++) {
+        int sy = oy + (int)((long)(y - dst.y) * sya / 1000);
+        if (sy >= sh) sy = sh - 1;
+        if (sy < 0) sy = 0;
+        const u32 *srow = src + (long)sy * sw;
+        uint32_t *p = base + (u64)(u32)y * (u32)G_stride + (u32)r.x;
+        for (int x = r.x; x < r.x + r.w; x++) {
+            int sx = ox + (int)((long)(x - dst.x) * sxa / 1000);
+            if (sx >= sw) sx = sw - 1;
+            if (sx < 0) sx = 0;
+            *p++ = srow[sx];
+        }
+    }
+    __asm__ volatile("" ::: "memory");
+}
+
 void gfx_set_redraw(void (*fn)(struct gfx_rect r)) { G_redraw = fn; }
+
+/* 光标位图对外只读访问：virtio-gpu 驱动要用同一份图去定义宿主光标，
+   两处各写一份迟早会不一致（形状变了宿主那边还是旧的）。 */
+const char *const *gfx_cursor_rows(int *w, int *h)
+{
+    if (w) *w = CURSOR_W;
+    if (h) *h = CURSOR_H;
+    return CURSOR_BMP;
+}
+
+/* 提交钩子：ramfb 下"写内存即显示"，什么都不用做；
+   virtio-gpu 下必须显式把脏区 TRANSFER + FLUSH 给宿主。 */
+static void (*G_submit)(struct gfx_rect r);
+void gfx_set_submit(void (*fn)(struct gfx_rect r)) { G_submit = fn; }
 
 void gfx_damage(struct gfx_rect r)
 {
     gfx_dirty_add(G_dirty, &G_dirty_n, GFX_MAX_DIRTY, r, G_w, G_h);
 }
+
+/* 64.0-pw：查询当前是否有待提交脏区。桌面主循环据此判断
+   「本轮是否真的需要重绘 + 不能休眠」，避免空转轮询烧 CPU。 */
+int gfx_dirty_pending(void) { return G_dirty_n; }
 
 void gfx_present(void)
 {
@@ -480,5 +590,19 @@ void gfx_present(void)
         gfx_clip_push(batch[i]);
         G_redraw(batch[i]);
         gfx_clip_pop();
+    }
+    /* 重绘完再提交：整批脏区并成一个包围盒，一次 TRANSFER+FLUSH 推给宿主，
+       比逐个小矩形往返省得多（每个矩形都是两次 virtqueue 往返）。 */
+    if (G_submit) {
+        struct gfx_rect bb = gfx_rect_norm(batch[0]);
+        for (int i = 1; i < n; i++) {
+            struct gfx_rect r = gfx_rect_norm(batch[i]);
+            int x0 = bb.x < r.x ? bb.x : r.x;
+            int y0 = bb.y < r.y ? bb.y : r.y;
+            int x1 = (bb.x + bb.w) > (r.x + r.w) ? (bb.x + bb.w) : (r.x + r.w);
+            int y1 = (bb.y + bb.h) > (r.y + r.h) ? (bb.y + bb.h) : (r.y + r.h);
+            bb.x = x0; bb.y = y0; bb.w = x1 - x0; bb.h = y1 - y0;
+        }
+        if (gfx_rect_valid(bb)) G_submit(bb);
     }
 }

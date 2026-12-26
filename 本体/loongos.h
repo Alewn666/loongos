@@ -43,26 +43,54 @@ extern void kputdec(u32 v);
 /* kputhex2 在 nvme.c / virtio_scsi.c 曾有 extern 但全内核无定义、也无调用，
    属于历史遗留幽灵声明，不再导出。需要逐字节 hex 时用 kputhex。 */
 
-extern int  fb_query_glyph(u32 cp, const u8 **bmp, int *w, int *h, int *row_bytes);
+extern int  fb_query_glyph(u32 cp, const u8 **bmp, int *w, int *h, int *row_bytes, int *bpp);
 extern void fb_console_reset(void);
 extern void gfxterm_putc(char c);       /* 桌面期间捕获 uart 输出到图形终端历史 */
 extern void gfx_init(void *fb, int w, int h, int stride);
 extern int  gfx_screen_owned(void);
+
+/* ===================== virtio-gpu（显示 + 光标通报通道） ===================== */
+/* 有 virtio-gpu 就优先用它：它是唯一能把「guest 光标在哪」告诉宿主的通道，
+   宿主据此让 VNC/GTK 的本地光标与 guest 重合。失败则回退 ramfb。 */
+extern int  vgpu_present(void);
+extern int  vgpu_init(int w, int h);
+extern int  vgpu_ok(void);
+extern u32 *vgpu_fb(void);
+extern int  vgpu_width(void);
+extern int  vgpu_height(void);
+extern int  vgpu_stride(void);
+extern void vgpu_flush(int x, int y, int w, int h);
+extern void vgpu_cursor(int x, int y);
 
 /* ===================== 输入（kernel.c / usb_kbd.c / desktop.c） ===================== */
 extern void kbd_feed(char c);                       /* 带临界区塞进输入 ring */
 extern void mouse_feed_abs(int ax, int ay, int btn, int wheel);
 extern void mouse_feed_rel(int dx, int dy, int btn, int wheel);
 extern void mouse_reset(int x, int y);
+extern int  virtio_input_init(void);
+extern int  virtio_input_present(void);             /* virtio-mmio 输入设备探测 */
+extern void virtio_input_poll(void);             /* 每帧收 virtio-input 事件 */
 extern int  mouse_get(int *x, int *y, int *btn, int *wheel);
 extern int  mouse_pop_btn(int *state);  /* P3.2 按钮边沿事件：一次状态变化 */
 extern void mouse_cal_get(int *dx, int *dy);
 extern void mouse_cal_set(int dx, int dy);
+extern void mouse_cal_set_map(int x0, int x1, int y0, int y1);   /* 四点校准 */
+extern void mouse_cal_get_map(int *x0, int *x1, int *y0, int *y1);
+extern int  mouse_cal_is_default(void);
+extern void mouse_cal_reset(void);
+extern void mouse_raw(int *ax, int *ay);   /* 最近一次平板原始坐标（0..32767） */
 extern void desktop_hotkey_exit(void);             /* Ctrl+Shift+F1 */
+extern void desktop_hotkey_shot(void);             /* F12：截图并推送通知 */
 extern int  desktop_exit_requested(void);
 extern int  desktop_ring_peek_uart(void);          /* 串口让位检测 */
 extern int  desktop_ring_pop_kbd(char *c);
 extern void shell_dispatch_line(char *s);          /* 图形终端复用 shell 分发 */
+/* 62.0-ux：串口 shell 与图形终端共用的行编辑能力 */
+extern void shell_hist_push(const char *line);
+extern int  shell_hist_prev(const char *cur, char *out, int cap, int *idx);
+extern int  shell_hist_next(const char *cur, char *out, int cap, int *idx);
+extern int  shell_complete(const char *line, char *out, int cap);
+extern void shell_hist_dump(void);
 extern void usb_kbd_poll(void);
 
 /* ===================== 块设备（详见 blkdev.h） =====================
@@ -180,6 +208,24 @@ struct smp_job {
     volatile u64  seq;        /* 任务序号，从核凭它判断是否已经做过本轮 */
 };
 extern struct smp_job G_job;
+
+/* 71.0-smp B2：从核 EL0 用户态执行（共享用户地址空间 + 按核划分数据区/栈） */
+#define SMP_EL0_AREA  0x40380000UL   /* 用户区内的按核数据槽基址（USER_BASE..USER_END 内） */
+#define SMP_EL0_SLOT  256            /* 每核槽字节数：+0 cpu, +8 result, +16.. 输入 */
+#define SMP_EL0_STACK 0x403F0000UL   /* 每核用户栈顶基址（向下 4KB/核，避开 UARGS_ADDR） */
+struct smp_el0_job {
+    volatile int  active;       /* 1 = 本轮有 EL0 任务 */
+    volatile int  ncores;       /* 参与核数（含主核 CPU0） */
+    volatile u64  entry;        /* 用户 ELF 入口（已在共享用户 L3 中装载） */
+    volatile u64  seq;          /* 任务序号，从核凭它认领 */
+    volatile u64  done_by[4];   /* 每核写成 seq，无跨核 RMW 竞争 */
+    volatile u64  svc[4];       /* 各核 EL0 SVC 次数 */
+    volatile u32  fault[4];     /* 各核 EL0 异常码（0=正常） */
+};
+extern struct smp_el0_job G_el0;
+extern int smp_el0_run(u64 entry, int ncores_limit, u64 timeout_ms);
+extern u64 smp_el0_result(int cpu);
+
 extern void smp_do_partition(int cpu);
 extern int  smp_job_run(int type, u32 iters, int ncores_limit);
 extern void smp_job_compute_seq(int type, u32 iters, int ncores_limit);

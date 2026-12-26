@@ -112,14 +112,13 @@ def main():
         "-kernel", KERNEL, "-display", "none", "-serial", "file:" + LOG,
         "-qmp", "unix:%s,server=on,wait=off" % QMP,
         "-device", "ramfb", "-device", "qemu-xhci,id=xhci",
-        "-fw_cfg", "name=opt/loongos.boot,string=classic",
         "-device", "usb-tablet,bus=xhci.0,port=1",
         "-device", "usb-mouse,bus=xhci.0,port=2",
         "-device", "usb-kbd,bus=xhci.0,port=3",
     ]
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        if not wait_log("图形桌面已就绪"):
+        if not wait_log("macOS 风格桌面已就绪"):
             print("FAIL 桌面未就绪（串口尾部：%r）" % open(LOG, "rb").read()[-200:])
             return 2
         q = Qmp(QMP)

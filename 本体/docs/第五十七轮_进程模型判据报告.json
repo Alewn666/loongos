@@ -1,12 +1,12 @@
 {
   "title": "LoongOS 第五十七轮 进程模型判据报告",
-  "kernel_md5": "6d4673493688a731782beb60e3f83ab2",
-  "elf_proc_md5": "614e5ab00c907d213c53c2674d53c352",
-  "generated": "2026-11-16 21:40:12",
+  "kernel_md5": "42fc565092d07e3221430e58b979c1ec",
+  "elf_proc_md5": "e35ac46c7e06b3f32cc010ab40d10e08",
+  "generated": "2026-12-23 21:48:44",
   "modes": {
     "TCG": {
       "mode": "TCG",
-      "cmd": "qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a57 -m 256M -kernel /workspace/安卓/loongos/本体/kernel.elf -nographic -no-reboot",
+      "cmd": "qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a57 -m 256M -kernel /workspace/LoongOS_用户版_20261122_1437/kernel.elf -nographic -no-reboot",
       "u57proc": {
         "pid_before": "0x1",
         "shared_before": "0x1111",
@@ -52,7 +52,7 @@
         {
           "name": "5 老 syscall 程序仍体面退出 code=0（0~21 零扰动）",
           "ok": true,
-          "detail": "_self_rc=0\n[R55] chk kill_self_ok ok\n[R55] stat_badptr_rc=-1\n[R55] chk stat_reject_badptr ok\n[R55] PASS=35\n[R55] FAIL=0\n[R55] ==== u55test done ====\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，shell 继续\n\n> "
+          "detail": "_reject_badptr ok\n[R55] PASS=35\n[R55] FAIL=0\n[R55] ==== u55test done ====\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x0000000040308e28\n\n> "
         },
         {
           "name": "6 u57proc.elf 经 b64 注入字节数一致",
@@ -62,12 +62,12 @@
         {
           "name": "7 ls /home 含新程序",
           "ok": true,
-          "detail": "ls /home\n\nd  .\n\nd  ..\n\nf  readme.txt  214B\n\nd  demo\n\nf  u55test  11296B\n\nf  u57proc  9576B\n\n> "
+          "detail": "ls /home\n\nd  .\n\nd  ..\n\nf  readme.txt  214B\n\nf  dino.png  146783B\n\nd  demo\n\nf  u55test  11296B\n\nf  u57proc  9576B\n\n> "
         },
         {
           "name": "8 用户程序跑完并体面退出 code=0（无 EL0 fault）",
           "ok": true,
-          "detail": "red_w=0x2222\n[R57] child_shared_r=0x2222\n[R57] child_pid=2\n[R57] child_exit\n[R57] wait_ret=2\n[R57] status=7\n[R57] shared_after=0x1111\n[R57] pid_after=1\n[R57] pass=5\n[R57] fail=0\n[R57] done\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，shell 继续\n\n> "
+          "detail": "\n[R57] wait_ret=2\n[R57] status=7\n[R57] shared_after=0x1111\n[R57] pid_after=1\n[R57] pass=5\n[R57] fail=0\n[R57] done\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403081e0\n\n> "
         },
         {
           "name": "9 自报 pass=5 且 fail=0",
@@ -122,12 +122,12 @@
         {
           "name": "18 二次 run 同样 pass=5 fail=0（跨 run 进程表干净可复用）",
           "ok": true,
-          "detail": "] wait_ret=2\n[R57] status=7\n[R57] shared_after=0x1111\n[R57] pid_after=1\n[R57] pass=5\n[R57] fail=0\n[R57] done\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，shell 继续\n\n> "
+          "detail": "7] pass=5\n[R57] fail=0\n[R57] done\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x00000000403081e0\n\n> "
         },
         {
           "name": "19 mmstat audit=0（子进程页全部回收，堆无泄漏）",
           "ok": true,
-          "detail": "mmstat\n\n[mm ] heap   = 0x0000000042000000 bytes=8388608 page=4096B\n\n[mm ] pages  = 2048 free=2040 used=8\n\n[mm ] objs   = live=2 used_bytes=16384 peak_bytes=188416\n\n[mm ] counts = alloc=45 free=43 fail"
+          "detail": "mmstat\n\n[mm ] heap   = 0x0000000042000000 bytes=8388608 page=4096B\n\n[mm ] pages  = 2048 free=2043 used=5\n\n[mm ] objs   = live=2 used_bytes=6664 peak_bytes=2112008\n\n[mm ] counts = alloc=517 free=515 fa"
         },
         {
           "name": "20 结束后 res 健康计数全 0（进程切换未触发异常）",
@@ -142,17 +142,5 @@
         "failed": []
       }
     }
-  },
-  "iso_md5": "11fd226738a7780c4a87632f517f11c7",
-  "github_commits": [
-    "c3562b0",
-    "5f36878"
-  ],
-  "sync": {
-    "github": "pushed 75bf138..5f36878..f224b6b",
-    "nas": "已同步 2026-11-16 22:12：sync_nas.py 新增/更新39·跳过65·失败0；入口 114.66.28.185:56484（此前误探 192.168.1.1）；远端5项md5复核全一致(VERIFY_ALL_OK)",
-    "nas_verify": "ISO 11fd226738a7 / proc.c 9e23bd69b73e / proc.h c6f1f4e550eb / test_round57.py a13808ff503c / kernel.elf 6d4673493688 本地=远端",
-    "sync_note": "早期记录「NAS 未通」系误探错误地址所致，已在本轮通道恢复后补同步，历史留痕不篡改、以追加补记说明",
-    "kvm": "未执行：宿主x86_64无aarch64 KVM；本轮仅同步，未在NAS启动判据；KVM列=—"
   }
 }

@@ -221,8 +221,8 @@ static int vb_init_modern(void)
         u32 d1 = cfg_rd(bus, dev, fn, (int)((cap + 4) & 0xfc));
         u32 baridx = d1 & 0xff;
         u32 off = cfg_rd(bus, dev, fn, (int)((cap + 8) & 0xfc));
-        if (id == 0x09) {
-            u64 base = bars[baridx & 7];
+        if (id == 0x09 && baridx < 6) {
+            u64 base = bars[baridx];
             if (base) {
                 if (cfgtype == VIRTIO_PCI_CAP_COMMON_CFG)      vb_common = base + off;
                 else if (cfgtype == VIRTIO_PCI_CAP_NOTIFY_CFG) {
@@ -324,6 +324,7 @@ int vb_init(void)
     kputs(")，回退 legacy … ");
     if (vbl_init() == 0) {
         vb_use_legacy = 1;
+        vb_ok = 1;                 /* present() 必须能看到 legacy 设备 */
         kputs("✅ legacy 可用\n");
         return 0;
     }
@@ -333,7 +334,10 @@ int vb_init(void)
 
 int  vb_modern_only(void) { return 0; }
 int  vb_dev_present(void) { return vb_ok; }
-u64  vb_dev_capacity_sectors(void) { return vb_cap_sec; }
+u64  vb_dev_capacity_sectors(void)
+{
+    return vb_use_legacy ? (vbl_capacity_bytes() / 512ull) : vb_cap_sec;
+}
 u64  vb_dev_capacity_bytes(void)
 {
     /* 历史：vb_ok 为真时走这里；capacity_sectors 用 vb_cap_sec、bytes 在 legacy

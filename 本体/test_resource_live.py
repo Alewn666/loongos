@@ -28,7 +28,7 @@ import json
 import socket
 import subprocess
 
-ROOT = "/workspace/安卓/loongos/本体"
+ROOT = os.path.dirname(os.path.abspath(__file__))
 KERNEL = os.environ.get("KERNEL", os.path.join(ROOT, "kernel.elf"))
 ELF = KERNEL
 LOG = "/tmp/loongos_reslive.log"
@@ -138,18 +138,27 @@ def main():
            "-display", "none", "-serial", "file:" + LOG,
            "-qmp", "unix:%s,server=on,wait=off" % QMP,
            "-device", "ramfb", "-device", "qemu-xhci,id=xhci",
-           "-fw_cfg", "name=opt/loongos.boot,string=classic",
            "-device", "usb-tablet,bus=xhci.0,port=1",
            "-device", "usb-mouse,bus=xhci.0,port=2",
-           "-device", "usb-kbd,bus=xhci.0,port=3"]
+           "-device", "usb-kbd,bus=xhci.0,port=3",
+           # 本用例验的是**老自研桌面**（desktop.c）的功耗管理：g_desktop_active、
+           # g_wake_hz 自适应降档（ACTIVE 10Hz / IDLE 250Hz / DEEP 120Hz）、wfi 命中率。
+           # macOS 桌面不走这套状态机，默认桌面一改，这些符号就恒为 0 → 全项误判。
+           # 因此这里显式要求 classic 桌面。
+           "-fw_cfg", "name=opt/loongos.boot,string=classic"]
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     results = {}
     try:
-        # 等桌面就绪
+        # 等桌面就绪。两种桌面都要认：默认是 macOS 风格（macdesktop.c 打
+        # "[desk] 帧缓冲就绪，进入 macOS 桌面"），fw_cfg 指定 classic 时才是
+        # 老自研桌面（desktop.c 打 "[desktop] 图形桌面已就绪…"）。
+        # 以前只认后者，默认桌面一改就永远等不到、直接 return 2。
+        READY_KEYS = ("图形桌面已就绪", "帧缓冲就绪，进入 macOS 桌面")
         ready = False
         for _ in range(120):
             try:
-                if "图形桌面已就绪" in open(LOG, "rb").read().decode("utf8", "replace"):
+                txt = open(LOG, "rb").read().decode("utf8", "replace")
+                if any(k in txt for k in READY_KEYS):
                     ready = True
                     break
             except OSError:

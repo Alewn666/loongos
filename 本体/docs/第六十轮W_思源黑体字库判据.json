@@ -1,0 +1,92 @@
+{
+  "版本": "60.0-W",
+  "日期": "2026-11-21",
+  "主题": "中文字库换成思源黑体，1bpp 点阵升级为 4bpp 灰度",
+  "来源": "用户实测反馈：『优化一下中文字体。把中文的字体改成思源黑体。这个字体。https://github.com/adobe-fonts/source-han-sans』",
+  "字体": {
+    "名称": "Source Han Sans SC Regular（思源黑体 简体中文 常规体）",
+    "版本": "Version 2.005;addfeatures 5.0.0b21",
+    "上游": "https://github.com/adobe-fonts/source-han-sans",
+    "许可": "SIL Open Font License 1.1（Copyright 2014-2021 Adobe, Reserved Font Name 'Source'）",
+    "渲染": "freetype-py，ppem=16，FT_LOAD_TARGET_LIGHT，量化到 4bpp（alpha 0..15）",
+    "字形数": 969,
+    "每字字节": 128,
+    "位图总量": "124,032 B（969x128；旧 966x32 = 30,912 B，+93,120 B）"
+  },
+  "内核": {
+    "elf_md5": "d063dcb2a7a3081873729646a436278e",
+    "elf_size": "2,056,232 B",
+    "编译": "sh build.sh 成功，guard 四项通过",
+    "上界余量": "40.0KB (40960B)，充裕（USER_BASE 0x40244000→0x40264000）",
+    "段大小": ".text 264.5KB / .rodata 168.2KB（原 77.2KB）/ .data 36.2KB / .bss 1392.0KB"
+  },
+  "改动": [
+    {
+      "项": "★ 字库格式：1bpp 点阵 → 4bpp 灰度（核心）",
+      "文件": "font_cjk.h / tools/gen_font.py",
+      "前": "16x16 1bpp，每字 32 字节，笔画非黑即白；16px 下横竖笔画一旦落在半像素就整片粘连（『操』『藏』最明显）",
+      "后": "16x16 4bpp，每字 128 字节，每字节两像素（高 4 位在左）；alpha 1..14 的中间调占 40.6%，实心 11.3%，边缘真正做了抗锯齿"
+    },
+    {
+      "项": "渲染管线支持 4bpp 混合",
+      "文件": "gfx.c glyph()",
+      "前": "只认 bmp[r*row_bytes + c/8] 的位测试，逐像素二值上色",
+      "后": "fb_query_glyph 增加 bpp 出参；4bpp 走三通道 alpha 混合，a=0 跳过 / a=15 直写（小字号 80%+ 像素是这两类，混合只发生在笔画边缘）；ASCII 仍走 1bpp 快路径"
+    },
+    {
+      "项": "控制台同步灰度",
+      "文件": "kernel.c fb_draw_cp()",
+      "前": "读 g->bmp[r*2]/[r*2+1] 逐位画白",
+      "后": "读 8 字节/行，按 alpha 上白 v=a*17；缺字从实心竖条改成空心框；串口/Classic Desktop 的中文与控制台一致"
+    },
+    {
+      "项": "生成器重写（可复现）",
+      "文件": "tools/gen_font.py",
+      "前": "PIL + NotoSansCJK，只做增量补字；注释写死『勿全量重生成，会顶穿预算』",
+      "后": "freetype-py + 思源黑体，支持 --font 全量重建 / 默认增量补 EXTRA / --check 缺字门禁；解析旧字库保留位图（增量只覆盖新字）；写入前检查空字形比例，>50% 直接拒绝（防『增量把旧字形清空』）"
+    },
+    {
+      "项": "用户区上移 128KB",
+      "文件": "kernel.c USER_BASE / build.sh UCFLAGS",
+      "前": "USER_BASE 0x40244000，-Ttext=0x40248000，余量只剩 4KB",
+      "后": "USER_BASE 0x40264000，-Ttext=0x40268000；fill_pt / cmd_run 校验 / l3_user 映射都按宏自动跟随，余量回到 40KB"
+    },
+    {
+      "项": "关于本机文案",
+      "文件": "macdesktop.c",
+      "前": "版本 60.0-V / 内存余量 4KB · 字库 965 字",
+      "后": "版本 60.0-W / 内存余量 40KB · 字库 969 字 / 新增一行『字体 思源黑体（16px 灰度）』"
+    },
+    {
+      "项": "许可合规",
+      "文件": "FONT_LICENSE.md",
+      "前": "无字体来源说明",
+      "后": "记录字体名称/版本/版权/OFL 1.1 要点；仓库只提交点阵不含 OTF；说明兜底为同源的 Noto Sans CJK SC"
+    },
+    {
+      "项": "顺手修：finder_maxcol 告警",
+      "文件": "macdesktop.c",
+      "前": "if(maxp<3)maxp=3; if(maxp>6)maxp=6; 单行触发 -Wmisleading-indentation",
+      "后": "拆成两行，构建零告警"
+    }
+  ],
+  "判据": {
+    "test_font_w.py": "13/13 PASS（字库格式 6 + 源码覆盖 1 + ELF 大小 1 + 真实屏幕灰阶 4 + 截图 1）",
+    "test_desktop_v.py": "43/43 PASS",
+    "test_desktop_u.py": "25/25 PASS",
+    "回归套件": "13 套全绿：macdesktop 10、boot_desktop 3、round60 16、P2 8、P3 T1 5/5 + T3 0.829ms、mousemove、framebuffer、drag_render、interact 10、apps 22、newapps 20、minimize、kbd_w"
+  },
+  "关键数字": {
+    "rodata": "77.2KB → 168.2KB（+91.0KB）",
+    "上界余量": "4KB → 40KB",
+    "字库": "966 字 × 32B → 969 字 × 128B",
+    "中文抗锯齿像素占比": "alpha 1..14 = 40.6%",
+    "屏幕实测灰阶": "菜单栏 21 级 / 备忘录正文 16 色（1bpp 时只有 2 色）"
+  },
+  "已知限制": [
+    "ASCII 仍是 8x16 1bpp VGA 点阵：8px 宽度放矢量西文会糊，保持点阵更锐；中英混排时英文略粗于中文",
+    "字号固定 16px，没有粗体/斜体/字号分级（渲染管线只认一套位图）",
+    "字库只覆盖界面实际用到的 969 个码点，不是全字集；新增中文需重跑 gen_font.py",
+    "聚焦搜索仍只吃 ASCII（无输入法框架）"
+  ]
+}

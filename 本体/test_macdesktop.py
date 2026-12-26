@@ -29,6 +29,7 @@ for p in (SER, QMP):
 W, H = 800, 600
 MA_FINDER, MA_LAUNCH, MA_SAFARI, MA_NOTES, MA_TERM = 0, 1, 2, 3, 4
 OK = [0]; FAIL = [0]
+WINSZ = 0
 
 def check(name, ok, detail=""):
     if ok: OK[0]+=1; print("  [ok] %s %s" % (name, detail))
@@ -135,12 +136,14 @@ def main():
     # （宿主 gcc，与内核同 ABI 布局）
     open("/tmp/off.c","w").write(
         '#include "macwm.h"\n#include <stdio.h>\n#include <stddef.h>\n'
-        'int main(){printf("%zu %zu",offsetof(struct mac_state,active_app),'
-        'offsetof(struct mac_state,wins[0].b.x));return 0;}\n')
+        'int main(){printf("%zu %zu %zu %zu",offsetof(struct mac_state,active_app),'
+        'offsetof(struct mac_state,wins[0].b.x),sizeof(struct mac_win),'
+        'offsetof(struct mac_state,dock_mask));return 0;}\n')
     subprocess.check_call(["cc","-I",ROOT,"/tmp/off.c","-o","/tmp/off"])
     offs = subprocess.check_output(["/tmp/off"]).decode().split()
-    ACTIVE_OFF, WIN0X_OFF = int(offs[0]), int(offs[1])
-    print("    active_app 偏移=%d  wins[0].b.x 偏移=%d" % (ACTIVE_OFF, WIN0X_OFF))
+    global WINSZ
+    ACTIVE_OFF, WIN0X_OFF, WINSZ, DMASK_OFF = int(offs[0]), int(offs[1]), int(offs[2]), int(offs[3])
+    print("    active_app 偏移=%d  wins[0].b.x 偏移=%d  sizeof(mac_win)=%d" % (ACTIVE_OFF, WIN0X_OFF, WINSZ))
 
     cmd=["qemu-system-aarch64","-machine","virt,gic-version=2","-cpu","cortex-a57",
          "-m","256","-smp","1","-kernel",KERNEL,"-display","none",
@@ -164,9 +167,10 @@ def main():
         png=q.shot("macdesktop_main")
         check("screendump 截图成功", os.path.getsize(png)>3000, png)
 
-        # Dock 居中：10 App + 1 废纸篓 = 11 项，每项 40+5=45 宽，前后各留 8
-        # total=11*45-5+16=506，x0=(800-506)/2=147；Safari 序号 2
-        dock_x0 = (W - (11*45 - 5 + 16)) // 2
+        # Dock 项数从 dock_mask 现读（音乐/邮件已从 Dock 摘除，不能再按 11 项写死）
+        dm = q.r32("g_ms", DMASK_OFF) & 0xFFFF
+        dock_n = bin(dm).count("1")              # 只有 App；废纸篓已按「样子货清零」移除
+        dock_x0 = (W - (dock_n*45 - 5)) // 2   # 与 dock_x0() 同源
         safari_x = dock_x0 + 2*45 + 20
         safari_y = H - 62 + 10 + 20          # dock_y0 + 半图标
         # Dock 点击 Safari → 激活
@@ -178,22 +182,26 @@ def main():
         q.click(782, 500)
         time.sleep(0.3)
         check("点桌面空白→Finder", active(q)==MA_FINDER, "before=%s active_app=%s"%(before,active(q)))
-        # 点 Safari 窗口标题栏 → 重新激活 Safari（焦点联动）
-        # Safari 首窗 b=(70,54,520,340)，标题栏 y=54~80，避开 x=80~132 的三色按钮
-        q.click(300, 66)
+        # 60.0-X：Safari 位置由逻辑层按「上层窗口 +34,+26」摆并夹回屏内，
+        # 判据不再写死 (124,86)，直接读 wins[1].b 的 x/y 再点标题栏中部。
+        safari_x_off = WIN0X_OFF + WINSZ
+        sx = q.r32("g_ms", safari_x_off) & 0xFFFF
+        sy = q.r32("g_ms", safari_x_off + 2) & 0xFFFF
+        q.click(sx + 300, sy + 13)
         time.sleep(0.3)
         check("点窗口触发 active_app 联动", active(q)==MA_SAFARI, "active_app=%s"%active(q))
 
-        # 拖动窗口：Safari(窗口0) 标题栏按住拖右 80px，b.x 应增大
-        bx_before = q.r32("g_ms", WIN0X_OFF) & 0xFFFF
-        q.abs_move(300, 66); time.sleep(0.1)
+        # 拖动窗口：从标题栏中部往左上拖 40/40（右下已贴边，往右下拖会被夹住不动）。
+        time.sleep(0.7)                  # 过掉双击窗口，否则第二次按下算双击
+        bx_before = q.r32("g_ms", safari_x_off) & 0xFFFF
+        q.abs_move(sx + 300, sy + 13); time.sleep(0.1)
         q.btn(True); time.sleep(0.1)
-        q.abs_move(360, 66); time.sleep(0.1)
-        q.abs_move(380, 70); time.sleep(0.15)
+        q.abs_move(sx + 280, sy - 8); time.sleep(0.1)
+        q.abs_move(sx + 260, sy - 27); time.sleep(0.15)
         q.btn(False); time.sleep(0.3)
-        bx_after = q.r32("g_ms", WIN0X_OFF) & 0xFFFF
+        bx_after = q.r32("g_ms", safari_x_off) & 0xFFFF
         check("拖标题栏移动窗口", bx_after != bx_before,
-              "b.x %d -> %d" % (bx_before, bx_after))
+              "wins[1].b.x %d -> %d" % (bx_before, bx_after))
 
         q.shot("macdesktop_after_clicks")
 

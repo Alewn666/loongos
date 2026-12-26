@@ -284,7 +284,7 @@ static int e1_send(struct nic *n, const u8 *frame, int len)
     for (u64 spin = 0; spin < 2000000ull; spin++) {
         u16 tdh = (u16)rd32(b + E1_TDH);
         u16 tdt = (u16)rd32(b + E1_TDT);
-        int used = (int)(tdt - tdh) % E1_N;
+        u32 used = (u32)(u16)(tdt - tdh) & (E1_N - 1);   /* 无符号回绕，避免负数取模恒 < 7 */
         if (used < E1_N - 1) break;
         if (spin == 1999999ull) return -3;
     }

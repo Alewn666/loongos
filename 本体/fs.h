@@ -45,7 +45,7 @@ struct inode {
     u32 size;                 /* 字节数 */
     u64 mtime;                /* 秒（用 tick/10） */
     u64 direct[10];           /* 10 个直接块 */
-    u64 indirect;             /* 一个间接块（512 个块号）→ 最大文件 2MB+40KB */
+    u64 indirect;             /* 一个间接块（1024 个块号）→ 最大文件 4MB+40KB */
     /* 第五十四轮：复用 16B 补齐位的前 8B 存「真实墙钟 Unix 秒」。
        inode 总大小仍 128B、磁盘布局逐字节不变；mtime 继续是开机秒数
        （tick/10），stat/ls 的既有输出与 golden_behavior.txt 保持逐字一致。 */

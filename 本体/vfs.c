@@ -62,7 +62,11 @@ static void ob_num_r(struct obuf *o, u64 v, u32 width)
     for (u32 i = n; i < width; i++) ob_putc(o, ' ');
     for (u32 i = 0; i < n; i++) ob_putc(o, b[i]);
 }
-static void ob_finish(struct obuf *o) { o->p[o->len < o->cap ? o->len : o->cap - 1] = 0; }
+static void ob_finish(struct obuf *o)
+{
+    if (!o || !o->p || o->cap == 0) return;       /* cap=0 时 cap-1 会写 p[-1] */
+    o->p[o->len < o->cap ? o->len : o->cap - 1] = 0;
+}
 
 /* ---------- 挂载表 ---------- */
 static struct vfsmount g_mounts[VFS_MMAX];
@@ -126,6 +130,7 @@ u32 vfs_mount_count(void)
 int vfs_resolve(const char *path, struct vfsmount **m, char *rel, u32 relcap)
 {
     if (!path || path[0] != '/' || !m) return 0;
+    if (!rel || relcap == 0) return 0;            /* 不允许调用方传 0 容量 */
     struct vfsmount *best = 0;
     u32 bestlen = 0;
     for (u32 i = 0; i < VFS_MMAX; i++) {

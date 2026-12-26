@@ -88,7 +88,9 @@ static inline void sbar(void)         { __asm__ volatile("dsb sy" ::: "memory");
 static int    rng_ok;
 static u64    rng_common, rng_notify, rng_isr, rng_devcfg;
 static u32    rng_notify_mul, rng_notify_off;
-static u8     rng_page[RNG_PAGE_SZ] __attribute__((aligned(4096), section(".bss.align4k")));
+static u8     rng_page[RNG_PAGE_SZ] __attribute__((aligned(4096)));
+static int    rng_pending;              /* 上次请求超时，设备可能仍占用 desc[0] */
+static u16    rng_wait_used;            /* 提交时的 used->idx，用于判断旧请求是否完成 */
 
 struct rng_desc { u64 addr; u32 len; u16 flags; u16 next; };
 static struct rng_desc *rng_desc = (struct rng_desc *)(rng_page + OFF_DESC);
@@ -99,8 +101,8 @@ static volatile u32 *ecam(int bus, int dev, int fn, int reg)
     return (volatile u32 *)(PCI_ECAM_BASE + ((u64)bus << 20) + ((u64)dev << 15)
                             + ((u64)fn << 12) + (reg & 0xffc));
 }
-static u32 cfg_rd(int b, int d, int f, int r) { return *ecam(b, d, f, r); }
-static void cfg_wr(int b, int d, int f, int r, u32 v) { *ecam(b, d, f, r) = v; sbar(); }
+static u32 cfg_rd(int b, int d, int f, int r) { return rd32((u64)ecam(b, d, f, r)); }
+static void cfg_wr(int b, int d, int f, int r, u32 v) { wr32((u64)ecam(b, d, f, r), v); sbar(); }
 
 static int rng_find(int *ob, int *od, int *of)
 {
@@ -141,6 +143,14 @@ int rng_get(void *buf, u32 len)
 
     u16 *avail = (u16 *)(rng_page + OFF_AVAIL);
     u16 *used  = (u16 *)(rng_page + OFF_USED);
+    /* 上次超时的请求若仍占着 desc[0]/avail 槽，先等它完成回收；
+       否则覆盖描述符会与设备并发读写同一项导致 used 环错乱。 */
+    if (rng_pending) {
+        sbar();
+        if (used[1] == rng_wait_used) return -3;   /* 仍 in-flight，暂不复用队列 */
+        (void)rd32(rng_isr);
+        rng_pending = 0;
+    }
     /* 描述符[0]：纯设备可写，指向数据缓冲 */
     rng_desc[0].addr = (u64)(rng_page + OFF_DATA);
     rng_desc[0].len  = len;
@@ -149,6 +159,8 @@ int rng_get(void *buf, u32 len)
     sbar();
 
     u16 slot = avail[1] % RNG_QDEPTH;
+    u16 before = used[1];                 /* 必须先采样，notify 后设备可能同步完成 */
+    rng_wait_used = before;
     avail[2 + slot] = 0;                  /* ring 头 = desc[0] */
     sbar();
     avail[1]++;                           /* idx++ */
@@ -156,17 +168,20 @@ int rng_get(void *buf, u32 len)
     wr16(rng_notify + (u64)rng_notify_off * (rng_notify_mul ? rng_notify_mul : 1), 0);
     sbar();
 
-    u16 before = used[1];
     for (u64 spin = 0; spin < 60000000ull; spin++) {
         sbar();
         if (used[1] != before) {
             (void)rd32(rng_isr);
+            u16 up = before % RNG_QDEPTH;
+            u32 *ue = (u32 *)(rng_page + OFF_USED + 4 + 8 * up);
+            if (ue[0] != 0 || ue[1] < len) return -2;   /* 错 completion 不能接受 */
             u8 *d = (u8 *)buf;
             for (u32 i = 0; i < len; i++) d[i] = rng_page[OFF_DATA + i];
             return (int)len;
         }
     }
-    return -2;                            /* 超时 */
+    rng_pending = 1;                      /* 超时：不立即复用队列，等设备完成旧请求 */
+    return -2;
 }
 
 int rng_init(void)
@@ -183,7 +198,7 @@ int rng_init(void)
 
     u32 lo = cfg_rd(bus, dev, fn, PCI_BAR0);
     u32 hi = cfg_rd(bus, dev, fn, PCI_BAR0 + 4);
-    u64 bars[6];
+    u64 bars[7] = {0,0,0,0,0,0,0};
     if ((lo & 0x6u) == 0x4u) bars[0] = ((u64)hi << 32) | (u64)(lo & 0xfffffff0u);
     else bars[0] = (u64)(lo & 0xfffffff0u);
     for (int i = 1; i < 6; i++) {
@@ -208,8 +223,8 @@ int rng_init(void)
         u32 d1 = cfg_rd(bus, dev, fn, (int)((cap + 4) & 0xfc));
         u32 baridx = d1 & 0xff;
         u32 off = cfg_rd(bus, dev, fn, (int)((cap + 8) & 0xfc));
-        if (id == 0x09) {
-            u64 base = bars[baridx & 7];
+        if (id == 0x09 && baridx < 6) {
+            u64 base = bars[baridx];
             if (base) {
                 if (cfgtype == VIRTIO_PCI_CAP_COMMON_CFG)      rng_common = base + off;
                 else if (cfgtype == VIRTIO_PCI_CAP_NOTIFY_CFG) {

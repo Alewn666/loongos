@@ -49,21 +49,47 @@ static void l_pkg_copy(struct loong_pkg *d, const struct loong_pkg *s)
     while (n--) *vd++ = *vs++;
 }
 
-/* ---- 版本比较：点分数字，缺段补 0，忽略前导 0 ---- */
+/* ---- 版本比较：点分数字，缺段补 0，忽略前导 0；
+   非数字后缀（如 -rc1）按字节确定性比较，任何输入都保证推进不卡死 ---- */
 int loong_vercmp(const char *a, const char *b)
 {
     if (!a || !b) return 0;
     const char *pa = a, *pb = b;
-    while (*pa || *pb) {
-        u32 va = 0, vb = 0;
-        while (l_isdigit(*pa)) { va = va * 10u + (u32)(*pa - '0'); pa++; }
-        while (l_isdigit(*pb)) { vb = vb * 10u + (u32)(*pb - '0'); pb++; }
-        if (va < vb) return -1;
-        if (va > vb) return 1;
-        if (*pa == '.') pa++;
-        if (*pb == '.') pb++;
+    for (;;) {
+        while (*pa == '.') pa++;
+        while (*pb == '.') pb++;
+        if (!*pa && !*pb) return 0;
+        if (l_isdigit(*pa) && l_isdigit(*pb)) {
+            const char *a0 = pa, *b0 = pb, *a1, *b1;
+            while (l_isdigit(*pa)) pa++;
+            while (l_isdigit(*pb)) pb++;
+            a1 = pa; b1 = pb;
+            while (a0 < a1 && *a0 == '0') a0++;
+            while (b0 < b1 && *b0 == '0') b0++;
+            int la = (int)(a1 - a0), lb = (int)(b1 - b0);
+            if (la != lb) return la < lb ? -1 : 1;
+            for (int i = 0; i < la; i++)
+                if (a0[i] != b0[i]) return a0[i] < b0[i] ? -1 : 1;
+            continue;
+        }
+        if (!*pa || !*pb) {                 /* 一方结束：数字缺段按 0 处理 */
+            const char *p = *pa ? pa : pb;
+            if (l_isdigit(*p)) {
+                const char *s = p;
+                while (l_isdigit(*p)) p++;
+                while (s < p && *s == '0') s++;
+                if (s == p) {               /* 剩余段全 0，视为相同 */
+                    if (*pa) pa = p; else pb = p;
+                    continue;
+                }
+                return *pa ? 1 : -1;
+            }
+            return *pa ? 1 : -1;
+        }
+        /* 非数字字符（或数字 vs 字母）：逐字符比较，保证双方都前进 */
+        if (*pa != *pb) return (unsigned char)*pa < (unsigned char)*pb ? -1 : 1;
+        pa++; pb++;
     }
-    return 0;
 }
 
 /* ---- 索引解析：Debian 风格 Packages，字段 Key: value，空行分条 ---- */
@@ -191,10 +217,15 @@ int loong_db_install(struct loong_db *db, const char *name,
     if (!db || !name || !ver || !path) return -1;
     int at = loong_db_find(db, name);
     if (at < 0) {
-        if (db->n >= LOONG_MAX_INSTALLED) return -1;
-        at = (int)db->n++;
+        for (u32 i = 0; i < db->n; i++)     /* 优先复用删除后的空洞，避免 n 被顶满 */
+            if (!db->ent[i].used) { at = (int)i; break; }
+        if (at < 0) {
+            if (db->n >= LOONG_MAX_INSTALLED) return -1;
+            at = (int)db->n++;
+        }
     }
     struct loong_inst *e = &db->ent[at];
+    l_zero(e, sizeof *e);
     l_copy(e->name, LOONG_NAME_LEN, name, (u32)l_strlen(name));
     l_copy(e->ver, LOONG_VER_LEN, ver, (u32)l_strlen(ver));
     l_copy(e->path, LOONG_FILE_LEN, path, (u32)l_strlen(path));

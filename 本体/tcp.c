@@ -69,6 +69,8 @@ static u64  t_timer_start;                /* 0 = 未计时 */
 static u64  t_tw_start;
 static u32  t_seq_synack;                 /* 被动打开时对方期望我们确认的值 */
 static u16  t_listen_port;
+static int  t_fin_queued;               /* RX 缓冲满时暂存 FIN 序号，待数据补齐再消费 */
+static u32  t_fin_seq;
 
 static void put16(u8 *p, u16 v) { p[0] = (u8)(v >> 8); p[1] = (u8)v; }
 static u16  get16(const u8 *p)  { return (u16)((p[0] << 8) | p[1]); }
@@ -134,6 +136,7 @@ static void tcp_reset_state(void)
     t_txlen = 0;
     t_timer_start = 0;
     t_retries = 0;
+    t_fin_queued = 0;
 }
 
 /* 主动连接；timeout_ms 内没建起来就失败 */
@@ -150,6 +153,7 @@ int tcp_connect(u32 ip, u16 port, int timeout_ms)
     t_rx_head = t_rx_len = 0;
     t_txlen = 0;
     t_retries = 0;
+    t_fin_queued = 0;
     t_state = TS_SYN_SENT;
 
     u64 freq = tcp_freq();
@@ -180,6 +184,9 @@ int tcp_send(const void *buf, int len)
     mcpy(t_txseg, buf, (u32)len);
     t_txlen = len;
     u32 base = t_snd_nxt;
+    /* 发送序号必须随数据推进，否则对端 ACK 的 ack 永远 > t_snd_nxt，
+       会被 tcp_rx 的 ACK 接受条件丢弃（纯发送路径只能靠收包捷径返回）。 */
+    t_snd_nxt += (u32)t_txlen;
     u64 freq = tcp_freq();
     t_retries = 0;
     for (;;) {
@@ -200,6 +207,7 @@ int tcp_send(const void *buf, int len)
 /* 接收：等到至少 1 字节，或超时返回 0，出错 -1 */
 int tcp_recv(void *buf, int max, int timeout_ms)
 {
+    if (max < 0) return -1;              /* 负长度不能进 memcpy/mcpy */
     u64 freq = tcp_freq();
     u64 deadline = tcp_cnt() + freq * (u64)timeout_ms / 1000ull;
     while (t_rx_len == 0) {
@@ -233,6 +241,8 @@ void tcp_close(void)
     if (t_state == TS_ESTAB || t_state == TS_CLOSE_WAIT) {
         u32 seq = t_snd_nxt;
         send_seg(seq, t_rcv_nxt, TCP_F_FIN | TCP_F_ACK, 0, 0, t_rip, t_rport, t_lport, t_myip);
+        /* FIN 占一个序号；ACK 条件与时序状态机都按 t_snd_nxt 比较。 */
+        t_snd_nxt = seq + 1;
         t_state = (t_state == TS_CLOSE_WAIT) ? TS_LAST_ACK : TS_FIN_WAIT1;
         u64 freq = tcp_freq();
         u64 dl = tcp_cnt() + freq / 2;
@@ -243,6 +253,22 @@ void tcp_close(void)
         }
     }
     tcp_reset_state();
+}
+
+/* 消费已按序到达的 FIN：确认并推进状态机 */
+static void tcp_fin_take(void)
+{
+    t_fin_queued = 0;
+    t_rcv_nxt += 1;
+    send_seg(t_snd_nxt, t_rcv_nxt, TCP_F_ACK, 0, 0, t_rip, t_rport, t_lport, t_myip);
+    if (t_state == TS_ESTAB) {
+        t_state = TS_CLOSE_WAIT;
+    } else if (t_state == TS_FIN_WAIT2) {
+        t_state = TS_TIME_WAIT;
+        t_tw_start = tick;
+    } else if (t_state == TS_FIN_WAIT1) {
+        t_state = TS_CLOSING;
+    }
 }
 
 /* ---- 收包 ---- */
@@ -280,6 +306,7 @@ void tcp_rx(const u8 *ip, int iplen)
         t_snd_una = t_snd_nxt = t_iss;
         t_seq_synack = seq;
         t_rx_head = t_rx_len = 0;
+        t_fin_queued = 0;
         send_seg(t_iss, t_rcv_nxt, TCP_F_SYN | TCP_F_ACK, 0, 0, t_rip, t_rport, t_lport, t_myip);
         t_snd_nxt = t_iss + 1;
         t_state = TS_SYN_RCVD;
@@ -322,8 +349,10 @@ void tcp_rx(const u8 *ip, int iplen)
     }
 
     /* 数据：严格按序收（乱序丢弃，靠对端重传） */
+    int in_order = 0;
     if (dlen > 0) {
         if (seq == t_rcv_nxt) {
+            in_order = 1;
             /* 【游标归一化】未读数据必须紧靠缓冲头，head 必须为 0。
                历史 bug：写入用 t_rx+t_rx_len、读取用 t_rx+t_rx_head，
                当应用读走一部分(head>0)后，新段写回 t_rx+len 会落进
@@ -354,21 +383,20 @@ void tcp_rx(const u8 *ip, int iplen)
         }
     }
 
-    /* FIN */
+    /* FIN：只有紧随全部已收数据之后才能消费。RX 缓冲满导致本段数据只收了
+       一部分时，先记住 FIN 序号；等应用读走数据、对端重传补齐后，
+       t_rcv_nxt 追上 t_fin_seq 再消费，避免把 FIN 丢掉或提前越过缺口。 */
     if (flags & TCP_F_FIN) {
-        if (seq + (u32)dlen == t_rcv_nxt) {
-            t_rcv_nxt += 1;
-            send_seg(t_snd_nxt, t_rcv_nxt, TCP_F_ACK, 0, 0, t_rip, t_rport, t_lport, t_myip);
-            if (t_state == TS_ESTAB) {
-                t_state = TS_CLOSE_WAIT;
-            } else if (t_state == TS_FIN_WAIT2) {
-                t_state = TS_TIME_WAIT;
-                t_tw_start = tick;
-            } else if (t_state == TS_FIN_WAIT1) {
-                t_state = TS_CLOSING;
-            }
+        u32 fin_seq = seq + (u32)dlen;
+        if (fin_seq == t_rcv_nxt) {
+            tcp_fin_take();
+        } else if (in_order && seq_lt(t_rcv_nxt, fin_seq)) {
+            t_fin_queued = 1;
+            t_fin_seq = fin_seq;
         }
     }
+    if (t_fin_queued && t_rcv_nxt == t_fin_seq)
+        tcp_fin_take();
 }
 
 /* TIME_WAIT 超时回收（由 net_poll 调用） */

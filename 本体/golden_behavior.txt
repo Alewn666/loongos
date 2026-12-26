@@ -27,8 +27,9 @@
 [auth] /etc/passwd + /etc/shadow（SHA-256 迭代哈希 x50000）+ /home/demo 已建
 [auth] 用户: root(0) / demo(#)；默认口令见文档（教学演示），whoami 看身份，su 切换
 [user] /bin/hello /bin/bad /bin/hang /bin/cat /bin/args 已装进内存盘（内嵌 ELF，run <路径> 可跑）
-[time] Generic Timer freq=0xADDRHz，10Hz 抢占式轮转
+[vin ] virtio-mmio 输入设备=0
 [usb ] 没找到 xHCI 控制器（虚拟机没插 USB 控制器？）
+[time] Generic Timer freq=0xADDRHz，10Hz 抢占式轮转
 [shell] help=命令清单；试试 ls /  cat /home/readme.txt  whoami  su demo
 > [net ] 开机自动联网：扫描多网卡…
 [net ] 发现 1 张网卡，自动选活动卡…
@@ -98,7 +99,7 @@ root (uid=0)
 >
 === CMD: df ===
 df
-RAM 盘: 已用 25 / 256 块（100 KB / # KB）
+RAM 盘: 已用 62 / 256 块（248 KB / # KB）
 >
 === CMD: ls ===
 ls

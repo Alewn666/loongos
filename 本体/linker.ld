@@ -47,12 +47,6 @@ SECTIONS
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
-        /* 阶段三扩容方案1（治本）：所有 4KB 对齐的设备缓冲（页表 / virtio 队列 /
-         * NVMe 之外的 DMA 页）统一收进 .bss.align4k，置于普通小变量之后、内核栈之前。
-         * 这样小变量再怎么重排都不会把整条对齐链顶后一页，±4KB 敏感度消除，
-         * 上界余量可预期（见 docs/内核空间预算与扩容指引.md 第六节）。 */
-        . = ALIGN(4096);
-        *(.bss.align4k)
         . = ALIGN(16);
         _stack_bottom = .;
         . += 32 * 1024;        /* 32KB 内核栈（64KB→40KB→32KB；阶段6③ 加了 virtio 队列 8KB+4KB 缓冲，给 bss 让出余量，
@@ -61,25 +55,14 @@ SECTIONS
         __bss_end = .;
     } :data
 
-    /* NVMe DMA 区（2026-11-08 新增）
-     * ------------------------------------------------------------------
-     * 为什么必须单独一段、且放在内核栈之后：
-     *   1) NVMe 要求 ASQ/ACQ/IO SQ/IO CQ/DMA 缓冲全部 4KB 页对齐
-     *      （QEMU nvme_start_ctrl() 对 ASQ/ACQ 做 (page_size-1) 掩码检查）。
-     *   2) 本段整体 4KB 对齐，内部每页 4KB 对齐，天然满足要求。
-     *   3) **必须排在 .bss 之后**：.bss 里的成员按声明顺序排列，而内核栈
-     *      (_stack_bottom.._stack_top) 是在 .bss 成员**之后**才分配的。
-     *      若把 20KB 的 DMA 缓冲放进 .bss，链接器会把栈顶推到缓冲中间，
-     *      导致内核栈覆盖 DMA 缓冲（实测 nv_mem=0x401f4000 而
-     *      _stack_bottom=0x401f7010 → 直接踩坏队列）。
-     *      放在栈之后，两者彻底分开。
-     *   4) __bss_end 仍是内核 .bss 的真实上界（构建期 BSS 守卫读它），
-     *      本段在其之后，需要同时更新守卫的边界检查。
-     */
-    .nvmedma : ALIGN(4096) {
+    /* 打包补位：kernel.c 引用 __nvmedma_start/__nvmedma_end（nvme.c 把 DMA
+       缓冲放进 .nvmedma 段）。原快照的 linker.ld 缺这一段，导致链接 undefined。
+       放在 .bss/内核栈之后：它是内核占用的真实上界，kernel.c 用
+       __nvmedma_end > USER_BASE 做「内核别压到用户区」的守卫。 */
+    .nvmedma : ALIGN(0x1000) {
         __nvmedma_start = .;
-        KEEP(*(.nvmedma .nvmedma.*))
-        . = ALIGN(4096);
+        *(.nvmedma .nvmedma.*)
+        . = ALIGN(0x1000);
         __nvmedma_end = .;
     } :data
 

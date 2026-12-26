@@ -38,8 +38,10 @@ int main(void)
     ok2(s.ent[0].pid, 2u, "槽0 pid=2");
     ok2(s.ent[0].state, S_RUNNABLE, "add 后 RUNNABLE");
     ok2(s.ent[0].slice, SCHED_SLICE, "add 后 slice 满");
-    ok2(sched_add(&s, 5), 3, "add pid5 → 槽3（表刚好满）");
-    ok2(sched_add(&s, 6), -1, "表满 add 返回 -1");
+    /* 66.0-mp：动态填满 SCHED_NPROC 槽（4→8），不再写死「pid5 表满」 */
+    for (u32 i = 3; i < SCHED_NPROC; i++)
+        ok2(sched_add(&s, 2 + i), (int)i, "填满剩余调度槽");
+    ok2(sched_add(&s, 2 + SCHED_NPROC), -1, "表满 add 返回 -1");
     ok2(sched_add(&s, 2), -1, "重复 pid add 返回 -1");
     ok2(sched_add(&s, 0), -1, "pid=0 add 返回 -1");
 
@@ -68,22 +70,13 @@ int main(void)
     s.current = 0;
     ok2(sched_tick(&s), -1, "无 current，tick -1");
 
-    /* 5. 轮转公平性：4 个 RUNNABLE，连续 pick 应 0,1,2,3,0,1... 环形 */
+    /* 5. 轮转公平性：SCHED_NPROC 个 RUNNABLE，连续 pick 2*SCHED_NPROC 次环形回绕 */
     sched_init(&s);
-    sched_add(&s, 2); sched_add(&s, 3); sched_add(&s, 4); sched_add(&s, 5);
-    int seq[8];
-    for (int i = 0; i < 8; i++) {
+    for (u32 i = 0; i < SCHED_NPROC; i++) sched_add(&s, 2 + i);
+    for (int i = 0; i < (int)SCHED_NPROC * 2; i++) {
         struct sched_ent *e = sched_pick_next(&s);
-        seq[i] = e ? (int)e->pid : 0;
+        ok2(e ? (int)e->pid : 0, 2 + (i % (int)SCHED_NPROC), "轮转环形公平性");
     }
-    ok2(seq[0], 2, "pick1=2");
-    ok2(seq[1], 3, "pick2=3");
-    ok2(seq[2], 4, "pick3=4");
-    ok2(seq[3], 5, "pick4=5");
-    ok2(seq[4], 2, "pick5=2（环形回绕）");
-    ok2(seq[5], 3, "pick6=3");
-    ok2(seq[6], 4, "pick7=4");
-    ok2(seq[7], 5, "pick8=5");
 
     /* 6. pick 跳过非 RUNNABLE */
     sched_init(&s);

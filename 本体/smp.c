@@ -12,9 +12,10 @@
  *      - QEMU TCG 下 `wfe` 是 no-op（从核忙等、宿主 CPU ≈300%），所以不用 wfe/sev。
  *      - `wfi` 在 DAIF 屏蔽且无 pending 中断时能真 halt（宿主 CPU ≈0%），平时从核
  *        就 wfi 真睡。
- *      - 唤醒用 SGI/IPI（GICv2 SGIR / GICv3 ICC_SGI1R IRM=1 广播）优先；但实测
- *        GICv3 某些拓扑下 SGI 广播根本不到达从核（cpu 显示 IPI=0，任务卡死）。
- *      - 因此再加「每核私有物理定时器 TIMER_PPI(30)」做低频看门狗唤醒
+ *      - 唤醒用 SGI/IPI（GICv2 SGIR / GICv3 ICC_SGI1R IRM=1 广播）优先。
+ *        2026-11-22 修复：ICC_SGI1R 的 INTID 在 bit[27:24]（不是 bit[15:0]），
+ *        原先写错导致 GICv3 下 SGI 全部丢弃、只能靠定时器唤醒（0.14x 慢于单核）。
+ *      - 再加「每核私有物理定时器 TIMER_PPI(30)」做低频看门狗唤醒
  *        （SMP_TIMER_HZ=250），作为拓扑无关的可靠后援：任何 GIC 下最迟 4ms 内
  *        从核必被唤醒认领工作。关键：IRQ handler 必须重装 cntp_tval（清挂起），
  *        否则 wfi 立即返回 → 满速空转烧核（宿主 ≈275%）。
@@ -64,6 +65,11 @@ volatile u64 smp_counter[SMP_MAX];     /* 各核被唤醒（收到 SGI）累计�
 volatile u64 smp_jobs_done[SMP_MAX];   /* 各核完成任务累计次数 */
 volatile u64 smp_ipi_hits[SMP_MAX];    /* 各核收到 SGI 的次数（含非任务唤醒） */
 volatile u64 smp_work_cycles[SMP_MAX]; /* 各核最近一次任务耗时（cntpct 周期） */
+
+/* 71.0-smp B2：从核 EL0 用户态执行（共享用户地址空间 + 按核分区/栈） */
+struct smp_el0_job G_el0;
+u64 smp_el0_ret_lr[SMP_MAX];           /* 各核调用 smp_el0_trampoline 的 C 返回地址 */
+u64 smp_el0_csave[SMP_MAX];            /* 各核 C 调用者 callee-saved 区(x19..x30)栈顶 */
 
 static inline struct percpu *this_cpu(void)
 {
@@ -131,6 +137,10 @@ __asm__(
     "smp_secondary_entry:\n"
     "  mrs x9, mpidr_el1\n"
     "  and x9, x9, #0xff\n"                /* aff0 = 核号 */
+    "  cmp  x9, #4\n"                      /* SMP_MAX=4，aff0>=4 不能索引 smp_stacks（会踩到别的 .bss） */
+    "  b.lo 1f\n"
+    "  mov  x9, #0\n"
+    "1:\n"
     "  adrp x10, smp_stacks\n"
     "  add  x10, x10, :lo12:smp_stacks\n"
     "  add  x10, x10, x9, lsl #12\n"       /* + cpu*4KB */
@@ -157,9 +167,161 @@ __asm__(
     "  orr x12, x12, #(1 << 2)\n"          /* C */
     "  orr x12, x12, #(1 << 12)\n"         /* I */
     "  msr sctlr_el1, x12\n"
+    /* 71.0-smp B2：从核必须独立打开 FP/NEON（CPACR_EL1 是 per-CPU 寄存器，
+       主核 boot.S 的设置不会继承！否则从核保存/恢复 q0..q31 的 ldp/stp 触发
+       EC=0x07 未定义异常，落进 smp_ign 死循环，永远到不了 eret 进 EL0）。 */
+    "  mov x12, #(3 << 20)\n"
+    "  msr cpacr_el1, x12\n"
+    "  msr fpsr, xzr\n"
+    "  msr fpcr, xzr\n"
     "  isb\n"
     "  mov x0, x9\n"
     "  b smp_secondary_main\n"
+);
+
+/* ---------------- 71.0-smp B2：从核 EL0 执行与完整异常帧 ----------------
+ * 与 boot.S 的 SAVE_CTX/RESTORE_CTX 布局逐字节一致（800B：x0..x30、elr/spsr/esr/far、
+ * q0..q31），因此从核 EL0 的 SVC / IRQ 可以在自己的 4KB 内核栈上保存现场，
+ * 由 C handler 改写帧后 eret 回到 EL1 续点或继续 EL0 执行。
+ * 注意：从核与主核共享同一张用户 L3 表（TTBR0 相同），不切页表；
+ * 各核的用户数据槽与栈按 MPIDR.aff0 划分，彼此不相交。 */
+__asm__(
+    ".text\n"
+    ".macro SMP71_SAVE_CTX\n"
+    "  sub sp, sp, #800\n"
+    "  stp x0, x1,  [sp, #16*0]\n"
+    "  stp x2, x3,  [sp, #16*1]\n"
+    "  stp x4, x5,  [sp, #16*2]\n"
+    "  stp x6, x7,  [sp, #16*3]\n"
+    "  stp x8, x9,  [sp, #16*4]\n"
+    "  stp x10, x11,[sp, #16*5]\n"
+    "  stp x12, x13,[sp, #16*6]\n"
+    "  stp x14, x15,[sp, #16*7]\n"
+    "  stp x16, x17,[sp, #16*8]\n"
+    "  stp x18, x19,[sp, #16*9]\n"
+    "  stp x20, x21,[sp, #16*10]\n"
+    "  stp x22, x23,[sp, #16*11]\n"
+    "  stp x24, x25,[sp, #16*12]\n"
+    "  stp x26, x27,[sp, #16*13]\n"
+    "  stp x28, x29,[sp, #16*14]\n"
+    "  str x30,     [sp, #16*15]\n"
+    "  stp q0, q1, [sp, #288]\n"
+    "  stp q2, q3, [sp, #320]\n"
+    "  stp q4, q5, [sp, #352]\n"
+    "  stp q6, q7, [sp, #384]\n"
+    "  stp q8, q9, [sp, #416]\n"
+    "  stp q10, q11, [sp, #448]\n"
+    "  stp q12, q13, [sp, #480]\n"
+    "  stp q14, q15, [sp, #512]\n"
+    "  stp q16, q17, [sp, #544]\n"
+    "  stp q18, q19, [sp, #576]\n"
+    "  stp q20, q21, [sp, #608]\n"
+    "  stp q22, q23, [sp, #640]\n"
+    "  stp q24, q25, [sp, #672]\n"
+    "  stp q26, q27, [sp, #704]\n"
+    "  stp q28, q29, [sp, #736]\n"
+    "  stp q30, q31, [sp, #768]\n"
+    "  mrs x9, elr_el1\n"
+    "  str x9, [sp, #248]\n"
+    "  mrs x9, spsr_el1\n"
+    "  str x9, [sp, #256]\n"
+    "  mrs x9, esr_el1\n"
+    "  str x9, [sp, #264]\n"
+    "  mrs x9, far_el1\n"
+    "  str x9, [sp, #272]\n"
+    ".endm\n"
+    ".macro SMP71_RESTORE_CTX\n"
+    "  ldp q0, q1, [sp, #288]\n"
+    "  ldp q2, q3, [sp, #320]\n"
+    "  ldp q4, q5, [sp, #352]\n"
+    "  ldp q6, q7, [sp, #384]\n"
+    "  ldp q8, q9, [sp, #416]\n"
+    "  ldp q10, q11, [sp, #448]\n"
+    "  ldp q12, q13, [sp, #480]\n"
+    "  ldp q14, q15, [sp, #512]\n"
+    "  ldp q16, q17, [sp, #544]\n"
+    "  ldp q18, q19, [sp, #576]\n"
+    "  ldp q20, q21, [sp, #608]\n"
+    "  ldp q22, q23, [sp, #640]\n"
+    "  ldp q24, q25, [sp, #672]\n"
+    "  ldp q26, q27, [sp, #704]\n"
+    "  ldp q28, q29, [sp, #736]\n"
+    "  ldp q30, q31, [sp, #768]\n"
+    "  ldr x9, [sp, #248]\n"
+    "  msr elr_el1, x9\n"
+    "  ldr x9, [sp, #256]\n"
+    "  msr spsr_el1, x9\n"
+    "  ldp x0, x1,  [sp, #16*0]\n"
+    "  ldp x2, x3,  [sp, #16*1]\n"
+    "  ldp x4, x5,  [sp, #16*2]\n"
+    "  ldp x6, x7,  [sp, #16*3]\n"
+    "  ldp x8, x9,  [sp, #16*4]\n"
+    "  ldp x10, x11,[sp, #16*5]\n"
+    "  ldp x12, x13,[sp, #16*6]\n"
+    "  ldp x14, x15,[sp, #16*7]\n"
+    "  ldp x16, x17,[sp, #16*8]\n"
+    "  ldp x18, x19,[sp, #16*9]\n"
+    "  ldp x20, x21,[sp, #16*10]\n"
+    "  ldp x22, x23,[sp, #16*11]\n"
+    "  ldp x24, x25,[sp, #16*12]\n"
+    "  ldp x26, x27,[sp, #16*13]\n"
+    "  ldp x28, x29,[sp, #16*14]\n"
+    "  ldr x30,     [sp, #16*15]\n"
+    "  add sp, sp, #800\n"
+    ".endm\n"
+    /* x0=用户 ELF 入口, x1=用户栈 SP_EL0, x2=cpu
+       构造 800B 帧后 RESTORE_CTX + eret 直达 EL0；x0 传 cpu 给 main。
+       用户程序 svc exit 后由 smp_el0_sync_handler 改写新帧的 elr 为
+       smp_el0_ret_lr[cpu]，eret 直接回到 C 调用点之后。 */
+    ".global smp_el0_trampoline\n"
+    "smp_el0_trampoline:\n"
+    "  adrp x9, smp_el0_ret_lr\n"
+    "  add  x9, x9, :lo12:smp_el0_ret_lr\n"
+    "  str  x30, [x9, x2, lsl #3]\n"
+    /* C 调用者的 callee-saved x19..x30 必须跨 EL0 原样保留（AAPCS）：
+       trampoline 以为它是普通 bl 调用，编译器会把 cpu / 循环变量缓存在这些寄存器里。
+       额外压 96B 保存区，EL0 帧中的 x19..x30 清零；SVC 返回时 handler 从保存区填回。 */
+    "  sub  sp, sp, #96\n"
+    "  stp  x19, x20, [sp, #0]\n"
+    "  stp  x21, x22, [sp, #16]\n"
+    "  stp  x23, x24, [sp, #32]\n"
+    "  stp  x25, x26, [sp, #48]\n"
+    "  stp  x27, x28, [sp, #64]\n"
+    "  stp  x29, x30, [sp, #80]\n"
+    "  adrp x9, smp_el0_csave\n"
+    "  add  x9, x9, :lo12:smp_el0_csave\n"
+    "  mov  x10, sp\n"
+    "  str  x10, [x9, x2, lsl #3]\n"
+    "  sub  sp, sp, #800\n"
+    "  mov  x9, sp\n"
+    "  mov  x10, #100\n"
+    "1:str  xzr, [x9], #8\n"
+    "  subs x10, x10, #1\n"
+    "  b.ne 1b\n"
+    "  str  x2, [sp, #0]\n"                /* x0 = cpu */
+    "  str  x0, [sp, #248]\n"              /* elr = entry */
+    "  mov  x9, #0x340\n"
+    "  str  x9, [sp, #256]\n"              /* spsr = EL0t + IRQ */
+    "  msr  sp_el0, x1\n"
+    "  SMP71_RESTORE_CTX\n"
+    "  eret\n"
+    ".global smp_el0_sync_entry\n"
+    "smp_el0_sync_entry:\n"
+    "  SMP71_SAVE_CTX\n"
+    "  mov  x0, sp\n"
+    "  bl   smp_el0_sync_handler\n"
+    "  mov  sp, x0\n"
+    "  SMP71_RESTORE_CTX\n"
+    "  add  sp, sp, #96\n"                 /* 释放 trampoline 的 callee-saved 保存区 */
+    "  eret\n"
+    ".global smp_el0_irq_entry\n"
+    "smp_el0_irq_entry:\n"
+    "  SMP71_SAVE_CTX\n"
+    "  mov  x0, sp\n"
+    "  bl   smp_el0_irq_handler\n"
+    "  mov  sp, x0\n"
+    "  SMP71_RESTORE_CTX\n"
+    "  eret\n"
 );
 
 /* ---------------- 从核向量表（AArch64：16 个槽，每槽 0x80 字节） ----------------
@@ -179,8 +341,8 @@ __asm__(
     "  .balign 128\n  b smp_irq_entry\n"     /* 0x280 当前EL SPx IRQ    */
     "  .balign 128\n  b smp_ign\n"          /* 0x300 当前EL SPx FIQ    */
     "  .balign 128\n  b smp_ign\n"          /* 0x380 当前EL SPx SError */
-    "  .balign 128\n  b smp_ign\n"          /* 0x400 低EL A64 Sync     */
-    "  .balign 128\n  b smp_ign\n"          /* 0x480 低EL A64 IRQ      */
+    "  .balign 128\n  b smp_el0_sync_entry\n" /* 0x400 低EL A64 Sync     */
+    "  .balign 128\n  b smp_el0_irq_entry\n"  /* 0x480 低EL A64 IRQ      */
     "  .balign 128\n  b smp_ign\n"          /* 0x500 低EL A64 FIQ      */
     "  .balign 128\n  b smp_ign\n"          /* 0x580 低EL A64 SError   */
     "  .balign 128\n  b smp_ign\n"          /* 0x600 低EL A32 Sync     */
@@ -217,6 +379,21 @@ void smp_set_gic_ver(int v) { smp_gic_ver = v; }
 #define SMP_TIMER_HZ 250            /* 从核看门狗式唤醒频率：保证任何 GIC 拓扑下都能
                                        在 1/HZ 内被唤醒认领工作（不依赖 SGI 是否可达）。 */
 
+/* GIC MMIO 必须单次内联访问：避免编译器把循环里的 volatile 访问合成
+   带写回的 ldr/str（KVM stage-2 对 ISV=0 的访问直接注入 data abort）。 */
+static inline u32 gic_rd32(u64 a)
+{
+    u32 v; __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory"); return v;
+}
+static inline void gic_wr32(u64 a, u32 v)
+{
+    __asm__ volatile("str %w1, [%0]" :: "r"(a), "r"(v) : "memory");
+}
+static inline void gic_wr8(u64 a, u8 v)
+{
+    __asm__ volatile("strb %w1, [%0]" :: "r"(a), "r"((u32)v) : "memory");
+}
+
 static void smp_gic_cpu_init(u64 cpu)
 {
     if (smp_gic_ver == 3) {
@@ -229,7 +406,7 @@ static void smp_gic_cpu_init(u64 cpu)
         for (volatile int i = 0; i < 1000000 && (rbase[5] & (1u << 2)); i++) { }   /* 等 ChildrenAsleep=0 */
         sgi[0x20] = 0xFFFFFFFFu;                 /* IGROUPR0：全 Group1（含 SGI1 + PPI30） */
         sgi[0x40] = (1u << SGI_WAKE) | (1u << TIMER_PPI); /* ISENABLER0：开 SGI1 + 定时器PPI */
-        sgi[0x10] = (u8)0x80;                     /* IPRIORITYR(SGI1) */
+        ((volatile u8 *)sgi)[0x400 + SGI_WAKE] = 0x80;  /* IPRIORITYR(SGI1)：偏移 0x400，不是 0x40 */
         ((volatile u8 *)sgi)[0x400 + TIMER_PPI] = 0x80; /* IPRIORITYR(PPI30) */
         { u64 sre = 1; __asm__ volatile("msr ICC_SRE_EL1, %0" :: "r"(sre)); }
         __asm__ volatile("isb");
@@ -239,11 +416,11 @@ static void smp_gic_cpu_init(u64 cpu)
         __asm__ volatile("isb");
     } else {
         /* GICv2：SGI 默认 Group0。开 CPU 接口 + 收所有优先级即可收到 SGI1。 */
-        *(volatile u32 *)(GICC_BASE + 0x000) = 1;    /* GICC_CTLR.Enable */
-        *(volatile u32 *)(GICC_BASE + 0x004) = 0xFF;  /* GICC_PMR */
-        /* 从核定时器 PPI30：GICD_ISENABLER0(bit30) + 优先级（GICv2 的 PPI 使能是每核 banked） */
-        *(volatile u32 *)(GICD_BASE + 0x100) |= (1u << TIMER_PPI);
-        *(volatile u8  *)(GICD_BASE + 0x400 + TIMER_PPI) = 0x80;
+        gic_wr32(GICC_BASE + 0x000, 1);    /* GICC_CTLR.Enable */
+        gic_wr32(GICC_BASE + 0x004, 0xFF); /* GICC_PMR */
+        /* 从核定时器 PPI30 + SGI1：GICD_ISENABLER0 每核 banked */
+        gic_wr32(GICD_BASE + 0x100, gic_rd32(GICD_BASE + 0x100) | (1u << TIMER_PPI));
+        gic_wr8(GICD_BASE + 0x400 + TIMER_PPI, 0x80);
     }
 }
 
@@ -266,7 +443,7 @@ void smp_irq_handler(void)
 {
     u32 iar;
     if (smp_gic_ver == 3) __asm__ volatile("mrs %0, ICC_IAR1_EL1" : "=r"(iar));
-    else iar = *(volatile u32 *)(GICC_BASE + 0x00C);
+    else iar = gic_rd32(GICC_BASE + 0x00C);
     u32 intid = iar & 0xFFFFFFu;
 
     u64 me; __asm__ volatile("mrs %0, mpidr_el1" : "=r"(me)); me &= 0xff;
@@ -281,12 +458,124 @@ void smp_irq_handler(void)
     }
 
     /* GICv3：所有中断都走 Group1，必须用 EOIR1 去激活（含 SGI）；
-       GICv2：SGI 走 Group0 无需 EOI，仅 PPI/SPI(id>=16) 需要。 */
+       GICv2：SPI/PPI/SGI 都要写 GICC_EOIR 完成优先级跌落，否则 SGI 保持
+       active 状态、后续 IPI 被屏蔽（此前跳过 SGI 的 EOI 是错的）。 */
     if (smp_gic_ver == 3) {
         __asm__ volatile("msr ICC_EOIR1_EL1, %0" :: "r"(iar));
-    } else if (intid >= 16) {
-        *(volatile u32 *)(GICC_BASE + 0x010) = intid;
+    } else if (intid < 1020) {
+        gic_wr32(GICC_BASE + 0x010, intid);
     }
+}
+
+/* ---------------- 71.0-smp B2：从核 EL0 异常与分派 ----------------
+ * 帧布局与 boot.S SAVE_CTX 一致：x0..x30=0..240, elr=248, spsr=256, esr=264, far=272。
+ * SVC(EC=0x15) 与故障都改写帧的 elr 为 C 返回地址、spsr=EL1h(IRQ 开)，
+ * 让 eret 直接回到 smp_el0_trampoline 的调用者（从核主循环）。 */
+extern void smp_el0_trampoline(u64 entry, u64 sp0, u64 cpu);
+void smp_send_ipi_all(void);
+
+static u64 cur_cpu_id(void)
+{
+    u64 me;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(me));
+    return me & 0xff;
+}
+
+void *smp_el0_sync_handler(void *frame)
+{
+    volatile u64 *fr = (volatile u64 *)frame;
+    u64 cpu = cur_cpu_id();
+    if (cpu >= SMP_MAX) cpu = 0;
+    u64 esr = fr[264 / 8];
+
+    if (((esr >> 26) & 0x3F) == 0x15) {     /* SVC：用户程序 exit / write */
+        G_el0.svc[cpu]++;
+    } else {
+        G_el0.fault[cpu] = (u32)esr;        /* 记录 EL0 异常，不让从核挂死 */
+    }
+    /* 恢复 C 调用者的 callee-saved x19..x30（AAPCS），否则回到 C 后
+       编译器缓存的 cpu / 循环变量会被用户态残留值破坏。 */
+    u64 *cs = (u64 *)smp_el0_csave[cpu];
+    if (cs) for (int i = 19; i <= 30; i++) fr[i] = cs[i - 19];
+    fr[248 / 8] = smp_el0_ret_lr[cpu];      /* elr -> C 调用点之后 */
+    fr[256 / 8] = 0x345;                    /* EL1h, D/A/F 屏蔽, IRQ 开 */
+    return frame;
+}
+
+void *smp_el0_irq_handler(void *frame)
+{
+    smp_irq_handler();                      /* ack EOI + 重装从核定时器；EL0 现场由完整帧保留 */
+    return frame;
+}
+
+static void smp_el0_dispatch(int cpu)
+{
+    /* 按核划分的用户数据槽：+0 cpu, +8 result(用户写), +16.. 输入(内核填) */
+    volatile u64 *slot = (volatile u64 *)(SMP_EL0_AREA + (u64)cpu * SMP_EL0_SLOT);
+    slot[0] = (u64)cpu;
+    for (int i = 0; i < 24; i++) slot[2 + i] = (u64)cpu * 1000u + (u64)i;
+    __asm__ volatile("dsb ish" ::: "memory");
+
+    /* 每核独立用户栈 4KB，从 SMP_EL0_STACK 向下按核分配；16B 对齐 */
+    u64 sp0 = SMP_EL0_STACK - 16u - (u64)cpu * 4096u;
+    smp_el0_trampoline(G_el0.entry, sp0, (u64)cpu);
+    __asm__ volatile("dsb ish" ::: "memory");
+    G_el0.done_by[cpu] = G_el0.seq;
+}
+
+/* 主核入口：装载好的 ELF 已在共享用户 L3，分派从核进入 EL0 执行并等待完成。
+   返回实际完成的从核数（不含 CPU0）。主核自己不进 EL0，shell 零扰动。 */
+int smp_el0_run(u64 entry, int ncores_limit, u64 timeout_ms)
+{
+    if (!entry) return 0;
+    int online = 1;
+    for (int i = 1; i < SMP_MAX; i++) if (smp_online[i]) online++;
+    int target = ncores_limit;
+    if (target > online) target = online;
+    if (target > SMP_MAX) target = SMP_MAX;
+    if (target < 1) target = 1;
+
+    G_el0.active = 0;
+    G_el0.ncores = target;
+    G_el0.entry  = entry;
+    G_el0.seq++;
+    for (int i = 0; i < SMP_MAX; i++) {
+        G_el0.done_by[i] = 0; G_el0.svc[i] = 0; G_el0.fault[i] = 0;
+        if (i < target) {
+            volatile u64 *slot = (volatile u64 *)(SMP_EL0_AREA + (u64)i * SMP_EL0_SLOT);
+            slot[0] = (u64)i;
+            for (int k = 0; k < 24; k++) slot[2 + k] = (u64)i * 1000u + (u64)k;
+        }
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+    G_el0.active = 1;
+    smp_send_ipi_all();
+
+    u64 freq, t0, limit = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (!freq) freq = 62500000UL;
+    if (timeout_ms) limit = (freq / 1000u) * timeout_ms;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
+
+    int done = 0;
+    for (;;) {
+        done = 0;
+        for (int i = 1; i < target; i++) if (G_el0.done_by[i] == G_el0.seq) done++;
+        if (done >= target - 1) break;
+        u64 now;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+        if (limit && now - t0 > limit) break;
+        __asm__ volatile("yield");
+    }
+    G_el0.active = 0;
+    __asm__ volatile("dsb ish" ::: "memory");
+    return done;
+}
+
+u64 smp_el0_result(int cpu)
+{
+    if (cpu < 0 || cpu >= SMP_MAX) return 0;
+    return *(volatile u64 *)(SMP_EL0_AREA + (u64)cpu * SMP_EL0_SLOT + 8);
 }
 
 void smp_secondary_main(u64 cpu)
@@ -295,7 +584,11 @@ void smp_secondary_main(u64 cpu)
     smp_gic_cpu_init(cpu);
     smp_timer_start();                       /* 每核低频看门狗定时：保证任何 GIC 拓扑都能被唤醒 */
     __asm__ volatile("msr daifclr, #2");     /* 开 IRQ，准备收 SGI / 定时器 */
-    if (cpu < SMP_MAX) { smp_online[cpu] = 1; smp_pcpu[cpu].online = 1; }
+    if (cpu < SMP_MAX) {
+        smp_online[cpu] = 1;
+        smp_pcpu[cpu].online = 1;
+        __asm__ volatile("dsb sy" ::: "memory");   /* 保证主核可见 online=1 */
+    }
 
     for (;;) {
         __asm__ volatile("wfi");             /* 真睡（宿主 CPU ≈0%），等 SGI / 定时唤醒 */
@@ -303,6 +596,10 @@ void smp_secondary_main(u64 cpu)
            用 done_by[cpu] 防止 active 持续为 1 期间重复计算（既省 CPU 也不虚增计数）。 */
         if (cpu < SMP_MAX && G_job.active && (int)cpu < G_job.ncores && !G_job.done_by[cpu])
             smp_do_partition((int)cpu);
+        /* 71.0-smp B2：从核真实进入 EL0 执行用户态 ELF */
+        if (cpu < SMP_MAX && G_el0.active && G_el0.seq != G_el0.done_by[cpu] &&
+            (int)cpu < G_el0.ncores)
+            smp_el0_dispatch((int)cpu);
     }
 }
 
@@ -310,12 +607,17 @@ void smp_secondary_main(u64 cpu)
 void smp_send_ipi_all(void)
 {
     if (smp_gic_ver == 3) {
-        u64 v = ((u64)SGI_WAKE) | ((u64)1 << 40);   /* INTID=1, IRM=1（所有其他 PE） */
+        /* ICC_SGI1R_EL1 位域（GICv3 架构，非 GICv2 SGIR）：
+             TargetList [15:0]（IRM=1 时忽略）、INTID [27:24]、IRM bit40。
+           2026-11-22 修复：原写 (SGI_WAKE | 1<<40) 把 INTID 放在了 bit0，
+           实际发出的 INTID=0（保留值）→ SGI 全部丢弃，从核只能靠 4ms 定时器
+           看门狗唤醒，GICv3 下多核反而比单核慢 7 倍（实测 0.14x）。 */
+        u64 v = ((u64)SGI_WAKE << 24) | ((u64)1 << 40);   /* INTID=1, IRM=1 */
         __asm__ volatile("msr ICC_SGI1R_EL1, %0" :: "r"(v));
         __asm__ volatile("isb");
     } else {
         /* GICv2 SGIR：TargetListFilter=0b01（所有其他 CPU），SGI=1。 */
-        *(volatile u32 *)(GICD_BASE + 0xF00) = (1u << 24) | (u32)SGI_WAKE;
+        gic_wr32(GICD_BASE + 0xF00, (1u << 24) | (u32)SGI_WAKE);
     }
 }
 
@@ -410,7 +712,7 @@ int smp_job_run(int type, u32 iters, int ncores_limit)
     for (int i = 0; i < SMP_MAX; i++) G_job.done_by[i] = 0;
     G_job.fallback = 0;
     G_job.seq++;
-
+    __asm__ volatile("dsb sy" ::: "memory");  /* 字段写完整后再放行从核 */
     G_job.active = 1;                     /* 从核看到 active 才会认领 */
     smp_send_ipi_all();                   /* 先唤醒从核，与下面的主核计算并行 */
 
@@ -452,7 +754,8 @@ void smp_job_compute_seq(int type, u32 iters, int ncores_limit)
     if (target > SMP_MAX) target = SMP_MAX;
 
     smp_fill_buf();
-    G_job.active = 1;                     /* 让 smp_do_partition 放行 */
+    /* 先把所有字段写完整并加屏障，再置 active：否则从核可能被定时器唤醒，
+       读到半初始化 job（旧 type/len）后抢先认领并并发写 part[]。 */
     G_job.type   = type;
     G_job.buf    = smp_work_buf;
     G_job.len    = SMP_WORK_SZ;
@@ -460,9 +763,12 @@ void smp_job_compute_seq(int type, u32 iters, int ncores_limit)
     G_job.ncores = target;
     for (int i = 0; i < SMP_MAX; i++) { G_job.part[i] = 0; G_job.cycles[i] = 0; }
     G_job.done   = 0;
-    for (int i = 0; i < SMP_MAX; i++) G_job.done_by[i] = 0;
+    /* done_by 预置 1：阻止从核循环认领本次顺序基准 job，只由主核计算 */
+    for (int i = 0; i < SMP_MAX; i++) G_job.done_by[i] = 1;
     G_job.fallback = 0;
     G_job.seq++;
+    __asm__ volatile("dsb sy" ::: "memory");
+    G_job.active = 1;                     /* 让 smp_do_partition 放行 */
 
     for (int i = 0; i < target; i++)
         smp_do_partition(i);              /* 主核逐个分区算（与并行同口径） */

@@ -1,0 +1,133 @@
+{
+  "title": "LoongOS 70.0-desk2 桌面体验补齐判据报告",
+  "total": 25,
+  "passed": 25,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "经典桌面就绪",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "初始共享剪贴板为空",
+      "ok": true,
+      "detail": "len=0"
+    },
+    {
+      "name": "打开文本编辑器",
+      "ok": true,
+      "detail": "slot=4 rect=[144, 140, 380, 300]"
+    },
+    {
+      "name": "编辑器可输入字符",
+      "ok": true,
+      "detail": "ed_len 0 -> 1"
+    },
+    {
+      "name": "Ctrl+C 复制编辑器内容到共享剪贴板",
+      "ok": true,
+      "detail": "len=1 tail='q'"
+    },
+    {
+      "name": "经典窗口打开 mac 备忘录",
+      "ok": true,
+      "detail": "slot=5 rect=[120, 62, 560, 380]"
+    },
+    {
+      "name": "备忘录正文进入编辑",
+      "ok": true,
+      "detail": "focus=3"
+    },
+    {
+      "name": "托管备忘录可输入",
+      "ok": true,
+      "detail": "note_len 0 -> 1"
+    },
+    {
+      "name": "Ctrl+C 复制托管备忘录到共享剪贴板",
+      "ok": true,
+      "detail": "tail='z'"
+    },
+    {
+      "name": "Ctrl+V 把 mac 剪贴板内容粘进经典编辑器",
+      "ok": true,
+      "detail": "ed_len 1 -> 2 clip=1"
+    },
+    {
+      "name": "Ctrl+N 展开通知面板",
+      "ok": true,
+      "detail": "panel=1"
+    },
+    {
+      "name": "Ctrl+N 收起通知面板",
+      "ok": true,
+      "detail": "panel=0"
+    },
+    {
+      "name": "F12 截图并推送统一通知",
+      "ok": true,
+      "detail": "count 3 -> 4 notice='截图已保存 /home/shot1.bmp'"
+    },
+    {
+      "name": "打开设置 App",
+      "ok": true,
+      "detail": "slot=6 rect=[40, 68, 380, 300]"
+    },
+    {
+      "name": "设置页切换通知开关",
+      "ok": true,
+      "detail": "enabled=0"
+    },
+    {
+      "name": "设置页切换吸附开关",
+      "ok": true,
+      "detail": "snap=0"
+    },
+    {
+      "name": "设置页可恢复两个开关",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "找到终端窗口用于吸附",
+      "ok": true,
+      "detail": "rect=[40, 44, 460, 340]"
+    },
+    {
+      "name": "拖到左边缘吸附半屏",
+      "ok": true,
+      "detail": "rect=[4, 42, 397, 512]"
+    },
+    {
+      "name": "拖回中间还原窗口尺寸",
+      "ok": true,
+      "detail": "rect=[4, 108, 460, 340] (orig=[40, 44, 460, 340])"
+    },
+    {
+      "name": "macOS 桌面就绪",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "macOS Ctrl+N 展开同一通知面板",
+      "ok": true,
+      "detail": "panel=1"
+    },
+    {
+      "name": "macOS F12 截图并推送统一通知",
+      "ok": true,
+      "detail": "count 0 -> 1 notice='截图已保存 /home/shot1.bmp'"
+    },
+    {
+      "name": "通知面板清空共享队列",
+      "ok": true,
+      "detail": "count=0 panel=0"
+    },
+    {
+      "name": "macOS 拖 Finder 到左边缘吸附半屏",
+      "ok": true,
+      "detail": "before=[120,100,560,380] after x=2 w=397"
+    }
+  ]
+}

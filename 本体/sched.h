@@ -31,7 +31,7 @@ typedef unsigned long  u64;
 #define S_SLEEPING  3u
 #define S_ZOMBIE    4u
 
-#define SCHED_NPROC   4u    /* 调度实体上限（与 proc.h 的 NPROC 对齐） */
+#define SCHED_NPROC   8u    /* 调度实体上限（与 proc.h 的 NPROC 对齐；66.0-mp 由 4 扩到 8） */
 #define SCHED_SLICE   10u   /* 默认时间片（tick 数；10Hz → 1 秒） */
 
 /* ---- 58.0-B 新增 syscall 号（紧接 58.0-A 的 22~25；proc.h/usys.h 的 SYS_max→28）---- */
@@ -39,7 +39,8 @@ typedef unsigned long  u64;
 #define SYS_schedstat  27   /* schedstat(struct uschedstat *) -> 0 / -1 */
 
 /* 用户可见的调度快照（纯定长、无指针，布局确定；内核 schedstat 逐字段写入）。
- * 偏移：每个 ent 20B × 4 = 80B，随后 current/ctx/expires/yields 各 4B = 96B。 */
+ * 偏移：每个 ent 20B × SCHED_NPROC = 20*SCHED_NPROC，随后 current/ctx/expires/yields 各 4B。
+ * 66.0-mp 扩到 8 槽：160B + 16B = 176B；内核侧按 SCHED_NPROC*5 动态计算，不再写死 20。 */
 struct usched_ent {
     u32 pid;
     u32 state;
@@ -92,5 +93,48 @@ int  sched_tick(struct scheduler *s);
 /* 主动让出：当前 RUNNING→RUNNABLE、统计 yields++，pick_next→RUNNING；
  * 返回切上的新 pid（0=无其他就绪实体，当前保持 RUNNING） */
 u32  sched_yield(struct scheduler *s);
+
+/* ---- 71.0-smp：每 CPU 独立运行队列 + 跨核迁移 / 负载均衡（纯逻辑，宿主可测）----
+ * 设计取舍：
+ *   ① 复用 struct scheduler 作为每核私有 runqueue（各有 ent/next_slot/current/统计），
+ *      不改动 58.0-B~66.0-mp 的单核 API，CPU0 旧路径零扰动；
+ *   ② 实体按 pid 唯一归属某一个核，sched_mq_* 负责查找/放置/迁移；
+ *   ③ 负载均衡采用「最忙核 → 最闲核，差 >=2 才迁 RUNNABLE」的保守策略，
+ *      不迁 RUNNING（避免跨核现场抢夺），因此不会与每核栈/异常帧冲突；
+ *   ④ 无锁、无硬件依赖，实际内核调用点由 spin_lock 保护。
+ */
+#define SCHED_MAX_CPU   4u
+#define SCHED_LB_IMBALANCE 2u   /* 负载差达到该阈值才触发均衡 */
+
+struct sched_mq {
+    u32 ncpu;                   /* 实际在线核数（1..SCHED_MAX_CPU） */
+    struct scheduler rq[SCHED_MAX_CPU];
+    u32 migrations;             /* 累计跨核迁移成功次数 */
+    u32 balances;               /* 累计均衡扫描次数（含无需迁移） */
+};
+
+void sched_mq_init(struct sched_mq *mq, u32 ncpu);
+/* 把 pid 放进指定核的 runqueue（RUNNABLE）；重复 pid / 越界 / 表满返回 -1 */
+int  sched_mq_add(struct sched_mq *mq, u32 cpu, u32 pid);
+/* 任意核移除 pid；成功 0，找不到 -1 */
+int  sched_mq_remove(struct sched_mq *mq, u32 pid);
+/* 状态迁移（不跨核） */
+int  sched_mq_set_state(struct sched_mq *mq, u32 pid, u32 st);
+/* 全队列按 pid 查实体 */
+struct sched_ent *sched_mq_find(struct sched_mq *mq, u32 pid);
+/* 返回 pid 所在核号；不存在返回 -1 */
+int  sched_mq_cpu_of(struct sched_mq *mq, u32 pid);
+/* 该核就绪实体数（RUNNABLE + RUNNING） */
+u32  sched_mq_load(struct sched_mq *mq, u32 cpu);
+/* 自动放到当前负载最轻的核（并列取编号最小）；返回落点核号，-1 失败 */
+int  sched_mq_place(struct sched_mq *mq, u32 pid);
+/* 把 pid 迁到 dst 核：仅允许 RUNNABLE（RUNNING 需先 yield 再迁），返回 0/-1 */
+int  sched_mq_migrate(struct sched_mq *mq, u32 pid, u32 dst);
+/* 一次保守负载均衡：最忙核的 RUNNABLE 迁一个到最闲核；返回 1=发生迁移 0=无需 */
+int  sched_mq_balance(struct sched_mq *mq);
+/* 以下四个均作用于单核 rq[cpu]，复用单核轮转语义 */
+struct sched_ent *sched_mq_pick_next(struct sched_mq *mq, u32 cpu);
+int  sched_mq_tick(struct sched_mq *mq, u32 cpu);
+u32  sched_mq_yield(struct sched_mq *mq, u32 cpu);
 
 #endif /* LOONGOS_SCHED_H */

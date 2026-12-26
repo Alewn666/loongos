@@ -1,7 +1,7 @@
 {
   "checks": [
     {
-      "name": "0 源包独立重算：payload 5624 B / sha 20db92b88e1b",
+      "name": "0 源包独立重算：payload 5624 B / sha 2b018878ada1",
       "ok": true,
       "detail": "5624"
     },
@@ -13,7 +13,7 @@
     {
       "name": "2 help 仍含 run（golden 命令集未删）",
       "ok": true,
-      "detail": " 10.0.2.15  服务器 10.0.2.2\n\n[net ] 发 REQUEST …\n\n[net ] IP   10.0.2.15\n\n[net ] 掩码 255.255.255.0\n\n[net ]"
+      "detail": "help\n\n命令清单:\n\n  ls [路径]            列目录（无路径=当前目录）\n\n  cd [路径]            切换当前目录（默认 /；支持 . .. 和相对路径）\n\n  "
     },
     {
       "name": "3 cat /etc/hostname 仍 myos（老 fs 逐字不变）",
@@ -48,7 +48,7 @@
     {
       "name": "9 show hello 显示 2.0.0 与包文件",
       "ok": true,
-      "detail": "loong show hello\n\nPackage: hello\n\nVersion: 2.0.0\n\nFile: packages/hello_2.0.0.lpkg\n\nSha256: 20db92b88e1b65cff5430849fdb5aee4e796abba661028df896806953ce656e9\n\nDesc: Hello World demo v2\n\nInstalled: no\n\n>"
+      "detail": "loong show hello\n\nPackage: hello\n\nVersion: 2.0.0\n\nFile: packages/hello_2.0.0.lpkg\n\nSha256: 2b018878ada16f26b569a7f178d9ece5a29c132deccf86a0ebc105e4f1dcc4a9\n\nDesc: Hello World demo v2\n\nInstalled: no\n\n>"
     },
     {
       "name": "10 search sched 命中 sched、不含 hello",
@@ -68,7 +68,7 @@
     {
       "name": "13 安装的程序可在 EL0 真实运行（输出含 /bin/hello）",
       "ok": true,
-      "detail": " x8=0 write/2 open/3 read/4 close/5 lseek · x8=1 exit）\n\n你好！我是 /bin/hello，正跑在 EL0 用户态\n我住在 0x401C0000 起的用户区，摸不到内核的内存\n跟内核说话只能走 syscall。下面调 exit(0) 体面退出\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，shell 继续\n\n> "
+      "detail": "在 EL0 用户态\n我住在 0x401C0000 起的用户区，摸不到内核的内存\n跟内核说话只能走 syscall。下面调 exit(0) 体面退出\n\n\n[run] 程序退出 code=0\n\n[el1] 已从 EL0 撤回内核，stage=7 kind=4 ESR=0x0000000056000000 FAR=0x0000000000000000 ELR=0x000000004030806c\n\n> "
     },
     {
       "name": "14 status 记账含 hello 2.0.0 / install_ok>=1",
@@ -82,7 +82,7 @@
     }
   ],
   "exp_payload_len": 5624,
-  "exp_payload_sha": "20db92b88e1b65cff5430849fdb5aee4e796abba661028df896806953ce656e9",
+  "exp_payload_sha": "2b018878ada16f26b569a7f178d9ece5a29c132deccf86a0ebc105e4f1dcc4a9",
   "landed": 5624,
   "n_pkg": 3,
   "log": "/tmp/loong_e2e.log"

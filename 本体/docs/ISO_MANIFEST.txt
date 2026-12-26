@@ -1,0 +1,29 @@
+========== LoongOS ISO 清单 ==========
+生成时间：2026-11-21 20:33（Asia/Shanghai）
+构建机：云主机 vm
+
+[ISO] iso/loongos.iso  size=6545408
+      md5=4ab4bfba4968d8bda8a35c8fe79022f9
+[内核] kernel.elf size=2220160
+      md5=aff32f8ec1fb8d933df73ea37363143f （ISO 内 /kernel.elf 逐字节相等）
+[引导] BOOTAA64.EFI md5 25fbf2793912e4d4588a042b1b6d6043
+[内嵌 esp.img] 4MB FAT16，含 /EFI/BOOT/BOOTAA64.EFI 与 /kernel.elf
+
+[本轮新增] 图片查看功能（第六十二轮）
+ 1) 解码器：nothings/stb 的 stb_image（单头文件，PNG/JPEG/BMP），
+    经 imgdec.c 适配进内核：malloc/realloc/free 接 mm.c 堆，
+    libc 缺失的 strlen/strcmp/abs/sqrtf 在本文件补齐；已关 GIF/PSD/HDR 减体积。
+ 2) 内核新增 gfx_image_draw()：位图最近邻缩放绘制，支持拉伸(1)/等比裁切(2)，直接写帧缓冲。
+ 3) 图片 App（原照片占位）改为真实查看器：读 /home/dino.png → 解码 → 等比显示，
+    显示真实 路径/尺寸/格式/通道，三个按钮产生真实副作用（重新载入/设为壁纸/恢复墙纸）。
+ 4) 桌面右上角放真实图片图标（缩略图由解码缓冲缩放而来），双击打开查看器。
+ 5) 壁纸可选真实图片（等比裁切铺满 800x600）。
+ 6) 开机把嵌入的 media/dino.png 写成 /home/dino.png 真实文件（fs_createfile/fs_setfile）。
+ 7) Dock 恢复图片 App（音乐/邮件仍无实现，继续摘除）。
+
+[构建方式] 原生 aarch64 gcc/xorriso 在本环境不可用：交叉编译用 zig 自带 clang/LLD
+  (-target aarch64-freestanding, -Os)，ISO 用 pycdlib 按原脚本结构组装。
+  USER_BASE 0x40300000 / 用户程序 -Ttext=0x40308000（为图片缓冲腾空间），上界余量 512KB OK。
+[实测] QEMU 9.1.2 + ramfb：桌面图标显示恐龙缩略图；双击打开查看器显示 400x403 PNG 真彩；
+  点「设为壁纸」整屏变为该图（等比裁切）。截图见会话。
+[未做] 未用 AAVMF 对整个 ISO 做 pflash 启动复测（固件不在本机）。

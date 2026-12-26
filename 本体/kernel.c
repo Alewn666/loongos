@@ -1,6 +1,9 @@
 #include "loongos.h"   /* 统一内核接口：跨模块声明的唯一事实来源 */
 #include "arm_io.h"    /* 第四十六轮：ARM64 弱内存序统一屏障层（sys_dsb/mmio_wmb/…） */
+
+
 #include "blkdev.h"    /* 块设备统一抽象层：blk_probe_all / 驱动表 */
+#include "gpt.h"       /* 71.0-gpt 通用 GPT 分区表驱动 */
 #include "gfx.h"       /* 第四十七轮：渲染基准要用 gfx_rect / gfx_fill / gfx_text */
 #include "gfx_draw.h"
 /* LoongOS 阶段5④ - 重定向（cmd > 输出到文件、write < 输入喂文件）
@@ -103,8 +106,13 @@ static __inline__ void io_wr32(u64 a, u32 v)
 #define GICD_PIDR2_V3   (*(volatile u32 *)(GICD_BASE + 0xFFE8))
 #define GICD_IGROUPR(n) (*(volatile u32 *)(GICD_BASE + 0x080 + 4 * ((n) / 32)))
 #define GICR_BASE      0x080A0000UL          /* QEMU virt 的 redistributor 基址 */
-#define GICR_SGI_BASE  (GICR_BASE + 0x10000UL)
-#define GICR_CTLR      (*(volatile u32 *)(GICR_BASE + 0x000))
+#define GICR_STRIDE    0x20000UL
+/* 当前 CPU 的 redistributor 基址：GICR 不是永远等于 CPU0 的基址。
+   启动时按 MPIDR.aff0 计算；smp.c 的从核路径用同一 stride。 */
+static u64 gicr_self_base = GICR_BASE;
+static int gicr_ready = 0;
+#define GICR_SGI_BASE  (gicr_self_base + 0x10000UL)
+#define GICR_CTLR      (*(volatile u32 *)(gicr_self_base + 0x000))
 #define GICR_IGROUPR0  (*(volatile u32 *)(GICR_SGI_BASE + 0x080))
 #define GICR_ISENABLER0 (*(volatile u32 *)(GICR_SGI_BASE + 0x100))
 #define GICR_IPRIORITYR(n) (*(volatile u8 *)(GICR_SGI_BASE + 0x400 + (n)))
@@ -147,6 +155,18 @@ static int  pipe_stage   = 0;        /* 当前 dispatch 是管道右段（stdin 
 #include "font8x16.h"
 #include "font_cjk.h"
 
+/* 第六十二轮：把内核里嵌入的真实图片文件写进 /home，桌面/查看器读的是它 */
+void fs_install_assets(void)
+{
+    extern const unsigned char _binary_dino_png_start[];
+    extern const unsigned char _binary_dino_png_end[];
+    const unsigned char *p = _binary_dino_png_start;
+    u32 len = (u32)(_binary_dino_png_end - p);
+    int ino = fs_lookup("/home/dino.png");
+    if (ino <= 0) ino = fs_createfile("/home/dino.png");
+    if (ino > 0) (void)fs_setfile(ino, p, len);
+}
+
 struct bootinfo {
     u32 magic, width, height, stride, pixfmt, bpp;
     u64 base, size;
@@ -159,6 +179,10 @@ struct bootinfo {
 static struct bootinfo *g_bi;
 static volatile u32 *fb_mem;
 static u32 fb_w, fb_h, fb_stride;
+
+/* gfx 的提交钩子是「结构体入参」，驱动的 flush 是「四个 int」——
+   这层适配放在这里，两边都不必为对方改签名。 */
+static void vgpu_flush_rect(struct gfx_rect r) { vgpu_flush(r.x, r.y, r.w, r.h); }
 static u32 fb_x, fb_y;
 /* 屏幕文字边距：文字不要贴边，否则被网页控制台的边框盖住。
    2026-10-25 第二轮：16px 仍被飞牛网页控制台（等比缩放+裁剪）切掉左侧约 14px，
@@ -211,6 +235,7 @@ static void fb_clear_all(void)
 
 static void fb_scroll(void)
 {
+    if (fb_h <= FONT_H) return;          /* 屏高不足一行：无符号减法会下溢成巨值 */
     u32 rows = fb_h - FONT_H;
     if (fb_u64_ok) {
         for (u32 y = FB_MY; y < rows; y++) {             /* 文字区上移一行（顶部边距不动） */
@@ -316,16 +341,27 @@ static void fb_draw_cp(u32 cp)
         for (u32 r = 0; r < CJK_H; r++) {
             u32 y = fb_y + r;
             if (y >= fb_h) break;
-            unsigned hi = g ? g->bmp[r * 2] : 0, lo = g ? g->bmp[r * 2 + 1] : 0;
-            if (!g) { hi = 0x7E; lo = 0x7E; }          /* 缺字画个框 */
-            for (u32 cx = 0; cx < 8; cx++)
-                fb_mem[(u64)y * fb_stride + fb_x + cx] = (hi >> (7 - cx)) & 1 ? 0x00FFFFFFu : 0;
-            for (u32 cx = 0; cx < 8; cx++)
-                fb_mem[(u64)y * fb_stride + fb_x + 8 + cx] = (lo >> (7 - cx)) & 1 ? 0x00FFFFFFu : 0;
+            const u8 *row = g ? g->bmp + r * (CJK_W / 2) : 0;
+            /* 60.0-W：字库改成 4bpp 灰度后，控制台黑底上直接按 alpha 上白
+               （v = a*17），汉字边缘不再一刀切。缺字画空心框。 */
+            for (u32 cx = 0; cx < CJK_W; cx++) {
+                int a;
+                if (!g) a = (r == 0 || r == CJK_H - 1 || cx == 0 || cx == CJK_W - 1) ? 15 : 0;
+                else {
+                    u8 byte = row[cx >> 1];
+                    a = (cx & 1) ? (byte & 0x0F) : (byte >> 4);
+                }
+                u32 v = (u32)a * 17;
+                fb_mem[(u64)y * fb_stride + fb_x + cx] = (v << 16) | (v << 8) | v;
+            }
         }
         fb_x += CJK_W;
     }
-    while (fb_y + FONT_H > fb_h) { fb_scroll(); fb_y -= FONT_H; }
+    while (fb_y + FONT_H > fb_h) {
+        if (fb_y < FONT_H) { fb_y = FB_MY; break; }   /* 荒谬小屏兜底，防下溢死循环 */
+        fb_scroll();
+        fb_y -= FONT_H;
+    }
 }
 
 /* UTF-8 解码：串口一个字节一个字节地喂进来，这里攒成码点 */
@@ -506,14 +542,71 @@ static int fwc_boot_classic(void)
     return fs_strcmp(v, "classic") == 0;
 }
 
+/* 从 fw_cfg 读安装盘载荷（opt/loongos.payload = ISO 里的 esp.img）。
+   只有 QEMU 传了该文件才有；正常硬盘启动没有它，install_media_present() 保持 false。
+   读进 kmalloc 缓冲后把 bootinfo 的 img_addr/img_size 指向它，后续 install_core 原样写入磁盘。 */
+#define INST_PAYLOAD_PHYS 0x47000000UL   /* 128MB RAM 机型也要放得下：0x47000000+16MB=0x48000000 */
+
+static void uart_puts(const char *s);
+static void uart_putdec(u32 v);
+
+static void fwc_dma_read(u16 sel, void *dst, u32 len)
+{
+    u32 control = ((u32)sel << 16) | 0x08u /* SELECT */ | 0x02u /* READ */;
+    put_be32(fwc_dma_desc + 0, control);
+    put_be32(fwc_dma_desc + 4, len);
+    put_be64(fwc_dma_desc + 8, (u64)(unsigned long)dst);
+    u64 desc = (u64)(unsigned long)fwc_dma_desc;
+    u32 hi = (u32)(desc >> 32), lo = (u32)desc;
+    *(volatile u32 *)(FWC_DMA + 0) = bswap32_(hi);
+    *(volatile u32 *)(FWC_DMA + 4) = bswap32_(lo);
+}
+
+static int fwc_payload_setup(void)
+{
+    if (!g_bi || g_bi->magic != BOOTINFO_MAGIC) return -1;
+    if (g_bi->img_addr && g_bi->img_size) return 0;      /* UEFI stub 已经给了 */
+    u8 name[64], hdr[8];
+    fwc_sel(0x0019);
+    u8 c[4]; for (int i=0;i<4;i++) c[i]=fwc_byte();
+    u32 n = be32_(c);
+    if (n == 0 || n > 256) return -1;
+    u16 sel = 0; u32 sz = 0;
+    for (u32 e=0; e<n; e++) {
+        for (int k2=0;k2<8;k2++) hdr[k2]=fwc_byte();
+        for (int k2=0;k2<56;k2++) { u8 ch = fwc_byte(); if (k2 < 63) name[k2] = (char)ch; }
+        name[56] = 0;
+        if (fs_strcmp((char *)name, "opt/loongos.payload") == 0) { sel = be16_(hdr+4); sz = be32_(hdr); }
+    }
+    if (!sel || sz < 512 || sz > 16u*1024*1024) return -1;
+    /* 专用物理窗口：堆只有 8MB，放不下 8~12MB 的 ESP 载荷；这里用 0x47000000
+       起 16MB（到 0x48000000 为止，正好是 128MB RAM 的上界；mmu 已把
+       0x40400000 之后 1GB 映射成 Normal-WB，恒等映射）。
+       ⚠️ 该窗口与堆候选 CAND2(0x46000000 + 8MB) 重叠后半段，所以
+       kernel.c 启动路径里的堆选址必须按本地址预避让（见 mm_init 前的循环）。 */
+    void *p = (void *)INST_PAYLOAD_PHYS;
+    fwc_dma_read(sel, p, sz);
+    /* 校验 FAT 引导扇区签名 0x55AA，防止把垃圾当安装载荷写进磁盘 */
+    u8 *b = (u8 *)p;
+    if (b[510] != 0x55 || b[511] != 0xAA) { uart_puts("[inst] payload 校验失败（无 55AA）\n"); return -3; }
+    g_bi->img_addr = (u64)(unsigned long)p;
+    g_bi->img_size = sz;
+    uart_puts("[inst] 安装盘载荷就绪 "); uart_putdec(sz / 1024); uart_puts(" KB（fw_cfg opt/loongos.payload）\n");
+    return 0;
+}
+
 static void fb_init(void)
 {
     if (!g_bi || g_bi->magic != BOOTINFO_MAGIC) return;
     if (g_bi->bpp != 32 || !g_bi->base || !g_bi->width || !g_bi->height) return;
+    u32 w = g_bi->width, h = g_bi->height;
+    u32 stride = g_bi->stride ? g_bi->stride : w;
+    /* 防御异常 bootinfo：跨度必须覆盖整行、宽高有上限，否则后面会按错误跨度越界写 */
+    if (w > 16384u || h > 16384u || stride < w) return;
     fb_mem = (volatile u32 *)(u64)g_bi->base;
-    fb_w = g_bi->width;
-    fb_h = g_bi->height;
-    fb_stride = g_bi->stride ? g_bi->stride : g_bi->width;
+    fb_w = w;
+    fb_h = h;
+    fb_stride = stride;
     fb_x = FB_MX; fb_y = FB_MY;
     /* 批量写的前提：基址 8 字节对齐、行跨度偶数（每像素 4 字节 → 行首始终 8 字节对齐） */
     fb_u64_ok = (((u64)fb_mem & 7) == 0) && ((fb_stride & 1) == 0);
@@ -521,24 +614,45 @@ static void fb_init(void)
     fb_clear_all();
 }
 
+/* 缺字空心框：16x16 4bpp（每字节两像素，高 4 位在左），与控制台 fb_draw_cp 的缺字画法一致。
+   这样 gfx.c 查询缺字也得到 16px 宽字形，不会误当成 8px ASCII 空字形导致排版错位。 */
+static const u8 cjk_missing_bmp[CJK_H * (CJK_W / 2)] = {
+    0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xF0,0,0,0,0,0,0,0x0F,
+    0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+};
+
 /* ---- 桌面 P1：字库 / 控制台桥（供 gfx.c、desktop.c 调用） ----------------
- * gfx.c 要画中英混排，但 font_cjk.h 只能在内核里有**一份**（885 字形 ≈ 32KB）。
- * 这里只返回位图指针、不拷贝。row_bytes：ASCII = 1（8 像素/行），CJK = 2（16 像素/行）。
- * gfx.c 的 glyph() 按 bmp[r*row_bytes + c/8] 取字节、bit(7-(c&7)) 取像素，
- * 与 fb_draw_cp() 的画法逐位一致。 */
-int fb_query_glyph(u32 cp, const u8 **bmp, int *w, int *h, int *row_bytes)
+ * gfx.c 要画中英混排，但 font_cjk.h 只能在内核里有**一份**。
+ * 这里只返回位图指针、不拷贝。
+ *   row_bytes：ASCII = 1（8 像素/行），CJK = 8（16 像素/行，每字节两像素）。
+ *   bpp：ASCII = 1（VGA 点阵），CJK = 4（思源黑体 16 级灰度）。
+ * gfx.c 的 glyph() 按 bpp 分支绘制。 */
+int fb_query_glyph(u32 cp, const u8 **bmp, int *w, int *h, int *row_bytes, int *bpp)
 {
     if (cp < 128) {
         unsigned char ch = (unsigned char)cp;
         if (ch < FONT_FIRST || ch >= FONT_FIRST + FONT_COUNT) ch = '?';
         *bmp = font8x16[ch - FONT_FIRST];
-        *w = FONT_W; *h = FONT_H; *row_bytes = 1;
+        *w = FONT_W; *h = FONT_H; *row_bytes = 1; *bpp = 1;
         return 0;
     }
     const cjk_glyph *g = cjk_find(cp);
-    if (!g) return -1;                       /* 缺字：gfx.c 画成空框 */
-    *bmp = g->bmp;
-    *w = CJK_W; *h = CJK_H; *row_bytes = 2;
+    *bmp = g ? g->bmp : cjk_missing_bmp;     /* 缺字也返回 16x16 空框，保持双宽排版 */
+    *w = CJK_W; *h = CJK_H; *row_bytes = CJK_W / 2; *bpp = CJK_BPP;
     return 0;
 }
 
@@ -613,6 +727,11 @@ int mouse_pop_btn(int *state)
  * 不需要按时间猜来源，见 mouse_feed_rel()。 */
 
 static volatile int G_moff_x, G_moff_y;
+/* 仿射映射端点：把平板原始坐标 [x0,x1] 拉满到屏幕 [0,w-1]。
+   默认 0/32767 即恒等；四点校准后填入实测端点，能同时吃掉
+   「平移」和「缩放」两种客户端偏差（单点偏移只能修平移）。 */
+static volatile int G_map_x0 = 0, G_map_x1 = 32767;
+static volatile int G_map_y0 = 0, G_map_y1 = 32767;
 static volatile int G_raw_ax, G_raw_ay;
 static volatile u32 G_abs_cnt, G_rel_cnt;
 
@@ -637,6 +756,7 @@ void mouse_feed_rel(int dx, int dy, int btn, int wheel)
         int x = G_mx + dx, y = G_my + dy;
         mouse_clamp(&x, &y);
         G_mx = x; G_my = y;
+        vgpu_cursor(x, y);      /* 位置一变就通报宿主，本地光标才跟得上 */
     }
     G_btn_rel = btn & 7;
     {   /* P3.2：按钮状态变化入队，桌面逐事件消费（不再靠快照猜边沿） */
@@ -652,10 +772,14 @@ void mouse_feed_abs(int ax, int ay, int btn, int wheel)
 {
     int w = fb_w ? (int)fb_w : 800, h = fb_h ? (int)fb_h : 600;
     G_raw_ax = ax; G_raw_ay = ay;
-    int x = (int)(((long)ax * (w - 1)) / 32767) - G_moff_x;
-    int y = (int)(((long)ay * (h - 1)) / 32767) - G_moff_y;
+    int mx0 = G_map_x0, mx1 = G_map_x1, my0 = G_map_y0, my1 = G_map_y1;
+    if (mx1 - mx0 < 1000) { mx0 = 0; mx1 = 32767; }   /* 端点表坏掉就退回恒等 */
+    if (my1 - my0 < 1000) { my0 = 0; my1 = 32767; }
+    int x = (int)(((long)(ax - mx0) * (w - 1)) / (mx1 - mx0)) - G_moff_x;
+    int y = (int)(((long)(ay - my0) * (h - 1)) / (my1 - my0)) - G_moff_y;
     mouse_clamp(&x, &y);
     G_mx = x; G_my = y;
+    vgpu_cursor(x, y);          /* 把「guest 光标在这」通报给宿主（有 virtio-gpu 时） */
     G_abs_cnt++;
     G_btn_abs = btn & 7;
     {   /* P3.2：按钮状态变化入队，桌面逐事件消费（不再靠快照猜边沿） */
@@ -718,25 +842,36 @@ static int app_signed(char *b, int pos, int v)
     return pos;
 }
 
-/* fs 就绪后调用一次；文件不存在或内容非法就保持 0 偏移 */
+/* fs 就绪后调用一次。两种格式都认：
+   "x0 x1 y0 y1"  -> 仿射端点（四点校准写的，能修缩放）
+   "dx dy"        -> 老的平移补偿（单点校准/手动 mousecal 写的）
+   文件不存在或内容非法就保持恒等映射。 */
 void mouse_cal_load(void)
 {
     int ino = fs_lookup(MOUSECAL_PATH);
     if (ino < 0) return;
-    u8 b[32];
-    int n = fs_readfile(ino, b, 31);
+    u8 b[64];
+    int n = fs_readfile(ino, b, 63);
     if (n <= 0) return;
     b[n] = 0;
     const char *p = (const char *)b;
-    int dx, dy;
-    if (parse_signed(&p, &dx) == 0 && parse_signed(&p, &dy) == 0) {
-        G_moff_x = dx; G_moff_y = dy;
+    int v[4], k = 0;
+    while (k < 4 && parse_signed(&p, &v[k]) == 0) k++;
+    if (k >= 4 && v[1] - v[0] > 1000 && v[3] - v[2] > 1000) {
+        G_map_x0 = v[0]; G_map_x1 = v[1];
+        G_map_y0 = v[2]; G_map_y1 = v[3];
+        G_moff_x = 0; G_moff_y = 0;      /* 端点映射已含平移，不再叠加 */
+    } else if (k >= 2) {
+        G_moff_x = v[0]; G_moff_y = v[1];
     }
 }
 
+/* 平移补偿（老桌面单点校准 / mousecal dx dy 用），清掉端点映射避免叠加 */
 void mouse_cal_set(int dx, int dy)
 {
     G_moff_x = dx; G_moff_y = dy;
+    G_map_x0 = 0; G_map_x1 = 32767;
+    G_map_y0 = 0; G_map_y1 = 32767;
     char b[32];
     int n = app_signed(b, 0, dx);
     b[n++] = ' ';
@@ -751,6 +886,65 @@ void mouse_cal_get(int *dx, int *dy)
 {
     if (dx) *dx = G_moff_x;
     if (dy) *dy = G_moff_y;
+}
+
+/* 四点校准：把平板原始端点映射到屏幕端点，同时吃掉平移与缩放 */
+void mouse_cal_set_map(int x0, int x1, int y0, int y1)
+{
+    int w = fb_w ? (int)fb_w : 800, h = fb_h ? (int)fb_h : 600;
+    if (x1 - x0 < 1000) { x0 = 0; x1 = 32767; }
+    if (y1 - y0 < 1000) { y0 = 0; y1 = 32767; }
+    /* 端点顺序要单调，否则映射反向；再夹到平板量程内 */
+    if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+    if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+    if (x0 < 0) x0 = 0;
+    if (x0 > 32767) x0 = 32767;
+    if (x1 < 0) x1 = 0;
+    if (x1 > 32767) x1 = 32767;
+    if (y0 < 0) y0 = 0;
+    if (y0 > 32767) y0 = 32767;
+    if (y1 < 0) y1 = 0;
+    if (y1 > 32767) y1 = 32767;
+    if (x1 - x0 < 1000) { x0 = 0; x1 = 32767; }
+    if (y1 - y0 < 1000) { y0 = 0; y1 = 32767; }
+    (void)w; (void)h;
+    G_map_x0 = x0; G_map_x1 = x1;
+    G_map_y0 = y0; G_map_y1 = y1;
+    G_moff_x = 0; G_moff_y = 0;
+    char b[64];
+    int n = app_signed(b, 0, x0); b[n++] = ' ';
+    n = app_signed(b, n, x1);    b[n++] = ' ';
+    n = app_signed(b, n, y0);    b[n++] = ' ';
+    n = app_signed(b, n, y1);    b[n++] = '\n';
+    int ino = fs_lookup(MOUSECAL_PATH);
+    if (ino < 0) ino = fs_createfile(MOUSECAL_PATH);
+    if (ino >= 0) fs_setfile(ino, (const u8 *)b, (u32)n);
+}
+
+void mouse_cal_get_map(int *x0, int *x1, int *y0, int *y1)
+{
+    if (x0) *x0 = G_map_x0;
+    if (x1) *x1 = G_map_x1;
+    if (y0) *y0 = G_map_y0;
+    if (y1) *y1 = G_map_y1;
+}
+
+/* 把一次「屏幕点 -> 平板原始坐标」样本喂进来。收到足够样本后由调用方
+   决定何时落盘。返回样本数。 */
+int mouse_cal_is_default(void)
+{
+    return G_map_x0 == 0 && G_map_x1 == 32767
+        && G_map_y0 == 0 && G_map_y1 == 32767
+        && G_moff_x == 0 && G_moff_y == 0;
+}
+
+void mouse_cal_reset(void)
+{
+    G_moff_x = G_moff_y = 0;
+    G_map_x0 = 0; G_map_x1 = 32767;
+    G_map_y0 = 0; G_map_y1 = 32767;
+    int ino = fs_lookup(MOUSECAL_PATH);
+    if (ino >= 0) mouse_cal_set(0, 0);
 }
 
 void mouse_raw(int *ax, int *ay)
@@ -970,8 +1164,32 @@ void kputhex(u64 v)        { uart_puthex(v); }
 void kputdec(u32 v)        { uart_putdec(v); }
 
 /* ---------------- GIC + 串口中断 初始化 ---------------- */
+/* 唤醒当前 CPU 的 GICv3 redistributor。GICR_WAKER.ProcessorSleep 必须清零，
+   并在 ChildrenAsleep 清零后才允许写 GICR_CTLR/SGI 帧；原实现直接写
+   GICR_IGROUPR0，未唤醒时可能吃 data abort（FAR=0x080b0080）。 */
+static int gicr_wake_self(void)
+{
+    if (gic_ver != 3) return 0;
+    volatile u32 *ctlr  = (volatile u32 *)(gicr_self_base + 0x000);
+    volatile u32 *waker = (volatile u32 *)(gicr_self_base + 0x014);
+    u32 w;
+    /* RWP（bit31）必须清零；超时则不要继续写 SGI 帧 */
+    for (int i = 0; i < 1000000 && (*ctlr & (1u << 31)); i++) { }
+    if (*ctlr & (1u << 31)) return -1;
+    w = *waker;
+    w &= ~(1u << 1);                 /* ProcessorSleep=0 */
+    *waker = w;
+    for (int i = 0; i < 1000000 && (*waker & (1u << 2)); i++) { }
+    if (*waker & (1u << 2)) return -1;
+    gicr_ready = 1;
+    return 0;
+}
+
 static void gic_init(void)
 {
+    /* 当前 CPU 的 redistributor 基址（MPIDR aff0；QEMU virt 连续 stride 0x20000） */
+    { u64 m; __asm__ volatile("mrs %0, mpidr_el1" : "=r"(m));
+      gicr_self_base = GICR_BASE + (u64)(m & 0xff) * GICR_STRIDE; }
     /* 先读 GICv2 偏移（0xFE8）：GICv2 上直接给出 0x2；GICv3 上该偏移读出 0。
        只有 v2 偏移没命中才去读 GICv3 专属的 0xFFE8 —— GICv2 上那个地址
        并没有实现，会触发数据中止（旧版靠自愈兜住，每次开机刷一屏异常转储）。*/
@@ -983,6 +1201,11 @@ static void gic_init(void)
     smp_set_gic_ver((int)gic_ver);      /* 告诉 smp.c：从核也按这个版本初始化 */
 
     if (gic_ver == 3) {
+        /* 先唤醒当前 CPU 的 redistributor；失败则只保留串口轮询，不再碰 SGI 帧 */
+        if (gicr_wake_self() != 0) {
+            gicr_ready = 0;
+            uart_puts("[gic ] GICv3 redistributor 未就绪，timer PPI 跳过\n");
+        }
         /* 等本 CPU 的 redistributor 就绪（GICR_CTLR.RWP=bit31） */
         for (volatile int i = 0; i < 1000000 && (GICR_CTLR & (1u << 31)); i++) { }
 
@@ -1046,6 +1269,7 @@ static void gic_init(void)
 #define PTE_ATTR_NORM  (0UL << 2)   /* MAIR Attr0：Normal WB RA WA */
 #define PTE_ATTR_DEV   (1UL << 2)   /* MAIR Attr1：Device-nGnRE */
 #define PTE_ATTR_NC    (2UL << 2)   /* MAIR Attr2：Normal Non-Cacheable（帧缓冲用） */
+#define PTE_ADDR_MASK  (~0xFFFUL)   /* 页表项物理地址掩码（低 12 位是 flags） */
 
 #define SZ_4K   0x1000UL
 #define SZ_2M   0x200000UL
@@ -1099,7 +1323,15 @@ static void gic_init(void)
      - -Ttext=0x40240000 仍落在 [0x4023c000, 0x40400000) 内（间隙 32KB→16KB）；
      - USER_END/UARGS_ADDR/EL0 栈/内嵌 ELF blob 全不动；
      - fill_pt 与 cmd_run vaddr 校验用宏自动跟随；golden 地址规范化逐字不变。 */
-#define USER_BASE 0x40244000UL       /* 用户区 0x40244000-0x403FFFFF，独立 L3（l3_user）。
+/* 第六十轮 V：照片/音乐/邮件内容 + 交互状态把 __nvmedma_end 顶到 0x40243000，
+   余量只剩 4KB；60.0-W 换思源黑体 4bpp 字库（+97KB .rodata）必须再让位。
+   上移 128KB 到 0x40264000，-Ttext 同步 0x40248000→0x40268000。
+   连锁面（每次上移都核对，这次同样）：
+     - 用户程序 ELF 链接地址、USER_END/UARGS_ADDR/EL0 栈 / 内嵌 ELF blob 全不动；
+     - fill_pt(USER_BASE, USER_END, ...) 与 cmd_run 的 vaddr 校验都用宏自动跟随；
+     - l3_user 管 0x40200000-0x403FFFFF，USER_BASE 0x40300000 仍在其中，页索引不回绕；
+     - golden_behavior.txt 的 mmu/tasks 地址输出全部规范化成 0xADDR，逐字不受影响。 */
+#define USER_BASE 0x40300000UL       /* 用户区 0x40300000-0x403FFFFF，独立 L3（l3_user）。
                                         内核 .bss 可延伸到 0x40200000 起的那几页（PROT_RAM，EL1 专用），
                                         用户区权限只从 USER_BASE 起覆盖，互不干扰。 */
 #define USER_END  0x40400000UL
@@ -1164,6 +1396,7 @@ static void mmu_init(void)
     /* --- L2 设备：GIC(0x08000000) 一块、UART(0x09000000) 一块；空隙不映射 --- */
     l2_dev[64] = 0x08000000UL | PROT_DEV_BLK;   /* 64×2MB = 0x08000000：GICD+GICC */
     l2_dev[72] = 0x09000000UL | PROT_DEV_BLK;   /* 72×2MB = 0x09000000：PL011 */
+    l2_dev[80] = 0x0A000000UL | PROT_DEV_BLK;   /* 80×2MB = 0x0A000000：virtio-mmio（手机端输入设备） */
 
     /* --- 阶段6①：PCIe 窗口（QEMU virt）
            0x10000000-0x3effffff = 32 位 MMIO 窗口（xHCI 寄存器 BAR 在这里）
@@ -1418,8 +1651,10 @@ static void timer_init(u32 hz)
     __asm__ volatile("mrs %0, cntpct_el0" : "=r"(g_tick_last_cyc));
     g_tick_cyc_acc = 0;
     if (gic_ver == 3) {
+        if (gicr_wake_self() != 0) return;   /* 未唤醒：宁可不使能 PPI，也不越界写 GICR */
         /* PPI30 挂在 redistributor 上（GICD 的 ISENABLER0 管不到 PPI） */
         for (volatile int i = 0; i < 1000000 && (GICR_CTLR & (1u << 31)); i++) { }
+        if (GICR_CTLR & (1u << 31)) return;
         GICR_IGROUPR0  |= (1u << TIMER_IRQ);          /* Group1 */
         GICR_IPRIORITYR(TIMER_IRQ) = 0x80;
         GICR_ISENABLER0 = (1u << TIMER_IRQ);          /* 使能 PPI30 */
@@ -1477,11 +1712,26 @@ static struct regs *task_switch(struct regs *f)
 /* EL0 看门狗用到的三个符号（都定义在后面的加载器一节；文件作用域声明，C 合法） */
 static int  user_running;      /* 用户程序跑在 EL0 期间 = 1（定义处带初始化） */
 static u64  el0_enter_tick;    /* 进 EL0 时的 tick 快照（看门狗计时起点） */
-static void el1_landing(void); /* eret 着陆点：exit / fault / 强杀都回这重新接管 shell */
+static void el1_landing(void);
+static void boot_recover_from_landing(void); /* 启动期异常：补 timer/usb/gfx 后进桌面 */
 /* 58.0-B：调度视图与其激活标志定义在后面的进程子系统（本文件后部），此处前向声明供
    handle_irq 的 tick 账使用；tentative definition 与后部定义合并，C 合法。 */
 static int g_proc_active;
 static struct scheduler g_sched;
+/* 63.0-pm：用户态抢占开关（默认 0=合作式，零扰动）。只有用户程序显式
+   preempt(1) 才激活；激活后 IRQ 在 EL0 边界按时间片做真帧切换。
+   前向声明：proc_preempt_switch 定义在后面的进程子系统（本文件后部）。 */
+static int g_preempt_on;
+static int proc_preempt_switch(struct regs *f, int by_yield);
+static int proc_load_frame(struct regs *f, u32 pid);
+static void proc_save_frame(struct regs *f);
+/* 启动阶段 + 异常诊断：手机端在 [user] 之后掉回 shell，就是桌面初始化前
+   发生异常、着陆点又只判 gfx_ready()。这里记录阶段与最后一次异常现场。 */
+static volatile int g_boot_stage;      /* 0 启动 1 userprogs 2 tasks 3 timer 4 usb 5 net 6 gfx 7 桌面 */
+static volatile int g_boot_complete;
+static volatile int g_boot_recovering;
+static u64 g_diag_esr, g_diag_far, g_diag_elr;
+static int g_diag_kind;                /* 1=sync故障 2=用户故障 3=致命 4=退出 5=看门狗 */
 #define EL0_TIMEOUT_TICKS 300u /* tick = 10Hz → EL0 最长 30 秒不进系统调用 */
 
 /* ---------------- IRQ 处理：GIC 认路 → 串口收字节 / 定时器推进时钟 + 调度 ---------------- */
@@ -1548,6 +1798,7 @@ struct regs *handle_irq(struct regs *f)
                用户程序 30 秒没进任何系统调用就强杀回着陆点，shell 立刻回来。 */
             if (user_running && (f->spsr & 0xF) == 0 &&
                 (u32)(tick - el0_enter_tick) > EL0_TIMEOUT_TICKS) {
+                g_diag_kind = 5; g_diag_esr = f->esr; g_diag_far = f->far; g_diag_elr = f->elr;
                 uart_puts("\n[run] EL0 看门狗：程序 30 秒没有任何系统调用，强杀回 shell\n");
                 user_running = 0;
                 f->spsr = 0x345;
@@ -1561,9 +1812,24 @@ struct regs *handle_irq(struct regs *f)
             /* 58.0-B：每个软件 tick 推进一次调度器的时间片账（纯静态记账，不切帧、
                不产输出）。仅当有用户进程激活且 current 指向 RUNNING 实体时有效，
                其余场景 sched_tick 内部安全返回 -1，对 golden/桌面/压测零扰动。 */
+            int expired = 0;
             if (g_proc_active)
-                sched_tick(&g_sched);
-            if (!g_desktop_active && !g_irqstress)
+                expired = sched_tick(&g_sched);
+            /* 63.0-pm：用户态真抢占。仅当显式开启 + 活跃用户进程 + 当前帧来自 EL0
+               + 时间片到期 + 非桌面/压测 时，切到下一个就绪用户进程的帧。
+               被抢占者此刻在 EL0（不在内核 fs 临界区），单块 fs scratch 无锁也安全；
+               抢占成功后跳过 task 级轮转，避免两套切换争抢同一个异常帧。 */
+            int did_preempt = 0;
+            if (g_preempt_on && g_proc_active && user_running &&
+                (f->spsr & 0xF) == 0 && expired == 1 &&
+                !g_desktop_active && !g_irqstress) {
+                did_preempt = proc_preempt_switch(f, 0);   /* 定时器抢占：不计 yields */
+            }
+            /* 63.0-pm：抢占模式下用户进程接管 CPU，禁止 task 级轮转——
+               否则 task_switch 会把帧切到 EL1 的 worker，导致下次 tick 落在内核态
+               (spsr=5)，进程级抢占条件永远不成立。非抢占模式保持原 task 轮转。 */
+            if (!did_preempt && !(g_preempt_on && g_proc_active) &&
+                !g_desktop_active && !g_irqstress)
                 f = task_switch(f);    /* 抢占：换到下一个任务的帧
                                           （压测期抑制：否则 RESTORE_CTX 会从 task1 帧恢复 q） */
         }
@@ -1654,7 +1920,9 @@ static int path_resolve(const char *in, char *out, int cap);
    把 ELF 文件本身嵌进内核镜像（符号 _binary_<名>_start/_end），开机写进 /bin */
 
 static char g_ucwd[128] = "/";   /* 第五十五轮：syscall 独立 cwd，run_userprog 每次复位 */
-static u8 elf_buf[65536];           /* 装载缓冲：用户程序最大 64KB */
+static u8 elf_buf[32768];           /* 装载缓冲：32KB（实测最大用户 ELF 11,296B，留 2.8 倍余量）
+                                      * 60.0-V 桌面新增照片/音乐/邮件内容后 .rodata 涨了一页，
+                                      * 从这里回收 12KB，让上界余量回到安全区。 */
 static int user_running = 0;        /* 用户程序跑在 EL0 期间=1（SVC/fault 走用户路径） */
 
 /* ELF64 头/程序头（按 AArch64 ELF ABI 手写，不依赖工具链头文件；尺寸 64/56 字节） */
@@ -1672,6 +1940,81 @@ struct elf64_phdr {
 };
 #define PT_LOAD 1
 #define PF_X    1
+#define ET_EXEC     2
+#define EM_AARCH64  183
+#define EV_CURRENT  1
+#define ELFCLASS64  2
+#define ELFDATA2LSB 1
+#define ELF_MAX_PHNUM 16u
+
+/* ---- 68.0-elf：统一 ELF64 加载前校验（run_userprog / load_elf_current 共用）----
+ * 原先两处各自校验且只查 phoff/phnum 越界与段范围，不查 e_type/e_machine、
+ * 页同余、段重叠、入口是否落在可执行段内。畸形 ELF 可能被装进用户区后
+ * 在 EL0 触发不可预期行为；这里做一次只读全校验，任何一项失败都不写用户区。
+ * 现有 20 个用户态 ELF 全部符合下列规范（已逐一核对）。
+ * verbose=1 给 shell 打印拒跑原因，verbose=0 供 execve 静默回滚。 */
+static int elf_validate(const u8 *buf, int n, int verbose)
+{
+    if (n < 64) { if (verbose) uart_puts("太小了，不像 ELF\n"); return -1; }
+    const struct elf64_ehdr *eh = (const struct elf64_ehdr *)buf;
+    if (eh->magic[0] != 0x7F || eh->magic[1] != 'E' ||
+        eh->magic[2] != 'L' || eh->magic[3] != 'F') {
+        if (verbose) uart_puts("不是 ELF 文件\n"); return -1;
+    }
+    if (eh->magic[4] != ELFCLASS64 || eh->magic[5] != ELFDATA2LSB ||
+        eh->magic[6] != EV_CURRENT || eh->type != ET_EXEC ||
+        eh->machine != EM_AARCH64 || eh->version != EV_CURRENT ||
+        eh->ehsize < 64 || eh->phentsize < (u16)sizeof(struct elf64_phdr)) {
+        if (verbose) uart_puts("ELF 头不合法（需 64 位小端 aarch64 ET_EXEC）\n"); return -1;
+    }
+    if (eh->phnum == 0 || eh->phnum > ELF_MAX_PHNUM ||
+        eh->phoff > (u64)n ||
+        (u64)eh->phnum > ((u64)n - eh->phoff) / eh->phentsize) {
+        if (verbose) uart_puts("ELF 程序头越界\n"); return -1;
+    }
+    if (eh->entry < USER_BASE || eh->entry >= USER_END) {
+        if (verbose) uart_puts("入口不在用户区，拒跑\n"); return -1;
+    }
+    int entry_ok = 0;
+    for (int i = 0; i < eh->phnum; i++) {
+        const struct elf64_phdr *ph =
+            (const struct elf64_phdr *)(buf + eh->phoff + (u64)i * eh->phentsize);
+        if (ph->type != PT_LOAD) continue;
+        if (ph->filesz > ph->memsz) {
+            if (verbose) uart_puts("filesz>memsz，拒跑\n"); return -1;
+        }
+        if (ph->offset > (u64)n || ph->filesz > (u64)n - ph->offset) {
+            if (verbose) uart_puts("段文件越界\n"); return -1;
+        }
+        if (ph->vaddr < USER_BASE || ph->vaddr >= USER_END ||
+            ph->vaddr > USER_END - EL0_STACK_RESERVE ||
+            ph->memsz > (USER_END - EL0_STACK_RESERVE) - ph->vaddr) {
+            if (verbose) uart_puts("段地址越界，拒跑\n"); return -1;
+        }
+        if (ph->align > 1 && (ph->align < SZ_4K ||
+            (ph->align & (ph->align - 1)) != 0)) {
+            if (verbose) uart_puts("段对齐不合法，拒跑\n"); return -1;
+        }
+        if ((ph->vaddr & (SZ_4K - 1)) != (ph->offset & (SZ_4K - 1))) {
+            if (verbose) uart_puts("段 vaddr/offset 页不同余，拒跑\n"); return -1;
+        }
+        if ((ph->flags & PF_X) && eh->entry >= ph->vaddr &&
+            eh->entry < ph->vaddr + ph->memsz) entry_ok = 1;
+        for (int j = 0; j < i; j++) {
+            const struct elf64_phdr *q =
+                (const struct elf64_phdr *)(buf + eh->phoff + (u64)j * eh->phentsize);
+            if (q->type != PT_LOAD) continue;
+            if (ph->vaddr < q->vaddr + q->memsz &&
+                q->vaddr < ph->vaddr + ph->memsz) {
+                if (verbose) uart_puts("PT_LOAD 段重叠，拒跑\n"); return -1;
+            }
+        }
+    }
+    if (!entry_ok) {
+        if (verbose) uart_puts("入口不在可执行段，拒跑\n"); return -1;
+    }
+    return 0;
+}
 
 /* 把编译期嵌进内核的文件播种进 /bin：fs_createfile 对已存在的名字返回 -1
    → 已存在就不覆盖（磁盘上被改过的文件重启后原样保留，不是每次开机重置） */
@@ -1707,6 +2050,30 @@ static void __attribute__((noreturn)) enter_el0_at(u64 elr, u64 sp0);
 static void __attribute__((noinline)) el1_landing(void);   /* 着陆点：exit/fault 时 eret 回内核重新接管 shell */
 static void proc_reset_all(void);   /* 第五十七轮：回收所有子进程页 + 进程表复位（定义见进程子系统） */
 
+/* 用户参数区固定 512B：8 个指针 + 字符串池。先在写入前算总长度，
+   避免 6~8 个参数时 pool 写穿 UARGS_ADDR+512 进入用户栈保留页。 */
+static int uargs_fit(const char *path, const char *argline)
+{
+    if (!path) return 0;
+    u32 used = 0, argc = 1, n = 0;
+    while (path[n] && n < 63) n++;
+    if (path[n]) return 0;
+    used = n + 1;
+
+    const char *q = argline;
+    while (q && *q) {
+        while (*q == ' ') q++;
+        if (!*q) break;
+        u32 k = 0;
+        while (*q && *q != ' ' && k < 63) { q++; k++; }
+        if (k == 63 && *q && *q != ' ') return 0;
+        used += k + 1;
+        argc++;
+        if (argc > UARGS_MAX) return 0;
+    }
+    return used + 8u * (argc + 1) <= 512u;
+}
+
 static void run_userprog(const char *path, const char *argline)
 {
     char rp[128];
@@ -1720,16 +2087,9 @@ static void run_userprog(const char *path, const char *argline)
     if (n < 64)   { uart_puts("太小了，不像 ELF\n"); return; }
 
     struct elf64_ehdr *eh = (struct elf64_ehdr *)elf_buf;
-    if (eh->magic[0] != 0x7F || eh->magic[1] != 'E' ||
-        eh->magic[2] != 'L' || eh->magic[3] != 'F') {
-        uart_puts("不是 ELF 文件\n"); return;
-    }
-    /* 第三十六轮修 H2：phoff/phnum/phentsize 全来自用户 ELF，64 位加法会回绕绕过校验。
-       改用「减法 + 除法」分步校验，并强制 phentsize ≥ 一个程序头的大小（防解析错位）。 */
-    if (eh->phentsize < (u16)sizeof(struct elf64_phdr)) { uart_puts("ELF phentsize 异常\n"); return; }
-    if (eh->phoff > (u64)n)                                { uart_puts("ELF 程序头越界\n"); return; }
-    if ((u64)eh->phnum > ((u64)n - eh->phoff) / eh->phentsize) { uart_puts("ELF 程序头越界\n"); return; }
-    if (eh->entry < USER_BASE || eh->entry >= USER_END)       { uart_puts("入口不在用户区，拒跑\n"); return; }
+    /* 68.0-elf：统一 ELF64 全校验（ET_EXEC/aarch64/页同余/段重叠/入口在可执行段） */
+    if (elf_validate(elf_buf, n, 1) < 0) return;
+    if (!uargs_fit(path, argline)) { uart_puts("参数区溢出，拒跑\n"); return; }
 
     /* 第五十七轮：回收上一轮 fork 出的所有子进程页，复位进程表并把用户 L3
        切回全局表。必须在下面 fill_pt 装载之前——否则 fill_pt 写全局 l3_user，
@@ -1833,12 +2193,9 @@ static u64 load_elf_current(const char *path, const char *argline)
     if (n < 64) return 0;
 
     struct elf64_ehdr *eh = (struct elf64_ehdr *)elf_buf;
-    if (eh->magic[0] != 0x7F || eh->magic[1] != 'E' ||
-        eh->magic[2] != 'L' || eh->magic[3] != 'F') return 0;
-    if (eh->phentsize < (u16)sizeof(struct elf64_phdr)) return 0;
-    if (eh->phoff > (u64)n) return 0;
-    if ((u64)eh->phnum > ((u64)n - eh->phoff) / eh->phentsize) return 0;
-    if (eh->entry < USER_BASE || eh->entry >= USER_END) return 0;
+    /* 68.0-elf：与 run_userprog 共用同一套 ELF64 校验（失败静默回滚） */
+    if (elf_validate(elf_buf, n, 0) < 0) return 0;
+    if (!uargs_fit(rp, argline)) return 0;
 
     /* ---- 阶段一：校验所有 PT_LOAD 段（只读，不写用户区）---- */
     for (int i = 0; i < eh->phnum; i++) {
@@ -1852,7 +2209,31 @@ static u64 load_elf_current(const char *path, const char *argline)
     }
 
     /* ---- 阶段二：全部校验通过，开始覆盖当前用户区 ---- */
-    fill_pt_active(USER_BASE, USER_END, PROT_USERRW);
+    /* pid1 用全局 l3_user，恒等映射即可；子进程有自己的 l3，不能再用
+       “VA=PA”覆盖，否则会把子进程私有页替换成父/全局物理页。 */
+    int is_child = (proc_active_l3() != (u64)(unsigned long)l3_user);
+    u64 *utbl = (u64 *)proc_active_l3();
+    if (is_child) {
+        /* 先确认每个 PT_LOAD 页都已在子 L3 中映射；缺页则拒绝 exec，
+           不允许回退到恒等映射。 */
+        for (int i = 0; i < eh->phnum; i++) {
+            struct elf64_phdr *ph = (struct elf64_phdr *)(elf_buf + eh->phoff + (u64)i * eh->phentsize);
+            if (ph->type != PT_LOAD) continue;
+            for (u64 va = ph->vaddr & ~(SZ_4K - 1);
+                 va < ((ph->vaddr + ph->memsz + SZ_4K - 1) & ~(SZ_4K - 1)); va += SZ_4K) {
+                u64 idx = (va & (SZ_2M - 1)) >> 12;
+                if (!(utbl[idx] & PTE_VALID)) return 0;
+            }
+        }
+        /* 临时把已映射页改成 EL1 可写，保留物理地址；装载完再按段权限收紧。 */
+        for (u64 va = USER_BASE; va < USER_END; va += SZ_4K) {
+            u64 idx = (va & (SZ_2M - 1)) >> 12;
+            if (utbl[idx] & PTE_VALID)
+                utbl[idx] = (utbl[idx] & PTE_ADDR_MASK) | PROT_USERRW;
+        }
+    } else {
+        fill_pt_active(USER_BASE, USER_END, PROT_USERRW);
+    }
     __asm__ volatile("tlbi vmalle1; dsb ish; isb");
     for (int i = 0; i < eh->phnum; i++) {
         struct elf64_phdr *ph = (struct elf64_phdr *)(elf_buf + eh->phoff + (u64)i * eh->phentsize);
@@ -1860,8 +2241,16 @@ static u64 load_elf_current(const char *path, const char *argline)
         u8 *dst = (u8 *)ph->vaddr;
         fs_memcpy(dst, elf_buf + ph->offset, (u32)ph->filesz);
         for (u64 k = ph->filesz; k < ph->memsz; k++) dst[k] = 0;   /* bss 清零 */
-        fill_pt_active(ph->vaddr, ph->vaddr + ph->memsz,
-                       (ph->flags & PF_X) ? PROT_USEREX : PROT_USERRW);
+        u64 prot = (ph->flags & PF_X) ? PROT_USEREX : PROT_USERRW;
+        if (is_child) {
+            for (u64 va = ph->vaddr & ~(SZ_4K - 1);
+                 va < ((ph->vaddr + ph->memsz + SZ_4K - 1) & ~(SZ_4K - 1)); va += SZ_4K) {
+                u64 idx = (va & (SZ_2M - 1)) >> 12;
+                utbl[idx] = (utbl[idx] & PTE_ADDR_MASK) | prot;
+            }
+        } else {
+            fill_pt_active(ph->vaddr, ph->vaddr + ph->memsz, prot);
+        }
         icache_flush(ph->vaddr, ph->vaddr + ph->memsz);
     }
     __asm__ volatile("tlbi vmalle1; dsb ish; isb");
@@ -2060,6 +2449,10 @@ static struct proc g_procs[NPROC];
 /* 58.0-B：调度器平行视图。与 g_procs 按 pid 对齐，只做「谁该跑」的记账/统计，
    不参与异常帧切换（真抢占待独立内核栈后接，见诚实边界）。proc_reset_all 会重置它。 */
 static struct scheduler g_sched;
+/* 71.0-smp：每 CPU 独立运行队列（纯逻辑见 sched.c/sched.h）。
+   默认关闭（g_smp_sched_on=0），仅由 smpsched on 显式启用，老路径零扰动。 */
+static struct sched_mq g_mq;
+static int    g_smp_sched_on = 0;
 static u32    g_cpid = 1;          /* 当前进程 pid（EL0 里正在跑的那个） */
 static u64    g_cur_l3 = 0;        /* 当前生效的用户 L3 表物理；0 = 全局 l3_user */
 static int    g_proc_active = 0;   /* 是否有用户程序在使用进程模型（wait 让出需要） */
@@ -2086,8 +2479,22 @@ static struct fd_table *proc_cur_files(void)
     return 0;
 }
 
+/* ---- 67.0-sec：每进程身份（阶段5 DAC 下沉到 EL0 syscall）----
+ * shell_uid 是 shell 当前身份，run_userprog 启动用户程序时成为 pid=1 的 uid；
+ * fork 出的子进程继承父 uid 存进 proc.uid。svc_dispatch 每次进入按当前进程
+ * uid 调 fs_setuid，退出恢复 shell_uid —— 老 syscall 在 root 下逐字不变，
+ * 而非 root 进程的全部 fs 操作自动接受 can_mutate()/FM_PRIVATE 鉴权。 */
+static int shell_uid = 0;      /* shell 当前身份（0=root）；su 后同步 fs_setuid */
+static u32 g_init_uid = 0;     /* pid=1 用户态进程的 uid */
+
+static int proc_cur_uid(void)
+{
+    if (g_cpid == 1) return (int)g_init_uid;
+    struct proc *p = proc_find(g_procs, NPROC, g_cpid);
+    return p ? (int)p->uid : 0;
+}
+
 /* 页表项物理地址掩码（低 12 位 + 高位是 flags；恒等映射 VA=PA） */
-#define PTE_ADDR_MASK (~0xFFFUL)
 
 /* 当前生效的用户区 L3 表基址（物理=虚拟，恒等映射） */
 static u64 proc_active_l3(void)
@@ -2104,24 +2511,24 @@ static void proc_switch_l3(u64 l3phys)
     __asm__ volatile("tlbi vmalle1; dsb ish; isb");
 }
 
-/* 从 kmalloc 堆里取一张 4KB 对齐的页（kmalloc 返回带 16B 头、非对齐，
- * 故申请 2 页后向上对齐取中间那页）。返回 0 表示堆不足。 */
+/* 66.0-mp：从 mm 直接取 1 张 4KB 对齐页（无 16B 头、无对齐浪费）。
+   原实现 kmalloc(2*4KB) 再取对齐页，每页浪费约 4KB，8MB 堆只够 3 个
+   1MB 用户窗口的子进程；改后每子进程 1MB，8MB 堆可容纳全部 7 个子进程。 */
 static u64 proc_alloc_page(u64 *raw_out)
 {
-    void *raw = kmalloc(2u * SZ_4K);
+    void *raw = mm_alloc_page();
     if (!raw) return 0;
-    u64 p = (((u64)(unsigned long)raw) + SZ_4K - 1) & ~(u64)(SZ_4K - 1);
     *raw_out = (u64)(unsigned long)raw;
-    return p;
+    return *raw_out;
 }
 
 /* 释放一个子进程占用的所有页（L3 表 + 用户物理页）+ 58.0-A 的每进程 FD 表。 */
 static void proc_release_pages(struct proc *p)
 {
     if (!p) return;
-    if (p->l3_raw) { kfree((void *)p->l3_raw); p->l3_raw = 0; }
+    if (p->l3_raw) { mm_free_page((void *)p->l3_raw); p->l3_raw = 0; }
     for (int i = 0; i < p->npages; i++)
-        if (p->page_raw[i]) { kfree((void *)p->page_raw[i]); p->page_raw[i] = 0; }
+        if (p->page_raw[i]) { mm_free_page((void *)p->page_raw[i]); p->page_raw[i] = 0; }
     p->npages = 0;
     p->user_pt = 0;
     if (p->files) {                       /* 58.0-A：释放本进程对 OFD 的所有引用 */
@@ -2139,7 +2546,10 @@ static void proc_reset_all(void)
     }
     proc_init(g_procs, NPROC);
     sched_init(&g_sched);              /* 58.0-B：跨 run 重置调度视图，零残留 */
+    sched_mq_init(&g_mq, SCHED_MAX_CPU); /* 71.0-smp：每核运行队列清零 */
+    g_smp_sched_on = 0;
     g_cpid = 1;
+    g_init_uid = (u32)shell_uid;       /* 67.0-sec：新用户程序继承 shell 身份 */
     proc_switch_l3(0);
     g_proc_active = 0;
     /* 58.0-A：复位 OFD 池 + 所有每进程 fd 表，保证跨 run 零 FD 泄漏。 */
@@ -2163,43 +2573,39 @@ static int do_fork(struct regs *f)
     int cpid = proc_alloc(g_procs, NPROC, g_cpid);
     if (cpid < 0) return -1;
     struct proc *c = proc_find(g_procs, NPROC, (u32)cpid);
+    c->uid = (u32)proc_cur_uid();      /* 67.0-sec：子进程继承父进程身份 */
 
     u64 l3raw, l3phys = proc_alloc_page(&l3raw);
     if (!l3phys) { proc_free(c); return -1; }
-    fs_memcpy((void *)l3phys, (void *)proc_active_l3(), SZ_4K);
+    u64 parent_l3 = proc_active_l3();
+    fs_memcpy((void *)l3phys, (void *)parent_l3, SZ_4K);
     c->l3_raw = l3raw;
     c->user_pt = l3phys;
 
-    /* 逐页复制用户区 [USER_BASE, USER_BASE+COPY_BYTES)：代码段 + 数据 + bss + 参数区。
-       用户程序实际 <12KB，复制 128KB 覆盖全部在用工页，留足栈/参数余量。 */
-    const u64 COPY_BYTES = 128u * SZ_4K;
-    for (u64 off = 0; off < COPY_BYTES && c->npages < (int)PROC_NPAGES; off += SZ_4K) {
+    /* 复制所有真实映射的用户页（不是只复制前 128KB）。
+       父 L3 中未映射的项保持 0；已映射项分配独立物理页并替换物理地址，
+       权限位从父 PTE 原样保留（代码段 UXN/PXN 不能丢）。USER 窗口 1MB，
+       PROC_NPAGES 正好 256 页；若映射页超过上限则整体失败，不能部分复制后
+       让剩余 L3 项继续别名父页。 */
+    int copy_failed = 0;
+    for (u64 va = USER_BASE; va < USER_END; va += SZ_4K) {
+        u64 idx = (va & (SZ_2M - 1)) >> 12;
+        u64 parent_pte = ((u64 *)parent_l3)[idx];
+        if (!(parent_pte & PTE_VALID)) continue;
+        if (c->npages >= (int)PROC_NPAGES) { copy_failed = 1; break; }
+
         u64 raw, ph = proc_alloc_page(&raw);
-        if (!ph) break;
-        u64 va = USER_BASE + off;
+        if (!ph) { copy_failed = 1; break; }
         fs_memcpy((void *)ph, (void *)va, SZ_4K);      /* 父用户页 → 子物理页 */
-        u64 idx = (va >> 12) & 0x1FF;                  /* L3 内 4KB 页索引 */
-        /* 保留父 PTE 的权限位（代码段 PROT_USEREX 用户可执行 / 数据段 PROT_USERRW），
-           只替换物理地址。若一律写 PROT_USERRW，代码段 UXN=1 → 子一取指就 fault。 */
-        u64 parent_pte = ((u64 *)proc_active_l3())[idx];
         ((u64 *)l3phys)[idx] = (ph & PTE_ADDR_MASK) | (parent_pte & 0xFFF);
         c->pages[c->npages] = ph;
         c->page_raw[c->npages] = raw;
         c->npages++;
     }
-    /* 用户栈顶保留页（EL0 栈从 USER_END 向下用）：也单独复制一份，父子栈隔离。 */
-    {
-        u64 va = USER_END - SZ_4K;
-        u64 raw, ph = proc_alloc_page(&raw);
-        if (ph && c->npages < (int)PROC_NPAGES) {
-            fs_memcpy((void *)ph, (void *)va, SZ_4K);
-            u64 idx = (va >> 12) & 0x1FF;
-            u64 parent_pte = ((u64 *)proc_active_l3())[idx];
-            ((u64 *)l3phys)[idx] = (ph & PTE_ADDR_MASK) | (parent_pte & 0xFFF);
-            c->pages[c->npages] = ph;
-            c->page_raw[c->npages] = raw;
-            c->npages++;
-        }
+    if (copy_failed) {
+       proc_release_pages(c);
+        proc_free(c);
+        return -1;
     }
 
     /* 子帧 = 当前 SVC 帧快照。当前帧 ELR 指向 fork 之后的下一条指令，
@@ -2239,8 +2645,24 @@ static int do_fork(struct regs *f)
     }
 
     g_proc_active = 1;
-    /* 58.0-B：把新子登记进调度视图（RUNNABLE），父仍在跑不入表（pid=1 表外）。 */
-    sched_add(&g_sched, (u32)cpid);
+    /* 63.0-pm：抢占模式下，fork 出的子立刻登记进调度视图（RUNNABLE），
+       定时器在 EL0 边界按时间片轮转；初始进程 pid=1 在 SYS_preempt 里登记。
+       合作模式（默认）保持原状：子不进视图，只有父 wait() 主动让出才切入。 */
+    if (g_preempt_on) {
+        sched_add(&g_sched, (u32)cpid);
+        /* 父进程（当前）须已在视图中且为 RUNNING，抢占才有轮转对象。 */
+        if (g_cpid == 1 && !sched_find(&g_sched, 1)) {
+            sched_add(&g_sched, 1);
+            sched_set_state(&g_sched, 1, S_RUNNING);
+            g_sched.current = 1;
+        }
+    }
+    /* 71.0-smp：多核调度开启时，子进程按最少负载原则落到某核 runqueue。 */
+    if (g_smp_sched_on) {
+        u32 ncpu = (u32)smp_online_count();
+        g_mq.ncpu = ncpu ? ncpu : 1;
+        sched_mq_place(&g_mq, (u32)cpid);
+    }
     return cpid;                     /* 父视角：返回子 pid */
 }
 
@@ -2250,8 +2672,13 @@ static int do_fork(struct regs *f)
  *    切到子进程 L3 + 子帧 + 子 sp_el0，返回后 boot.S RESTORE 的是子现场，
  *    eret 直接落回子进程 fork 之后（子这次从 wait 恢复时 x0=0，见下）。
  *  - 无子进程：返回 -1。
- *  status_ptr 在让出期间记到 g_wait_ptr，子 exit 时写回退出码。 */
-static u64 g_wait_ptr = 0;
+ *  status_ptr 在让出期间压入等待栈，子 exit 时按栈顶写回退出码。
+ *  66.0-mp：原单一全局 g_wait_ptr/g_waiting 在多层 fork（子再 wait 孙）时
+ *  会被内层覆盖，导致外层退出码丢失、退出回不到父；改为每级 wait 一条记录的
+ *  LIFO 栈（合作式 wait 严格嵌套），支持任意深度的父子等待链。 */
+#define WAIT_STACK_N NPROC
+static struct { u32 pid; u64 ptr; } g_wait_stk[WAIT_STACK_N];
+static int g_wait_sp = 0;
 /* 初始进程 pid=1 不占 g_procs 槽（proc_alloc 从 pid=2 起用槽0），其现场单独存。
    本轮支持一层 fork：父恒为 pid=1，子 2..NPROC+1。 */
 static u8  g_init_frame[EXC_FRAME_SIZE];
@@ -2261,10 +2688,18 @@ static int do_wait(struct regs *f, u64 status_ptr)
 {
     /* 1) 兜底：若已有僵尸子（子异常未走 procexit），在此回收。 */
     int code = 0; u32 dead = 0;
-    if (proc_reap(g_procs, NPROC, g_cpid, &code, &dead) == 0) {
-        struct proc *dp = proc_find(g_procs, NPROC, dead);
-        if (dp) proc_release_pages(dp);
-        sched_remove(&g_sched, dead);              /* 58.0-B：回收即从调度表移除 */
+    /* 先找到僵尸并释放它占用的页，再清槽位。proc_reap 会立刻把 pid 清零，
+       原来“reap 后再 proc_find(dead)”永远找不到，异常退出子进程的页会泄漏。 */
+    struct proc *dp = 0;
+    for (int i = 0; i < NPROC; i++)
+        if (g_procs[i].state == P_ZOMBIE && g_procs[i].ppid == g_cpid) {
+            dp = &g_procs[i]; dead = dp->pid; code = dp->exit_code; break;
+        }
+    if (dp) {
+        proc_release_pages(dp);
+        proc_free(dp);
+        sched_remove(&g_sched, dead);
+        if (g_smp_sched_on) sched_mq_remove(&g_mq, dead);
         if (status_ptr && u_range_ok(status_ptr, 4)) *(u32 *)status_ptr = (u32)code;
         return (int)dead;
     }
@@ -2286,10 +2721,15 @@ static int do_wait(struct regs *f, u64 status_ptr)
             parent->user_sp = proc_sp_el0();
         }
     }
-    g_wait_ptr = status_ptr;
+    if (g_wait_sp < WAIT_STACK_N) {
+        g_wait_stk[g_wait_sp].pid = g_cpid;
+        g_wait_stk[g_wait_sp].ptr = status_ptr;
+        g_wait_sp++;
+    }
 
     /* 4) 切到子：L3 表 + 帧 + 用户栈；子恢复后 fork() 视角 x0=0。 */
-    /* 58.0-B：同步调度视图——子由 RUNNABLE→RUNNING，current 指向子。 */
+    /* 58.0-B：子由 RUNNABLE→RUNNING，current 指向子；只有这里才登记调度视图。 */
+    sched_add(&g_sched, child->pid);
     sched_set_state(&g_sched, child->pid, S_RUNNING);
     g_sched.current = child->pid;
     g_cpid = child->pid;
@@ -2313,16 +2753,55 @@ static void do_procexit(struct regs *f, int code)
     u32 ppid = self ? self->ppid : 1;
 
     /* 先写父的 status，再回收自己（回收会清空槽位，之后不能再用 self）。 */
-    if (g_wait_ptr && u_range_ok(g_wait_ptr, 4)) {
-        *(u32 *)g_wait_ptr = (u32)code;
-        g_wait_ptr = 0;
+    /* 66.0-mp：栈顶记录「谁在 wait 我」；多层 fork 时子也 wait 孙，
+       必须按 pid 精确匹配，不能用单一全局布尔量。 */
+    int parent_was_waiting = (g_wait_sp > 0 && g_wait_stk[g_wait_sp - 1].pid == ppid);
+    u64 wait_ptr = parent_was_waiting ? g_wait_stk[g_wait_sp - 1].ptr : 0;
+    if (parent_was_waiting) g_wait_sp--;
+    if (parent_was_waiting && wait_ptr && u_range_ok(wait_ptr, 4)) {
+        /* 63.0-pm / 66.0-mp：子 procexit 时当前 L3 是子进程的，&status 是父用户栈
+           地址——必须切回真正父进程（ppid）的地址空间再写。多层 fork 下 ppid 可能
+           是子进程而非 pid=1，写死 proc_switch_l3(0) 会写进错误的页。 */
+        struct proc *wp = (ppid == 1) ? 0 : proc_find(g_procs, NPROC, ppid);
+        proc_switch_l3(wp ? wp->user_pt : 0);
+        *(u32 *)wait_ptr = (u32)code;
     }
-    /* 先释放页（reap 会把槽置 P_FREE 后再也取不到 self），再标记僵尸并回收槽位。 */
-    if (self) proc_release_pages(self);
-    proc_zombie(g_procs, NPROC, me, code);
-    sched_remove(&g_sched, me);                    /* 58.0-B：退出即从调度表移除 */
-    { int ccode = 0; u32 dead = 0;
-      proc_reap(g_procs, NPROC, ppid, &ccode, &dead);   /* 槽位释放，进程表无残留 */
+    if (parent_was_waiting) {
+        /* 父已让出并等待：释放页后直接清槽，避免 zombie 槽永久占用。 */
+        if (self) proc_release_pages(self);
+        proc_free(self);
+        sched_remove(&g_sched, me);
+        if (g_smp_sched_on) sched_mq_remove(&g_mq, me);
+    } else {
+        /* 父未 wait：保留 P_ZOMBIE 和退出码，等父以后 wait 再回收；
+           页可以先释放（子已不再运行）。 */
+        if (self) proc_release_pages(self);
+        proc_zombie(g_procs, NPROC, me, code);
+        sched_remove(&g_sched, me);
+        if (g_smp_sched_on) sched_mq_remove(&g_mq, me);
+    }
+
+    /* 父没有等待：不能拿 g_init_frame 里上一次的父现场切回去（那可能是
+       上一轮 wait 的陈旧帧）。保留 zombie 后回到内核着陆点，后续父进程再
+       wait 时可回收；不会把错误现场恢复成“假父进程”。 */
+    if (!parent_was_waiting) {
+        /* 63.0-pm：抢占模式下子退出不依赖父是否在 wait —— 切到 runqueue
+           里下一个就绪进程（通常是父），保留 zombie 供父后续 wait 回收。
+           此时子已释放页、sched_remove 自己；父现场在此前被抢占时已存好。 */
+        if (g_preempt_on && g_proc_active) {
+            struct sched_ent *ne = sched_pick_next(&g_sched);
+            if (ne) {
+                u32 nx = ne->pid;
+                sched_set_state(&g_sched, nx, S_RUNNING);
+                g_sched.current = nx;
+                g_sched.ctx_switches++;
+                if (proc_load_frame(f, nx) == 0) return;   /* eret 落到下一个用户进程 */
+            }
+        }
+        f->spsr = 0x345;
+        f->elr = (u64)el1_landing;
+        user_running = 0;
+        return;
     }
 
     /* 切回父：L3 + 帧 + 用户栈；父 wait() 返回子 pid。 */
@@ -2344,7 +2823,100 @@ static void do_procexit(struct regs *f, int code)
     f->x[0] = (u64)me;
 }
 
+/* ============================================================================
+ * 第六十三轮 63.0-pm：用户态抢占切换（在 IRQ 的 EL0 边界调用）
+ * ----------------------------------------------------------------------------
+ * 与 do_wait 合作式切换共用同一套「帧整体拷贝 + L3 换表 + sp_el0」机制，
+ * 只是触发点从 SVC(wait) 挪到定时器 IRQ。三点安全保证：
+ *   ① 只在 (f->spsr & 0xF)==0（被中断者在 EL0）时调用 → 进程不在内核 fs 临界区，
+ *      单块静态 fs scratch 无人占用，无需加锁；
+ *   ② 不碰 boot.S 的 SAVE/RESTORE_CTX，异常帧仍是同一条内核栈上的 800B；
+ *   ③ 默认关闭（g_preempt_on=0），golden / 桌面 / 压测 / 老用户程序零扰动。
+ *
+ * 初始进程 pid=1 的现场存 g_init_frame；fork 出的子 2..NPROC+1 存各自 proc.frame。
+ * 调度视图 g_sched 在 fork 时就登记（见 do_fork 的 63.0-pm 分支），故轮转可见。
+ * ==========================================================================*/
+/* 保存「当前异常帧 f」到 g_cpid 对应的现场缓冲。 */
+static void proc_save_frame(struct regs *f)
+{
+    if (g_cpid == 1) {
+        fs_memcpy(g_init_frame, f, EXC_FRAME_SIZE);
+        g_init_sp = proc_sp_el0();
+    } else {
+        struct proc *p = proc_find(g_procs, NPROC, g_cpid);
+        if (p) {
+            fs_memcpy(p->frame, f, EXC_FRAME_SIZE);
+            p->user_sp = proc_sp_el0();
+        }
+    }
+}
+
+/* 把 pid 的现场加载到异常帧 f，并切用户 L3 表 + sp_el0。返回 0 表示 pid 不存在。 */
+static int proc_load_frame(struct regs *f, u32 pid)
+{
+    g_cpid = pid;
+    if (pid == 1) {
+        proc_switch_l3(0);
+        fs_memcpy(f, g_init_frame, EXC_FRAME_SIZE);
+        proc_set_sp_el0(g_init_sp);
+        return 0;
+    }
+    struct proc *p = proc_find(g_procs, NPROC, pid);
+    if (!p) return -1;
+    proc_switch_l3(p->user_pt);
+    fs_memcpy(f, p->frame, EXC_FRAME_SIZE);
+    proc_set_sp_el0(p->user_sp);
+    return 0;
+}
+
+/* 时间片到期：保存当前 → 轮转选下一个 RUNNING → 切帧。返回 1=真切换 0=无他可选。 */
+static int proc_preempt_switch(struct regs *f, int by_yield)
+{
+    u32 me = g_cpid;
+    /* 当前 RUNNING 让出（回 RUNNABLE）；没有实体则放弃。
+       yields 只统计主动让出（SYS_yield），定时器抢占走 ctx_switches，二者可区分。 */
+    if (sched_set_state(&g_sched, me, S_RUNNABLE) < 0) return 0;
+    if (by_yield) g_sched.yields++;
+
+    /* 从「当前槽的下一个」开始轮转，避免 pick_next 又选中刚让出的自己。 */
+    struct sched_ent *cur = sched_find(&g_sched, me);
+    if (cur) g_sched.next_slot = (u32)((cur - g_sched.ent) + 1) % SCHED_NPROC;
+    struct sched_ent *ne = sched_pick_next(&g_sched);
+    if (!ne) {                              /* 只剩自己一个就绪者：原样继续 */
+        sched_set_state(&g_sched, me, S_RUNNING);
+        return 0;
+    }
+    u32 nx = ne->pid;
+
+    proc_save_frame(f);                     /* ① 存当前现场（含 sp_el0） */
+    sched_set_state(&g_sched, nx, S_RUNNING);
+    g_sched.current = nx;
+    g_sched.ctx_switches++;
+    ne->switches++;
+
+    if (proc_load_frame(f, nx) < 0) {       /* ② 目标不存在：回滚到当前 */
+        sched_set_state(&g_sched, nx, S_FREE);
+        sched_set_state(&g_sched, me, S_RUNNING);
+        g_sched.current = me;
+        proc_load_frame(f, me);
+        return 0;
+    }
+    return 1;                               /* ③ eret 后落到 nx 的用户态继续点 */
+}
+
+static void svc_dispatch_inner(struct regs *f);
+
+/* 67.0-sec：每次 SVC 进入按当前进程身份切换 fs_uid，退出恢复 shell 身份。
+ * 这样阶段 5 的 can_mutate / FM_PRIVATE 鉴权对 EL0 用户程序与 fork 子进程
+ * 全部生效；root 进程的行为与 66.0-mp 逐字一致。 */
 static void svc_dispatch(struct regs *f)
+{
+    fs_setuid(proc_cur_uid());
+    svc_dispatch_inner(f);
+    fs_setuid(shell_uid);
+}
+
+static void svc_dispatch_inner(struct regs *f)
 {
     if (f->x[8] == 0) {                       /* write：两种用法 */
         /* 老接口 write(ptr,len)：x0 落在用户区就当指针（/bin/hello 等老程序靠这个） */
@@ -2395,6 +2967,11 @@ static void svc_dispatch(struct regs *f)
         if (ino < 0) { f->x[0] = (u64)-1; return; }
         struct fd_table *pft = proc_cur_files();      /* 58.0-A：子进程走自己的表 */
         if (pft) {
+            /* 67.0-sec：open 即按调用者身份鉴权（私密文件仅属主/root 可读） */
+            if ((fs_inode_mode(ino) & FM_PRIVATE) &&
+                fs_getuid() != 0 && fs_inode_uid(ino) != fs_getuid()) {
+                f->x[0] = (u64)-1; return;
+            }
             int sz = fs_filesize(ino);
             if (sz < 0) { f->x[0] = (u64)-1; return; }
             int oi = fdt_ofd_new_file(g_ofds, FDT_NOFD, (u32)ino, (u32)sz);
@@ -2512,6 +3089,11 @@ static void svc_dispatch(struct regs *f)
         if (u_resolve(pb, rp, sizeof rp) < 0)      { f->x[0] = (u64)-1; return; }
         int ino = fs_lookup(rp);
         if (ino < 0)                               { f->x[0] = (u64)-1; return; }
+        /* 67.0-sec：私密文件对非属主不可见（与 read 一致） */
+        if ((fs_inode_mode(ino) & FM_PRIVATE) &&
+            fs_getuid() != 0 && fs_inode_uid(ino) != fs_getuid()) {
+            f->x[0] = (u64)-1; return;
+        }
         fill_ustat(ino, (void *)sp);
         f->x[0] = 0;
         return;
@@ -2589,9 +3171,21 @@ static void svc_dispatch(struct regs *f)
     }
     if (f->x[8] == SYS_kill) {
         u64 pid = f->x[0], sig = f->x[1];
-        /* 单进程模型：没有其它进程可杀；pid!=1 一律拒，pid==1 的 TERM
-           也只回 0 不真杀（真信号 / 进程组是第 58 轮）。 */
-        if (pid != 1 || sig != USIG_TERM) { f->x[0] = (u64)-1; return; }
+        /* 67.0-sec：按目标进程 uid 做信号鉴权（root 通吃，非 root 仅同 uid）。
+           pid=1 保留历史语义：TERM 只回 0 不真杀；pid>=2 查 proc 表存在性与
+           uid，鉴权通过同样只回 0（教学版不真杀，避免破坏 wait 退出码链）。 */
+        if (sig != USIG_TERM) { f->x[0] = (u64)-1; return; }
+        {
+            int uid = fs_getuid();
+            if (pid == 1) {
+                if (uid != 0 && uid != (int)g_init_uid) { f->x[0] = (u64)-1; return; }
+            } else {
+                struct proc *t = (pid <= (u64)NPROC)
+                                 ? proc_find(g_procs, NPROC, (u32)pid) : 0;
+                if (!t || t->state != P_RUN) { f->x[0] = (u64)-1; return; }
+                if (uid != 0 && (int)t->uid != uid) { f->x[0] = (u64)-1; return; }
+            }
+        }
         f->x[0] = 0;
         return;
     }
@@ -2665,15 +3259,22 @@ static void svc_dispatch(struct regs *f)
     }
     /* ---- 第五十八轮 58.0-B：调度器 syscall 26/27（不动 0~25 任何分支）---- */
     if (f->x[8] == SYS_yield) {
-        /* yield：调度层主动让出记账（pod 逻辑见 sched.c）。当前是合作式模型，
-           这里只更新调度视图统计与就绪态，不做异常帧切换（真切换待独立内核栈）。 */
+        /* 63.0-pm：抢占模式下 yield 触发真帧切换（主动让出到下一个就绪进程），
+           等价于一次同步抢占；合作模式（默认）保持原记账语义、零扰动。 */
+        if (g_preempt_on && g_proc_active) {
+            int switched = proc_preempt_switch(f, 1);   /* 主动让出：计 yields */
+            /* 切换后 f 已是新进程的现场，绝不能改它的 x0；未切换时 f 仍是自己。 */
+            if (!switched) f->x[0] = (u64)g_sched.current;
+            return;
+        }
         f->x[0] = sched_yield(&g_sched);                   /* 返回新 pid / 0 */
         return;
     }
     if (f->x[8] == SYS_schedstat) {
         u64 p = f->x[0];
         if (!u_range_ok(p, sizeof(struct uschedstat))) { f->x[0] = (u64)-1; return; }
-        /* 逐字段写用户缓冲（纯定长结构，96B）；sched_* 是静态视图，不触碰真实帧。 */
+        /* 逐字段写用户缓冲（纯定长结构，20*SCHED_NPROC+16 B）；sched_* 是静态视图，
+           不触碰真实帧。66.0-mp：统计字段偏移按 SCHED_NPROC*5 动态计算，不再写死 20。 */
         u32 *out = (u32 *)(unsigned long)p;
         for (u32 i = 0; i < SCHED_NPROC; i++) {
             u32 b = i * 5;
@@ -2683,10 +3284,11 @@ static void svc_dispatch(struct regs *f)
             out[b + 3] = g_sched.ent[i].ticks_run;
             out[b + 4] = g_sched.ent[i].switches;
         }
-        out[20] = g_sched.current;
-        out[21] = g_sched.ctx_switches;
-        out[22] = g_sched.slice_expires;
-        out[23] = g_sched.yields;
+        u32 tail = SCHED_NPROC * 5;
+        out[tail + 0] = g_sched.current;
+        out[tail + 1] = g_sched.ctx_switches;
+        out[tail + 2] = g_sched.slice_expires;
+        out[tail + 3] = g_sched.yields;
         f->x[0] = 0;
         return;
     }
@@ -2739,6 +3341,7 @@ static void svc_dispatch(struct regs *f)
         u64 cyc, fr;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(fr));
         if (!fr) { f->x[0] = (u64)-1; return; }
+        if (nsec >= 1000000000ull) { f->x[0] = (u64)-1; return; }
         /* 教学忙等：秒 + 纳秒换算成 cycle；上限 2 秒防恶意长睡卡死 shell */
         if (sec > 2) sec = 2;
         u64 wait = sec * fr + (nsec * fr) / 1000000000ull;
@@ -2775,7 +3378,74 @@ static void svc_dispatch(struct regs *f)
         out[0] = cyc / fr; out[1] = (cyc % fr) * 1000000000ull / fr;
         f->x[0] = 0; return;
     }
+    /* ---- 第六十三轮 63.0-pm：用户态抢占开关（不动 0~35 任何分支）---- */
+    if (f->x[8] == SYS_preempt) {
+        int on = (int)f->x[0];
+        if (on) {
+            /* 开启：把当前（pid=1）的 EL0 现场存好并登记为 RUNNING，
+               之后 fork 的子会入 RUNNABLE，定时器即可在 EL0 边界轮转。 */
+            fs_memcpy(g_init_frame, f, EXC_FRAME_SIZE);
+            g_init_sp = proc_sp_el0();
+            if (!sched_find(&g_sched, 1)) {
+                sched_add(&g_sched, 1);
+                sched_set_state(&g_sched, 1, S_RUNNING);
+            }
+            g_sched.current = 1;
+            g_preempt_on = 1;
+            f->x[0] = 0;
+        } else {
+            /* 关闭：从调度视图移除 pid=1，恢复「pid=1 表外」语义（跨 run 零残留）。 */
+            sched_remove(&g_sched, 1);
+            if (g_smp_sched_on) sched_mq_remove(&g_mq, 1);
+            g_preempt_on = 0;
+            f->x[0] = 0;
+        }
+        return;
+    }
+    /* ===== 第六十七轮 67.0-sec：用户态身份与鉴权（38~42，不动 0~36）===== */
+    if (f->x[8] == SYS_getuid || f->x[8] == SYS_geteuid) {
+        f->x[0] = (u64)(u32)proc_cur_uid(); return;
+    }
+    if (f->x[8] == SYS_setuid) {
+        u64 want = f->x[0];
+        int cur = proc_cur_uid();
+        /* 教学版规则：root 可降到任意 uid；非 root 只能设为自己（不可提权）。
+           上限 65535 与 fs inode.uid(u16) 对齐。 */
+        if (want > 65535u || (cur != 0 && (int)want != cur)) {
+            f->x[0] = (u64)-1; return;
+        }
+        if (g_cpid == 1) g_init_uid = (u32)want;
+        else {
+            struct proc *p = proc_find(g_procs, NPROC, g_cpid);
+            if (!p) { f->x[0] = (u64)-1; return; }
+            p->uid = (u32)want;
+        }
+        fs_setuid((int)want);
+        f->x[0] = 0; return;
+    }
+    if (f->x[8] == SYS_chmod) {
+        /* 仅允许改 FM_PRIVATE 位；fs_chmod 内部按 fs_uid 校验属主/root。 */
+        u64 want = f->x[1];
+        if ((want & ~0x01u) != 0) { f->x[0] = (u64)-1; return; }
+        char pb[128], rp[128];
+        if (u_strcpy(pb, f->x[0], sizeof pb) < 0) { f->x[0] = (u64)-1; return; }
+        if (u_resolve(pb, rp, sizeof rp) < 0)      { f->x[0] = (u64)-1; return; }
+        int ino = fs_lookup(rp);
+        if (ino < 0 || fs_chmod(ino, (int)want) < 0) { f->x[0] = (u64)-1; return; }
+        f->x[0] = 0; return;
+    }
+    if (f->x[8] == SYS_chown) {
+        u64 want = f->x[1];
+        if (want > 65535u || fs_getuid() != 0) { f->x[0] = (u64)-1; return; }
+        char pb[128], rp[128];
+        if (u_strcpy(pb, f->x[0], sizeof pb) < 0) { f->x[0] = (u64)-1; return; }
+        if (u_resolve(pb, rp, sizeof rp) < 0)      { f->x[0] = (u64)-1; return; }
+        int ino = fs_lookup(rp);
+        if (ino < 0 || fs_chown(ino, (int)want) < 0) { f->x[0] = (u64)-1; return; }
+        f->x[0] = 0; return;
+    }
     if (f->x[8] == 1) {                                    /* exit：体面结束用户程序 */
+        g_diag_kind = 4; g_diag_esr = f->esr; g_diag_far = f->far; g_diag_elr = f->elr;
         uart_puts("\n[run] 程序退出 code="); uart_putdec((u32)f->x[0]); uart_puts("\n");
         user_running = 0;
         f->spsr = 0x345;                                   /* 回 EL1h */
@@ -2850,6 +3520,7 @@ static void exc_recover_to_shell(struct regs *f, const char *why)
     g_desktop_active = 0;
     exc_depth = 0;              /* 允许后续异常正常转储 */
     user_running = 0;           /* 异常发生在 EL0 用户程序里时一并放弃 */
+    g_diag_kind = 1; g_diag_esr = f->esr; g_diag_far = f->far; g_diag_elr = f->elr;
     exc_uart_only = 1;          /* 恢复提示只走串口，避免图形输出路径嵌套异常 */
     uart_puts("[自愈] "); uart_puts(why);
     uart_puts("：放弃当前栈，回 shell 继续运行\n> ");
@@ -2866,6 +3537,14 @@ void handle_sync(struct regs *f)
         if ((f->spsr & 0xF) == 0) {         /* 来自 EL0 */
             if (user_running) {             /* 阶段5②：用户程序的系统调用（write/exit） */
                 svc_dispatch(f);
+                /* 66.0-mp：抢占模式下初始进程 pid=1 的现场存 g_init_frame，必须在它
+                   每次 SVC 返回 EL0 前刷新；否则切回 pid=1 时会回到开启抢占那一刻的
+                   旧 ELR，重跑此前的 fork 循环 → 重复进程/进程表提前耗尽。子进程
+                   的现场已在 proc_save_frame 按真实切换点刷新。 */
+                if (g_preempt_on && g_cpid == 1 && user_running) {
+                    fs_memcpy(g_init_frame, f, EXC_FRAME_SIZE);
+                    g_init_sp = proc_sp_el0();
+                }
                 /* 系统调用往返 → 看门狗重新计时（2026-10-28 二查补）：计时起点原本只在
                    enter_el0_at 设一次 → "30 秒无系统调用" 实为 "30 秒总时长"，边算边
                    打印的慢程序会被误杀。exit 分支已 user_running=0，重置对它无影响。 */
@@ -2887,12 +3566,15 @@ void handle_sync(struct regs *f)
 
     g_exc_sync++;               /* 真正的异常（SVC 是正常系统调用，不计入） */
 
+    g_diag_esr = f->esr; g_diag_far = f->far; g_diag_elr = f->elr; g_diag_kind = 2;
     /* 阶段5②：用户程序跑飞（读内核/写非法地址/取指炸）→ 杀掉回 shell。
        不学 ELR+4 纵容它——那是给内核自愈演示用的，用户代码必须隔离处置 */
     if ((f->spsr & 0xF) == 0 && user_running) {
         uart_puts("\n[run] 用户程序出错(EC=0x"); uart_puthex(ec);
         uart_puts(" FAR="); uart_puthex(f->far); uart_puts(")，杀掉回 shell\n");
         user_running = 0;
+        /* 立即回收本轮的进程页/L3/OFD/槽位；抢占/SMP 模式由调度器自行收尾 */
+        if (!g_preempt_on && !g_smp_sched_on) proc_reset_all();
         f->spsr = 0x345;
         f->elr  = (u64)el1_landing;
         return;
@@ -2989,6 +3671,7 @@ void handle_sync(struct regs *f)
 void handle_fatal(struct regs *f)
 {
     g_exc_fatal++;
+    g_diag_kind = 3; g_diag_esr = f->esr; g_diag_far = f->far; g_diag_elr = f->elr;
     if (g_exc_fatal <= 3) {
         exc_uart_only = 1;              /* 只走串口，避开图形输出路径的嵌套中止 */
         uart_puts("\n*** FATAL: FIQ/SError，已转储并回 shell ***\n");
@@ -3013,8 +3696,6 @@ static void write_text_page(void)
 }
 
 /* ================= 阶段5：用户、口令与权限 ================= */
-
-static int shell_uid = 0;      /* shell 当前身份（0=root）；su 后同步 fs_setuid */
 
 /* 口令参数（盐/迭代数/预计算哈希）统一在 auth_cred.h —— 内核镜像里没有明文口令。
    换口令：改 gen_authhash.c 里的明文 → 跑它 → 把输出哈希粘回 auth_cred.h（见文件头三步）。 */
@@ -3255,6 +3936,162 @@ static void blocking_getline(char *buf, u32 cap, int hidden)
 static char line[160];
 static int  linelen;
 
+/* 62.0-ux：命令历史（串口 shell 与图形终端共用，16 条）。
+   命令表在文件后面定义，这里先给补全逻辑一个前向声明。 */
+struct cmdent { const char *name; void (*fn)(char *); };
+static const struct cmdent CMDS[];
+static char cwd[128] = "/";         /* 当前目录（62.0-ux：定义提前到补全逻辑） */
+/* hist_i=-1 表示正在编辑新行；上/下键在历史与保存的当前行之间切换。 */
+#define SHIST_N 16
+#define SHIST_LEN 160
+static char shist[SHIST_N][SHIST_LEN];
+static int  shist_n;
+static char shist_cur[SHIST_LEN];
+
+static void shist_copy(char *dst, int cap, const char *src)
+{
+    int i = 0;
+    if (cap <= 0) return;
+    while (src[i] && i < cap - 1) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
+
+void shell_hist_push(const char *s)
+{
+    if (!s || !*s) return;
+    if (shist_n > 0 && fs_strcmp(shist[shist_n - 1], s) == 0) return;
+    if (shist_n >= SHIST_N) {
+        for (int i = 1; i < SHIST_N; i++)
+            shist_copy(shist[i - 1], SHIST_LEN, shist[i]);
+        shist_n = SHIST_N - 1;
+    }
+    shist_copy(shist[shist_n++], SHIST_LEN, s);
+}
+
+int shell_hist_prev(const char *cur, char *out, int cap, int *idx)
+{
+    if (shist_n <= 0) return 0;
+    if (*idx < 0) {
+        shist_copy(shist_cur, SHIST_LEN, cur);
+        *idx = shist_n - 1;
+    } else if (*idx > 0) {
+        (*idx)--;
+    } else {
+        return 0;                    /* 已到最早一条 */
+    }
+    shist_copy(out, cap, shist[*idx]);
+    return 1;
+}
+
+int shell_hist_next(const char *cur, char *out, int cap, int *idx)
+{
+    (void)cur;
+    if (*idx < 0) return 0;
+    (*idx)++;
+    if (*idx >= shist_n) {
+        *idx = -1;
+        shist_copy(out, cap, shist_cur);
+    } else {
+        shist_copy(out, cap, shist[*idx]);
+    }
+    return 1;
+}
+
+void shell_hist_dump(void)
+{
+    if (shist_n <= 0) { uart_puts("（暂无历史）\n"); return; }
+    for (int i = 0; i < shist_n; i++) {
+        uart_puts("  "); uart_putdec((u32)(i + 1));
+        uart_puts("  "); uart_puts(shist[i]); uart_puts("\n");
+    }
+}
+
+/* 62.0-ux：Tab 补全。命令名 + 当前目录文件名；多个候选时打印清单。 */
+struct comp_st {
+    char prefix[64];
+    char names[64][64];
+    int  count;
+};
+static void comp_cb(const struct dirent *de, int ino, void *arg)
+{
+    struct comp_st *st = (struct comp_st *)arg;
+    (void)ino;
+    if (st->count >= 64) return;
+    int i = 0;
+    while (st->prefix[i] && de->name[i] && st->prefix[i] == de->name[i]) i++;
+    if (st->prefix[i]) return;       /* 前缀不匹配 */
+    int n = 0;
+    while (de->name[n] && n < 63) { st->names[st->count][n] = de->name[n]; n++; }
+    st->names[st->count][n] = 0;
+    st->count++;
+}
+
+int shell_complete(const char *lin, char *out, int cap)
+{
+    int len = 0;
+    while (lin[len] && len < SHIST_LEN - 1) len++;
+    int ws = len;
+    while (ws > 0 && lin[ws] != ' ') ws--;
+    if (lin[ws] == ' ') ws++;        /* 落在分隔空格上，前进到词首 */
+    const char *word = lin + ws;
+    struct comp_st st;
+    fs_memset(&st, 0, sizeof st);
+    int keep_dir = 0;                /* 绝对路径补全时保留的目录部分长度 */
+    int pl = 0;
+    while (word[pl] && pl < 63) { st.prefix[pl] = word[pl]; pl++; }
+
+    if (ws == 0) {
+        for (const struct cmdent *k = CMDS; k->name; k++) {
+            int i = 0;
+            while (st.prefix[i] && k->name[i] && st.prefix[i] == k->name[i]) i++;
+            if (!st.prefix[i] && st.count < 64) {
+                int n = 0;
+                while (k->name[n] && n < 63) { st.names[st.count][n] = k->name[n]; n++; }
+                st.names[st.count][n] = 0;
+                st.count++;
+            }
+        }
+    } else {
+        /* 路径补全：/etc/ho → /etc/hostname；不然补当前目录的文件名 */
+        int slash = -1;
+        for (int i = 0; i < pl; i++) if (st.prefix[i] == '/') slash = i;
+        char dirp[128];
+        int ino = -1;
+        if (slash >= 0) {
+            int n = 0;
+            if (slash == 0) dirp[n++] = '/';
+            else while (n < slash && n < 126) { dirp[n] = word[n]; n++; }
+            dirp[n] = 0;
+            keep_dir = slash + 1;
+            ino = fs_lookup(dirp);
+            int base = slash + 1;
+            int q = 0;
+            while (word[base + q] && q < 63) { st.prefix[q] = word[base + q]; q++; }
+            st.prefix[q] = 0;
+        } else {
+            ino = fs_lookup(cwd);
+        }
+        if (ino >= 0 && fs_isdir(ino)) fs_list(ino, comp_cb, &st);
+    }
+    if (st.count <= 0) return 0;
+    if (st.count == 1) {
+        int n = 0;
+        while (n < ws && n < cap - 1) { out[n] = lin[n]; n++; }
+        /* 绝对路径补全要保留完整目录部分（/etc/，不只是第一个 /） */
+        for (int i = 0; i < keep_dir && n < cap - 1; i++) out[n++] = word[i];
+        int j = 0;
+        while (st.names[0][j] && n < cap - 1) { out[n++] = st.names[0][j++]; }
+        out[n] = 0;
+        return 1;
+    }
+    uart_puts("\n");
+    for (int i = 0; i < st.count; i++) {
+        uart_puts("  "); uart_puts(st.names[i]); uart_puts("\n");
+    }
+    uart_puts("> "); uart_puts(lin);
+    return st.count;
+}
+
 static void cmd_ls(char *a);
 static void cmd_cd(char *a);
 static void cmd_pwd(char *a);
@@ -3279,6 +4116,9 @@ static void cmd_free(char *a);
 static void cmd_version(char *a);
 static void ls_cb_long(const struct dirent *de, int ino, void *arg);
 static void cmd_help(char *a);
+static void cmd_history(char *a);
+static void cmd_clear(char *a);
+static void cmd_echo(char *a);
 static void cmd_touch(char *a);
 static void cmd_mv(char *a);
 static void cmd_stat(char *a);
@@ -3290,7 +4130,6 @@ static void cmd_macdesktop(char *a);
 static void cmd_b64out(char *a);
 static void cmd_b64in(char *a);
 
-struct cmdent { const char *name; void (*fn)(char *); };
 /* ================= kernel bench：内核态微基准 =================
  * 用途：底层优化前后用同一把尺子量（us 越小、MB/s 越大越好）。
  * 只测「纯内核路径」：内存拷贝、帧缓冲清屏/滚动/画字；不测串口（UART 是 115200 的瓶颈）。 */
@@ -3415,6 +4254,11 @@ static void cmd_bench(char *args)
 /* 第四十五轮：安装盘判定。只有从 ISO 启动时 UEFI stub 才会把 payload.img
  * 读进内存并填 img_addr/img_size；从装好的硬盘启动时这两项为 0。
  * 桌面「安装系统」入口据此只在安装盘出现，装好的系统保持不带安装程序。 */
+u64 install_payload_bytes(void)
+{
+    return install_media_present() ? g_bi->img_size : 0;
+}
+
 int install_media_present(void)
 {
     return (g_bi && g_bi->magic == BOOTINFO_MAGIC &&
@@ -3491,6 +4335,7 @@ static void inst_split(const char *args, char *w1, int c1, const char **rest)
     *rest = args;
 }
 
+static int install_core(int disk);
 static void cmd_install(char *args)
 {
     if (!vb_present()) {
@@ -3534,7 +4379,15 @@ static void cmd_install(char *args)
         uart_putdec((u32)disk); uart_puts(" yes\n");
         return;
     }
-    if (blk_select(disk) != 0) { uart_puts("[install] FAIL select-disk\n"); return; }
+    uart_puts("START-MARK\n");
+    (void)install_core(disk);
+}
+
+/* 安装核心：MBR + ESP 原样写入 + 数据分区格式化。
+   返回值：0 成功，-1 选盘失败，-2 磁盘太小，-3 MBR 写失败，-4 ESP 写失败，-5 格式化失败 */
+static int install_core(int disk)
+{
+    if (blk_select(disk) != 0) { uart_puts("[install] FAIL select-disk\n"); return -1; }
     uart_puts("[install] START 目标磁盘 "); uart_putdec((u32)disk);
     uart_puts(" ("); uart_puts(blk_disk_name(disk)); uart_puts(")\n");
 
@@ -3547,7 +4400,7 @@ static void cmd_install(char *args)
     if (p2_lba + 8192 > total) {              /* 8192 扇区 = 数据区下限 4MB，文案和判据对齐 */
         uart_puts("磁盘太小：ESP（1MB 偏移 + 镜像按 1MB 对齐）之后还要 ≥4MB 数据区，当前全盘 ");
         uart_putdec((u32)(total / 2048)); uart_puts(" MB\n");
-        return;
+        return -2;
     }
     u64 p2_sec = total - p2_lba;
 
@@ -3567,7 +4420,7 @@ static void cmd_install(char *args)
     mbr[462 + 12] = (u8)p2_sec; mbr[462 + 13] = (u8)(p2_sec >> 8);
     mbr[462 + 14] = (u8)(p2_sec >> 16); mbr[462 + 15] = (u8)(p2_sec >> 24);
     mbr[510] = 0x55; mbr[511] = 0xAA;
-    if (vb_write(0, mbr, 1) != 0) { uart_puts("[install] FAIL mbr\n"); return; }
+    if (vb_write(0, mbr, 1) != 0) { uart_puts("[install] FAIL mbr\n"); return -3; }
     uart_puts("[install] MBR-OK\n");
 
     /* 2. ESP：esp.img 原样拷进去（分 4KB 段，尾部补齐） */
@@ -3579,7 +4432,7 @@ static void cmd_install(char *args)
         u64 sec = (n + 511) / 512;
         if (vb_write(esp_lba + off / 512, (u8 *)g_bi->img_addr + off, (u32)sec) != 0) {
             uart_puts("\n[install] FAIL esp write off="); uart_putdec((u32)off); uart_puts("\n");
-            return;
+            return -4;
         }
     }
 
@@ -3587,11 +4440,23 @@ static void cmd_install(char *args)
     u32 nblk = (u32)(p2_sec / 8);
     uart_puts("[install] 格式化数据分区 块数="); uart_putdec(nblk); uart_puts(" ...\n");
     uart_puts("[install] ESP-OK\n");
-    if (fs_format_disk(p2_lba, nblk) != 0) { uart_puts("[install] FAIL format\n"); return; }
+    if (fs_format_disk(p2_lba, nblk) != 0) { uart_puts("[install] FAIL format\n"); return -5; }
     uart_puts("[install] FMT-OK\n");
 
     uart_puts("✅ 安装完成！关机后移除 ISO（光盘），从硬盘启动即可。\n");
     uart_puts("[install] DONE\n");   /* 纯 ASCII 完成标记（测试/脚本认这行） */
+    return 0;
+}
+
+/* 桌面「安装系统」调用：与 shell 的 install 同一段核心流程，不做第二套实现。 */
+int install_run(int disk)
+{
+    if (!vb_present()) return -10;
+    if (!install_media_present()) return -11;
+    int nd = blk_disk_count();
+    if (nd == 0) return -12;
+    if (disk < 0 || disk >= nd) return -13;
+    return install_core(disk);
 }
 
 static void cmd_scsi(char *a)
@@ -3710,6 +4575,290 @@ static void cmd_cpu(char *args)
         uart_puts("  任务="); uart_putdec((u32)smp_jobs_done[i]);
         uart_puts("  上次周期="); uart_putdec((u32)smp_work_cycles[i]); uart_puts("\n");
     }
+}
+
+/* smpsched —— 71.0-smp 每 CPU 独立运行队列观测 / 均衡 / 迁移控制。
+   用法：smpsched [on|off|balance|migrate <pid> <cpu>]
+   刻意不写进 help 文本 / 不进行为基线命令集（与 smpwork 一致）。 */
+static void cmd_smpsched(char *args)
+{
+    char *p = args;
+    while (p && *p == ' ') p++;
+    if (p && *p) {
+        char word[16];
+        int n = 0;
+        while (*p && *p != ' ' && n < 15) word[n++] = *p++;
+        word[n] = 0;
+        while (*p == ' ') p++;
+        u32 a = 0, b = 0;
+        while (*p >= '0' && *p <= '9') { a = a * 10 + (u32)(*p - '0'); p++; }
+        while (*p == ' ') p++;
+        while (*p >= '0' && *p <= '9') { b = b * 10 + (u32)(*p - '0'); p++; }
+
+        if (word[0] == 'o' && word[1] == 'n' && word[2] == 0) {
+            u32 nc = (u32)smp_online_count();
+            sched_mq_init(&g_mq, nc ? nc : 1);
+            g_smp_sched_on = 1;
+            uart_puts("[smps] 多核调度已开启，运行队列="); uart_putdec(g_mq.ncpu);
+            uart_puts(" 核\n");
+        } else if (word[0] == 'o' && word[1] == 'f' && word[2] == 'f' && word[3] == 0) {
+            g_smp_sched_on = 0;
+            uart_puts("[smps] 多核调度已关闭（回到 70.0 单核路径）\n");
+        } else if (word[0] == 'b') {
+            int moved = sched_mq_balance(&g_mq);
+            uart_puts("[smps] balance: ");
+            uart_puts(moved ? "已迁移 1 个 RUNNABLE 到最闲核" : "无需迁移");
+            uart_puts("\n");
+        } else if (word[0] == 'm') {
+            int rc = sched_mq_migrate(&g_mq, a, b);
+            uart_puts("[smps] migrate "); uart_putdec(a);
+            uart_puts(" -> cpu"); uart_putdec(b);
+            uart_puts(rc == 0 ? " OK\n" : " 拒绝（不存在/RUNNING/目标满）\n");
+        } else {
+            uart_puts("用法: smpsched [on|off|balance|migrate <pid> <cpu>]\n");
+        }
+        return;
+    }
+    uart_puts("[smps] 多核调度="); uart_puts(g_smp_sched_on ? "开" : "关");
+    uart_puts("  队列核数="); uart_putdec(g_mq.ncpu);
+    uart_puts("  迁移="); uart_putdec(g_mq.migrations);
+    uart_puts("  均衡="); uart_putdec(g_mq.balances); uart_puts("\n");
+    for (u32 c = 0; c < g_mq.ncpu && c < SCHED_MAX_CPU; c++) {
+        struct scheduler *rq = &g_mq.rq[c];
+        uart_puts("  cpu"); uart_putdec(c);
+        uart_puts("  load="); uart_putdec(sched_mq_load(&g_mq, c));
+        uart_puts("  cur="); uart_putdec(rq->current);
+        uart_puts("  sw="); uart_putdec(rq->ctx_switches);
+        uart_puts("  yield="); uart_putdec(rq->yields);
+        uart_puts("  exp="); uart_putdec(rq->slice_expires);
+        uart_puts("  pid=");
+        int any = 0;
+        for (u32 i = 0; i < SCHED_NPROC; i++) {
+            if (rq->ent[i].state == S_FREE) continue;
+            any = 1;
+            uart_putdec(rq->ent[i].pid);
+            uart_puts(rq->ent[i].state == S_RUNNING ? "(R)" :
+                      rq->ent[i].state == S_RUNNABLE ? "(r)" : "(-)");
+            uart_putc(' ');
+        }
+        if (!any) uart_puts("-");
+        uart_puts("\n");
+    }
+}
+
+/* gpt —— 通用 GPT 分区表驱动命令（71.0-gpt）
+ * 用法：gpt [show|probe|mount <n>|mkfs <n> yes|create [yes]]
+ *   show / 无参：列出 GPT 头摘要与全部有效分区
+ *   probe       ：只输出 CRC / 头字段 / 是否从备份恢复
+ *   mount <n>   ：把槽位 n 的分区挂到 LoongOS 文件系统
+ *   mkfs <n> yes：在槽位 n 分区上格式化 LoongOS 文件系统
+ *   create [yes]：在当前盘生成标准 GPT（LBA2048 起 4MB ESP + 数据分区）
+ * 刻意不写进 help / golden_behavior.txt，保持行为基线逐字一致。 */
+static const char *gpt_type_label(const struct gpt_part *p)
+{
+    if (gpt_is_esp(p)) return "ESP";
+    if (gpt_is_type(p, GPT_TYPE_LOONGOS)) return "LOONGOS";
+    if (gpt_is_type(p, GPT_TYPE_LINUX)) return "LINUX";
+    if (gpt_is_type(p, GPT_TYPE_BASIC)) return "BASIC";
+    return "OTHER";
+}
+
+static void cmd_gpt(char *args)
+{
+    char *p = args;
+    while (p && *p == ' ') p++;
+    char word[16];
+    int n = 0;
+    while (p && *p && *p != ' ' && n < 15) word[n++] = *p++;
+    word[n] = 0;
+    while (p && *p == ' ') p++;
+    u32 idx = 0;
+    while (p && *p >= '0' && *p <= '9') { idx = idx * 10 + (u32)(*p - '0'); p++; }
+    while (p && *p == ' ') p++;
+
+    /* create 走独立路径，不要求盘上已有 GPT */
+    if (word[0] == 'c' && word[1] == 'r') {
+        if (!p || fs_strcmp(p, "yes") != 0) {
+            uart_puts("[gpt] create 将重写 LBA0/1、主备分区数组与备份头（不抹数据区）\n");
+            uart_puts("      确认请输入: gpt create yes\n");
+            return;
+        }
+        if (!blk_present()) { uart_puts("[gpt] 无可用磁盘\n"); return; }
+        u64 cap = blk_capacity_sectors();
+        if (cap < 2048 + 34 + 4096) { uart_puts("[gpt] 磁盘太小\n"); return; }
+        u64 esp_lba = 2048;
+        u32 esp_sec = 8192;                     /* 4MB ESP，与 install 的 esp.img 同尺寸 */
+        u64 data_lba = esp_lba + esp_sec;
+        u64 data_sec = (cap - 34) - data_lba;
+        int rc = gpt_create(esp_lba, esp_sec, data_lba, data_sec);
+        uart_puts("[gpt] create: ");
+        if (rc == 0) {
+            uart_puts("OK  disk="); uart_puts(blk_name());
+            uart_puts("  ESP="); uart_putdec((u32)esp_lba);
+            uart_puts(".."); uart_putdec((u32)(esp_lba + esp_sec - 1));
+            uart_puts("  DATA="); uart_putdec((u32)data_lba);
+            uart_puts(".."); uart_putdec((u32)(data_lba + data_sec - 1));
+            uart_puts("\n");
+        } else {
+            uart_puts("FAIL rc="); uart_putdec((u32)(-rc)); uart_puts("\n");
+        }
+        return;
+    }
+
+    int pr = gpt_probe();
+    if (pr != GPT_OK) {
+        uart_puts("[gpt] 无有效 GPT: ");
+        uart_puts(pr == GPT_ERR_NO_disk ? "no-signature" :
+                  pr == GPT_ERR_IO      ? "io-error" :
+                  pr == GPT_ERR_HEADER  ? "bad-header" : "crc-error");
+        uart_puts("\n");
+        return;
+    }
+    const struct gpt_info *inf = gpt_info_get();
+
+    if (word[0] == 'p') {                       /* probe */
+        uart_puts("[gpt] EFI PART rev="); uart_puthex(inf->revision);
+        uart_puts(" hdr="); uart_putdec(inf->header_size);
+        uart_puts(" entries="); uart_putdec(inf->num_entries);
+        uart_puts("x"); uart_putdec(inf->entry_size);
+        uart_puts(" crc="); uart_puthex(inf->entries_crc);
+        uart_puts(" pmbr="); uart_putdec((u32)inf->protective_mbr);
+        uart_puts(" recovered="); uart_putdec((u32)inf->recovered);
+        uart_puts(" valid="); uart_putdec((u32)inf->nparts);
+        uart_puts("\n");
+        return;
+    }
+
+    if (word[0] == 'm') {                       /* mount / mkfs */
+        struct gpt_part pt;
+        int prt = gpt_part((int)idx, &pt);
+        if (prt != 0 || gpt_part_sectors(&pt) == 0) {
+            uart_puts("[gpt] "); uart_puts(word);
+            uart_puts(": 无效分区号 "); uart_putdec(idx); uart_puts("\n");
+            return;
+        }
+        u64 sec = gpt_part_sectors(&pt);
+        u64 nb = (sec * GPT_SECTOR) / 4096u;
+        if (nb > 32768u) nb = 32768u;           /* fs 位图上限 */
+
+        if (word[1] == 'k') {                   /* mkfs <n> yes */
+            if (!p || fs_strcmp(p, "yes") != 0) {
+                uart_puts("[gpt] mkfs 会格式化分区 #"); uart_putdec(idx);
+                uart_puts("，确认请输入: gpt mkfs "); uart_putdec(idx); uart_puts(" yes\n");
+                return;
+            }
+            int fr = fs_format_disk(pt.first_lba, (u32)nb);
+            uart_puts("[gpt] mkfs #"); uart_putdec(idx);
+            uart_puts(" LBA="); uart_putdec((u32)pt.first_lba);
+            uart_puts(" blocks="); uart_putdec((u32)nb);
+            uart_puts(fr == 0 ? " OK\n" : " FAIL\n");
+            return;
+        }
+        int mr = gpt_mount((int)idx);
+        uart_puts("[gpt] mount #"); uart_putdec(idx);
+        uart_puts(" LBA="); uart_putdec((u32)pt.first_lba);
+        uart_puts(" -> ");
+        if (mr == 0) {
+            uart_puts("OK  blocks="); uart_putdec((u32)nb); uart_puts("\n");
+        } else {
+            uart_puts("FAIL rc="); uart_putdec((u32)(-mr));
+            uart_puts("（分区未格式化或尺寸不匹配）\n");
+        }
+        return;
+    }
+
+    /* show（默认） */
+    uart_puts("[gpt] disk="); uart_puts(blk_name());
+    uart_puts(" cap="); uart_putdec((u32)inf->disk_cap); uart_puts(" sectors");
+    uart_puts("  pmbr="); uart_putdec((u32)inf->protective_mbr);
+    uart_puts("  recovered="); uart_putdec((u32)inf->recovered);
+    uart_puts("  valid="); uart_putdec((u32)inf->nparts);
+    uart_puts("\n");
+    for (u32 i = 0; i < inf->num_entries; i++) {
+        struct gpt_part pt;
+        if (gpt_part((int)i, &pt) != 0) break;
+        if (pt.first_lba == 0 && pt.last_lba == 0) continue;   /* 跳过未使用槽位 */
+        uart_puts("  #"); uart_putdec(i);
+        uart_puts(" "); uart_puts(gpt_type_label(&pt));
+        uart_puts("  LBA "); uart_putdec((u32)pt.first_lba);
+        uart_puts("..");    uart_putdec((u32)pt.last_lba);
+        uart_puts(" (");    uart_putdec((u32)(gpt_part_sectors(&pt) / 2048u));
+        uart_puts(" MB) attr="); uart_puthex(pt.attr);
+        uart_puts(" ["); uart_puts(pt.name); uart_puts("]\n");
+    }
+}
+
+/* 71.0-smp B2：从核 EL0 用户态执行验证。
+ * 用法：smpel0 [路径]（默认 /home/u71mp.elf）
+ * 装载 ELF 到共享用户 L3（与主核 run 相同的校验/装载规则），分派所有在线从核
+ * 通过 eret 进入 EL0 执行该用户程序，各核按 MPIDR 使用独立数据槽与栈。
+ * 主核不进 EL0，shell 逐字零扰动；不写进 help / 行为基线命令集。 */
+static u32 mpworker_ref(u64 cpu)
+{
+    u32 h = 2166136261u;
+    for (int r = 0; r < 16; r++)
+        for (int i = 0; i < 24; i++) {
+            h ^= (u32)(cpu * 1000u + (u64)i + (u64)r);
+            h *= 16777619u;
+        }
+    return h;
+}
+
+static void cmd_smpel0(char *args)
+{
+    char rp[128];
+    const char *path = (args && *args) ? args : "/home/u71mp.elf";
+    if (path_resolve(path, rp, sizeof rp) < 0) { uart_puts("路径太长\n"); return; }
+    int ino = fs_lookup(rp);
+    if (ino < 0) { uart_puts("没有这个文件: "); uart_puts(rp); uart_puts("\n"); return; }
+    int n = fs_readfile(ino, elf_buf, sizeof(elf_buf));
+    if (n < 64) { uart_puts("读文件失败或太小\n"); return; }
+    struct elf64_ehdr *eh = (struct elf64_ehdr *)elf_buf;
+    if (elf_validate(elf_buf, n, 1) < 0) return;
+
+    /* 与 run_userprog 一致：复位进程表并切回全局 l3_user，再装载 ELF 段，
+       保证从核通过共享 TTBR0 看到同一份用户代码与权限。 */
+    proc_reset_all();
+    fill_pt(USER_BASE, USER_END, PROT_USERRW);
+    for (int i = 0; i < eh->phnum; i++) {
+        struct elf64_phdr *ph = (struct elf64_phdr *)(elf_buf + eh->phoff + (u64)i * eh->phentsize);
+        if (ph->type != PT_LOAD) continue;
+        if (ph->vaddr < USER_BASE || ph->vaddr + ph->memsz > USER_END - EL0_STACK_RESERVE ||
+            ph->vaddr + ph->memsz < ph->vaddr || ph->filesz > ph->memsz ||
+            ph->offset > (u64)n || ph->filesz > (u64)n - ph->offset) {
+            uart_puts("段地址越界，拒跑\n"); return;
+        }
+        u8 *dst = (u8 *)ph->vaddr;
+        fs_memcpy(dst, elf_buf + ph->offset, (u32)ph->filesz);
+        for (u64 k = ph->filesz; k < ph->memsz; k++) dst[k] = 0;
+        fill_pt(ph->vaddr, ph->vaddr + ph->memsz,
+                (ph->flags & PF_X) ? PROT_USEREX : PROT_USERRW);
+        icache_flush(ph->vaddr, ph->vaddr + ph->memsz);
+    }
+    /* 广播 TLB 失效（IS=inner shareable）：从核通过共享 TTBR0 取指，
+       只清主核 TLB 会让从核读到旧的用户页表项（GICv3 拓扑下实测 EL0 取指中止）。 */
+    __asm__ volatile("tlbi vmalle1is; dsb ish; isb");
+
+    int online = smp_online_count();
+    int done = smp_el0_run((u64)eh->entry, online, 5000);
+    uart_puts("[R71] entry="); uart_puthex((u64)eh->entry);
+    uart_puts(" online="); uart_putdec((u32)online);
+    uart_puts(" done="); uart_putdec((u32)done);
+    uart_puts("\n");
+    int ok = 1;
+    for (int i = 1; i < online; i++) {
+        u32 got = (u32)smp_el0_result(i), exp = mpworker_ref((u64)i);
+        int good = (got == exp && G_el0.svc[i] > 0 && G_el0.fault[i] == 0);
+        if (!good) ok = 0;
+        uart_puts("[R71] cpu"); uart_putdec((u32)i);
+        uart_puts("="); uart_puthex(got);
+        uart_puts(" exp="); uart_puthex(exp);
+        uart_puts(" svc="); uart_putdec((u32)G_el0.svc[i]);
+        uart_puts(" fault="); uart_puthex(G_el0.fault[i]);
+        uart_puts(" ok="); uart_putdec((u32)good);
+        uart_puts("\n");
+    }
+    uart_puts("[R71] "); uart_puts(ok ? "ALL PASS" : "FAIL"); uart_puts("\n");
 }
 
 /* smpwork —— 把真实工作分派到多核，量化收益并自校结果。
@@ -3835,9 +4984,12 @@ static void cmd_tcp(char *args)
     {   /* 复用 net.c 的解析：这里简单自己算 */
         int part = 0, val = 0, dig = 0; u32 v[4] = {0,0,0,0};
         for (const char *p = ips;; p++) {
-            if (*p >= '0' && *p <= '9') { val = val * 10 + (*p - '0'); dig++; }
+            if (*p >= '0' && *p <= '9') {
+                if (dig >= 3) { uart_puts("IP 格式不对\n"); return; }
+                val = val * 10 + (*p - '0'); dig++;
+            }
             else if (*p == '.' || *p == 0) {
-                if (!dig || part >= 4) { uart_puts("IP 格式不对\n"); return; }
+                if (!dig || part >= 4 || val > 255) { uart_puts("IP 格式不对\n"); return; }
                 v[part++] = (u32)val; val = 0; dig = 0;
                 if (!*p) break;
             } else { uart_puts("IP 格式不对\n"); return; }
@@ -3845,8 +4997,11 @@ static void cmd_tcp(char *args)
         if (part != 4) { uart_puts("IP 格式不对\n"); return; }
         ip = (v[0] << 24) | (v[1] << 16) | (v[2] << 8) | v[3];
     }
-    int port = 0;
-    for (const char *p = ps; *p; p++) { if (*p < '0' || *p > '9') { uart_puts("端口不对\n"); return; } port = port * 10 + (*p - '0'); }
+    int port = 0, pdig = 0;
+    for (const char *p = ps; *p; p++) {
+        if (*p < '0' || *p > '9' || pdig >= 5) { uart_puts("端口不对\n"); return; }
+        port = port * 10 + (*p - '0'); pdig++;
+    }
     if (port <= 0 || port > 65535) { uart_puts("端口不对\n"); return; }
 
     uart_puts("[tcp] 连接 "); uart_puts(ips); uart_puts(":"); uart_putdec((u32)port); uart_puts(" …\n");
@@ -3907,7 +5062,11 @@ static int loong_parse_ip(const char *s, u32 *out)
     int part = 0, val = 0, dig = 0; u32 v[4] = {0,0,0,0};
     if (!s) return -1;
     for (const char *p = s;; p++) {
-        if (*p >= '0' && *p <= '9') { val = val * 10 + (*p - '0'); dig++; }
+        if (*p >= '0' && *p <= '9') {
+            if (dig >= 3) return -1;             /* 整型溢出 / 非规范前导零超长 */
+            val = val * 10 + (*p - '0');
+            dig++;
+        }
         else if (*p == '.' || *p == 0) {
             if (!dig || part >= 4 || val > 255) return -1;
             v[part++] = (u32)val; val = 0; dig = 0;
@@ -3942,12 +5101,21 @@ static int loong_http_get(const char *path, char **out, int *out_len)
         char req[256];
         int n = 0;
         const char pre[] = "GET ";
-        for (const char *p = pre; *p; p++) req[n++] = *p;
-        for (const char *p = path; *p; p++) req[n++] = *p;
+        for (const char *p = pre; *p; p++) {
+            if (n >= (int)sizeof(req) - 1) { tcp_close(); return -1; }
+            req[n++] = *p;
+        }
+        for (const char *p = path; *p; p++) {
+            if (n >= (int)sizeof(req) - 1) { tcp_close(); return -1; }
+            req[n++] = *p;
+        }
         /* HTTP/1.0 不强制 Host 头；极简请求把 TCP 段压到 64B 内——
            QEMU SLIRP 对更长的首段偶发丢 ACK（实测 77B 必失败 / 60B 正常）。 */
         const char mid[] = " HTTP/1.0\r\n\r\n";
-        for (const char *p = mid; *p; p++) req[n++] = *p;
+        for (const char *p = mid; *p; p++) {
+            if (n >= (int)sizeof(req) - 1) { tcp_close(); return -1; }
+            req[n++] = *p;
+        }
         req[n] = 0;
         /* 教学 TCP 栈在 send 等 ACK 时若收到服务端 FIN（HTTP/1.0 + close 常见），
            状态转 CLOSE_WAIT 使 tcp_send 返回 -1，但请求已发出——忽略返回值继续收。 */
@@ -3997,6 +5165,27 @@ static int loong_http_get(const char *path, char **out, int *out_len)
     }
     uart_puts("[loong] 源无响应（已重试 3 次）\n");
     return -1;
+}
+
+/* 安装包内 Path 防御：仅接受规范绝对路径（无空组件/./..、无控制字符/反斜杠） */
+static int loong_path_ok(const char *path)
+{
+    if (!path || path[0] != '/' || !path[1]) return 0;
+    if (path[1] == '/') return 0;
+    for (const char *p = path; *p; ) {
+        if (*p == '/') {
+            p++;
+            if (*p == '/' || *p == 0) return 0;
+            if (p[0] == '.' && (p[1] == '/' || p[1] == 0)) return 0;
+            if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == 0)) return 0;
+        } else {
+            unsigned char c = (unsigned char)*p;
+            if (c < 0x20 || c == '\\' || c == ':' || c == '*' || c == '?' ||
+                c == '"' || c == '<' || c == '>' || c == '|') return 0;
+            p++;
+        }
+    }
+    return 1;
 }
 
 /* 确保绝对路径的各级父目录存在（如 /home/xxx → /home） */
@@ -4068,9 +5257,15 @@ static void cmd_loong(char *args)
         }
         u32 v;
         if (loong_parse_ip(ip, &v) != 0) { uart_puts("IP 非法\n"); return; }
-        int port = 0;
-        if (pt) { for (const char *p = pt; *p; p++) { if (*p<'0'||*p>'9') { port=0; break; } port = port*10 + (*p-'0'); } }
-        if (port <= 0 || port > 65535) port = 8080;
+        int port = 0, pdig = 0, pbad = 0;
+        if (pt) {
+            for (const char *p = pt; *p; p++) {
+                if (*p < '0' || *p > '9' || pdig >= 5) { pbad = 1; break; }
+                port = port * 10 + (*p - '0');
+                pdig++;
+            }
+        }
+        if (pbad || port <= 0 || port > 65535) port = 8080;
         int k = 0; for (const char *p = ip; *p && k < 63; p++) g_loong_host[k++] = *p;
         g_loong_host[k] = 0; g_loong_port = (u16)port;
         uart_puts("[loong] 源已设为 "); uart_puts(g_loong_host); uart_puts(":");
@@ -4174,6 +5369,11 @@ static void cmd_loong(char *args)
             g_loong_state = loong_state_next(g_loong_state, LEV_VERIFY_FAIL, &g_loong_stats);
             uart_puts("[loong] 包格式错误\n"); return;
         }
+        if (!loong_path_ok(path)) {
+            kfree(body);
+            g_loong_state = loong_state_next(g_loong_state, LEV_VERIFY_FAIL, &g_loong_stats);
+            uart_puts("[loong] 包内路径非法，拒绝安装\n"); return;
+        }
         /* base64 解码 payload 到临时堆缓冲 */
         int paylen = blen - (int)poff;
         u8 *dec = (u8 *)kmalloc((u32)(paylen + 16));
@@ -4195,9 +5395,11 @@ static void cmd_loong(char *args)
 
         /* 落盘 */
         loong_ensure_parent(path);
+        int created = 0;
         int ino = fs_lookup(path);
-        if (ino < 0) ino = fs_createfile(path);
+        if (ino < 0) { ino = fs_createfile(path); if (ino >= 0) created = 1; }
         if (ino < 0 || fs_setfile(ino, dec, (u32)dlen) != 0) {
+            if (created) (void)fs_unlink(path);   /* 不留空文件/半成品 */
             kfree(dec);
             g_loong_state = loong_state_next(g_loong_state, LEV_INSTALL_FAIL, &g_loong_stats);
             uart_puts("[loong] 落盘失败\n"); return;
@@ -4413,7 +5615,7 @@ static void cmd_irqstress(char *args)
  * 环境变量式的静态数据（版本号 / 开机墙钟）用文件内 static 变量，避免
  * 往 loongos.h 塞一堆新 extern。
  */
-#define LOS_VERSION  "LoongOS 59.0-A-devapi (aarch64 / armvirt)"
+#define LOS_VERSION  "LoongOS 70.0-desk2 (aarch64 / armvirt)"
 
 static u64 g_boot_wall = 0;        /* 内核启动瞬间的墙钟 Unix 秒（rtc_init 后记录） */
 
@@ -4659,12 +5861,16 @@ static const struct cmdent CMDS[] = {
     { "disks", cmd_disks }, { "disktest", cmd_disktest }, { "install", cmd_install }, { "scsi", cmd_scsi }, { "rng", cmd_rng },
     { "net", cmd_net }, { "ifconfig", cmd_ifconfig }, { "ping", cmd_ping }, { "tcp", cmd_tcp }, { "cpu", cmd_cpu },
     { "touch", cmd_touch }, { "mv", cmd_mv }, { "stat", cmd_stat },
+    { "history", cmd_history }, { "clear", cmd_clear }, { "echo", cmd_echo },
     { "wc", cmd_wc }, { "grep", cmd_grep }, { "head", cmd_head },
     { "desktop", cmd_desktop }, { "macdesktop", cmd_macdesktop }, { "mousecal", cmd_mousecal },
     { "b64out", cmd_b64out }, { "b64in", cmd_b64in },   /* 批次2：文件进出通道 */
     { "loong", cmd_loong },    /* LOONG 包管理器：update/list/install（刻意不写进 help / golden） */
     { "res", cmd_res },        /* R 轮资源账诊断（刻意不写进 help，保行为基线逐字一致） */
     { "smpwork", cmd_smpwork },/* 阶段9 多核工作分派演示（刻意不写进 help / 行为基线） */
+    { "smpsched", cmd_smpsched }, /* 71.0-smp 每核运行队列观测/均衡（刻意不写进 help / 行为基线） */
+    { "smpel0", cmd_smpel0 },     /* 71.0-smp B2 从核 EL0 用户态执行（刻意不写进 help / 行为基线） */
+    { "gpt", cmd_gpt },        /* 71.0-gpt 通用分区表驱动（刻意不写进 help / 行为基线） */
     { "irqstress", cmd_irqstress }, /* 第五十三轮 高频中断压测（刻意不写进 help / 行为基线） */
     /* 第五十四轮：地基能力命令集（刻意不写进 help / 行为基线） */
     { "date", cmd_date }, { "mmstat", cmd_mmstat }, { "mmtest", cmd_mmtest },
@@ -4881,15 +6087,60 @@ void shell_dispatch_line(char *s)
     if (redir_of) uart_puts("（管道输出超 2048 字节，已截断）\n");
 }
 
+/* 62.0-ux：整行替换（历史 / Tab 补全后重画），清掉旧行再回显新行 */
+static void shell_line_replace(const char *s)
+{
+    int old = linelen;
+    uart_putc('\r');
+    uart_puts("> ");
+    for (int i = 0; i < old + 2; i++) uart_puts(" ");
+    uart_putc('\r');
+    uart_puts("> ");
+    int n = 0;
+    while (s[n] && n < (int)sizeof(line) - 1) { line[n] = s[n]; n++; }
+    line[n] = 0;
+    linelen = n;
+    uart_puts(line);
+}
+
 static void on_char(char c)
 {
     unsigned char uc = (unsigned char)c;
+    static int esc_state = 0;      /* 0=普通 1=收到 ESC 2=收到 ESC [ */
+    static int hist_i = -1;        /* -1=新行；>=0=正在浏览历史 */
+
+    /* 方向键序列：ESC [ A/B/C/D（QEMU 串口与 USB HID 都转成这一串） */
+    if (esc_state == 2) {
+        esc_state = 0;
+        if (c == 'A' || c == 'B') {
+            char tmp[SHIST_LEN];
+            int changed = (c == 'A')
+                ? shell_hist_prev(line, tmp, sizeof tmp, &hist_i)
+                : shell_hist_next(line, tmp, sizeof tmp, &hist_i);
+            if (changed) shell_line_replace(tmp);
+        }
+        return;                    /* C/D（左右游标）暂不处理，别把控制字节回显 */
+    }
+    if (esc_state == 1) {
+        esc_state = 0;
+        if (c == '[') { esc_state = 2; return; }
+    }
+    if (c == 27) { esc_state = 1; return; }
+
     if (c == '\r' || c == '\n') {
         uart_puts("\n");
         line[linelen] = 0;
+        shell_hist_push(line);
+        hist_i = -1;
         linelen = 0;
         shell_dispatch_line(line);
         uart_puts("> ");
+        return;
+    }
+    if (c == '\t') {
+        char out[SHIST_LEN];
+        int n = shell_complete(line, out, sizeof out);
+        if (n == 1) shell_line_replace(out);
         return;
     }
     if (c == '\b' || c == 127) {
@@ -4901,7 +6152,9 @@ static void on_char(char c)
             while (n < 4 && n < linelen &&
                    ((unsigned char)line[linelen - n] & 0xC0) == 0x80) n++;
             linelen -= n;
-            for (int i = 0; i < n; i++) uart_puts("\b \b");
+            /* 终端/帧缓冲按显示列回退：3/4 字节 UTF-8（CJK/emoji）占双宽，需要擦两列 */
+            int cols = (n >= 3) ? 2 : 1;
+            for (int i = 0; i < cols; i++) uart_puts("\b \b");
         }
         return;
     }
@@ -4931,7 +6184,7 @@ static void ls_cb(const struct dirent *de, int ino, void *arg)
     uart_puts("\n");
 }
 /* ---------------- 阶段5③：cwd + 相对路径（全在 shell 侧，fs.c 零改动） ---------------- */
-static char cwd[128] = "/";          /* 当前目录（规范绝对路径）；开机在根 */
+/* 62.0-ux：cwd 定义已提前；这里保持原有段落说明不变。 */
 
 /* 把输入路径解析成规范绝对路径：绝对路径直接用，相对路径接在 cwd 后；
    逐段处理 "."（本层）".."（上跳，到根为止）"//"（忽略）；太长返回 -1 */
@@ -5503,6 +6756,26 @@ static void cmd_b64in(char *a)
     uart_puts("已写入 "); uart_putdec(total); uart_puts(" 字节 -> "); uart_puts(rp); uart_puts("\n");
 }
 
+/* 62.0-ux：效率命令（刻意不进 help / golden，保持 29 条基线逐字不变） */
+static void cmd_history(char *a)
+{
+    (void)a;
+    shell_hist_dump();
+}
+
+static void cmd_clear(char *a)
+{
+    (void)a;
+    extern void gfxterm_clear(void);
+    gfxterm_clear();
+}
+
+static void cmd_echo(char *a)
+{
+    if (a && *a) { uart_puts(a); uart_puts("\n"); }
+    else uart_puts("\n");
+}
+
 static void cmd_help(char *a)
 {
     (void)a;
@@ -5570,6 +6843,60 @@ static void shell_loop(void)
     }
 }
 
+/* 启动期异常恢复：把还没做的初始化补齐，然后进桌面。
+   只在 el1_landing 且 g_boot_complete=0 时调用一次；再异常由 g_boot_recovering 拦住，
+   避免在同一个坑里递归。 */
+static void boot_recover_from_landing(void)
+{
+    if (g_boot_stage < 2) {
+        tasks[0].stack_top = (u64)_stack_top;
+        tasks[1].stack_top = (u64)&t1_stack[sizeof(t1_stack)];
+        task_create(1, task1_main, "worker");
+        g_boot_stage = 2;
+        uart_puts("[boot] 补 tasks\n");
+    }
+    if (g_boot_stage < 3) {
+        u64 freq;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        if (freq) timer_init(10);
+        g_boot_stage = 3;
+        uart_puts("[boot] 补 timer\n");
+    }
+    if (g_boot_stage < 4) {
+        virtio_input_init();
+        if (!virtio_input_present()) usb_kbd_init();
+        g_boot_stage = 4;
+        uart_puts("[boot] 补 usb\n");
+    }
+    if (g_boot_stage < 5) {
+        g_boot_stage = 5;   /* 网络是可选项：桌面先起来，net 可在终端里手动再配 */
+        uart_puts("[boot] 跳过 net，直接进桌面\n");
+    }
+    if (g_boot_stage < 6) {
+        (void)fwc_payload_setup();
+        uart_puts("[fb  ] base="); uart_puthex((u64)fb_mem);
+        uart_puts(" w="); uart_putdec((u32)fb_w);
+        uart_puts(" h="); uart_putdec((u32)fb_h);
+        uart_puts(" stride="); uart_putdec((u32)fb_stride); uart_puts("\n");
+        if (fb_mem && fb_w > 0 && fb_h > 0)
+            gfx_init((void *)fb_mem, (int)fb_w, (int)fb_h, (int)fb_stride);
+        g_boot_stage = 6;
+    }
+    if (gfx_ready()) {
+        g_boot_complete = 1;
+        g_boot_stage = 7;
+        uart_puts("[boot] 从异常点补进桌面\n");
+        if (fwc_boot_classic()) {
+            extern void desktop_run(void);
+            desktop_run();
+        } else {
+            run_mac_desktop();
+        }
+    } else {
+        uart_puts("[boot] 帧缓冲不可用，无法进桌面（检查 bootinfo w/h/bpp）\n");
+    }
+}
+
 /* eret 回内核的着陆点：EL0 的 SVC 把我们送到这，重新接管 shell */
 static void __attribute__((noinline)) el1_landing(void)
 {
@@ -5581,14 +6908,42 @@ static void __attribute__((noinline)) el1_landing(void)
     /* 第五十七轮：exit/fault/看门狗任一路径撤回内核时，回收该轮 fork 出的所有
        子进程页并把用户 L3 切回全局表——保证跨 run 零泄漏（mmstat 可量化）。 */
     proc_reset_all();
-    uart_puts("[el1] 已从 EL0 撤回内核，shell 继续\n> ");
+    uart_puts("[el1] 已从 EL0 撤回内核，stage="); uart_putdec((u32)g_boot_stage);
+    uart_puts(" kind="); uart_putdec((u32)g_diag_kind);
+    if (g_diag_kind) {
+        uart_puts(" ESR="); uart_puthex(g_diag_esr);
+        uart_puts(" FAR="); uart_puthex(g_diag_far);
+        uart_puts(" ELR="); uart_puthex(g_diag_elr);
+    }
+    uart_puts("\n");
+    /* 启动没走完就发生异常：先补完初始化，别再直接掉串口。手机端
+       （ARM 虚拟机 App）在 [user] 之后出异常时 gfx_ready() 还是假，
+       原来那条分支进不去桌面，只剩一个 ">"。 */
+    if (!g_boot_complete) {
+        if (g_boot_recovering) {
+            if (g_boot_stage < 7) g_boot_stage++;
+            uart_puts("[boot] 恢复中再次异常，跳过失败阶段 stage=");
+            uart_putdec((u32)g_boot_stage); uart_puts("\n");
+        } else {
+            g_boot_recovering = 1;
+            uart_puts("[boot] 桌面未完成，从着陆点继续初始化\n");
+        }
+        boot_recover_from_landing();
+        if (gfx_ready()) g_boot_recovering = 0;
+    }
     /* 桌面 P2：图形终端里跑 run / el0 / crash 这类「不按原路返回」的命令后，
        不能掉回纯串口 shell —— 否则桌面凭空消失。桌面仍接管屏幕时重新进入，
        desktop_run() 内部状态（G_inited）保留，退出后自然回到下面的 shell_loop。 */
     if (gfx_screen_owned()) {
         extern void desktop_run(void);
+        g_boot_complete = 1;
         desktop_run();
+    } else if (gfx_ready()) {
+        extern void macdesktop_run(void);
+        g_boot_complete = 1;
+        macdesktop_run();
     }
+    uart_puts("> ");
     shell_loop();
 }
 
@@ -5625,7 +6980,7 @@ void kernel_main(unsigned long bootinfo)
     mmu_init();
     uart_puts("[mmu ] MMU 已开启：内核 text 只读、data 可写、设备 Device 映射\n");
 
-    /* ---- 第五十四轮地基初始化：全部静默，golden_behavior.txt 启动日志逐字不变 ----
+/* ---- 第五十四轮地基初始化：全部静默，golden_behavior.txt 启动日志逐字不变 ----
      * 顺序有讲究：必须排在 mmu_init 之后（堆窗口/PL031 都要走页表映射），
      * 且排在 fs_init 之前（这样格式化演示文件时 inode.wall 就能盖真实墙钟）。
      * ① RTC：读 PL031，判定读数可信度；② mm：从候选 RAM 窗口里挑一个不和
@@ -5651,6 +7006,14 @@ void kernel_main(unsigned long bootinfo)
             /* ESP 镜像缓冲（安装器要用，绝不能被堆踩） */
             if (g_bi && g_bi->img_addr && g_bi->img_size) {
                 u64 fs_ = g_bi->img_addr, fe = g_bi->img_addr + g_bi->img_size;
+                if (s < fe && fs_ < e) clash = 1;
+            }
+            /* 安装盘载荷专用窗口：fw_cfg 路径要等到后面 fwc_payload_setup() 才填
+               g_bi->img_addr，此刻还是 0，上面那条避让形同虚设。必须按固定地址
+               预避让 —— 否则 CAND2(0x46000000) 会与载荷(0x47000000 起 16MB)
+               重叠 8MB，堆被载荷直接覆盖，之后 kmalloc 拿到的全是脏数据。 */
+            {
+                u64 fs_ = INST_PAYLOAD_PHYS, fe = fs_ + 16UL * 1024 * 1024;
                 if (s < fe && fs_ < e) clash = 1;
             }
             if (!clash) { win = s; break; }
@@ -5684,7 +7047,10 @@ void kernel_main(unsigned long bootinfo)
             }
             uart_puts("）");
             int ok = 0;
-            for (int i = 1; i < 4; i++) if (mask & (1ul << i)) ok += smp_wait_online((unsigned long)i, 200000);
+            /* 200000 次 yield 在 TCG 下只有几十毫秒，第 3 个从核常常还没跑到
+               置位那一步就超时 → 日志误报「拉起 3 个，在线 2 个」。加到 200 万次
+               （TCG 约 1 秒）留足余量；真起不来的核最多多等这一秒。 */
+            for (int i = 1; i < 4; i++) if (mask & (1ul << i)) ok += smp_wait_online((unsigned long)i, 2000000);
             uart_puts("，在线 "); uart_putdec((u32)ok); uart_puts(" 个");
         } else if (smp_no_conduit) {
             uart_puts("（本机无 PSCI conduit，跳过从核）");
@@ -5770,9 +7136,55 @@ void kernel_main(unsigned long bootinfo)
                 break;
             }
         }
+        /* 71.0-gpt：GPT 分区盘的数据分区自动挂载。
+         * 仅在 MBR 未给出 0x99 分区时生效；无 GPT 签名的盘全程静默，
+         * 既有 MBR 盘与无盘启动日志逐字不变。类型优先 LoongOS，兼容 Linux 8300。 */
+        if (!fs_ready && gpt_probe() == GPT_OK) {
+            int gi = gpt_find_type(GPT_TYPE_LOONGOS);
+            if (gi < 0) gi = gpt_find_type(GPT_TYPE_LINUX);
+            if (gi >= 0) {
+                struct gpt_part gp;
+                if (gpt_part(gi, &gp) == 0) {
+                    u32 lba = (u32)gp.first_lba;
+                    u32 nblk = (u32)((gpt_part_sectors(&gp) * GPT_SECTOR) / 4096u);
+                    if (nblk > 32768u) nblk = 32768u;
+                    if (nblk > 0) {
+                        int r = fs_mount_disk(lba, nblk);
+                        if (r == 0) {
+                            uart_puts("[fs  ] 已挂载 GPT 数据分区（持久存储） 起始LBA=");
+                            uart_putdec(lba); uart_puts(" 块数="); uart_putdec(fs_blocks());
+                            uart_puts("\n[fs  ] MOUNTED-DISK lba=");
+                            uart_putdec(lba); uart_puts(" blocks="); uart_putdec(fs_blocks());
+                            uart_puts("\n");
+                            fs_ready = 1;
+                        } else {
+                            static u8 zsec[512];
+                            int blank = (vb_read(lba, zsec, 1) == 0);
+                            for (int k = 0; k < 512 && blank; k++) if (zsec[k]) blank = 0;
+                            if (blank) {
+                                uart_puts("[fs  ] GPT 数据分区是空白（首次使用），自动格式化 ...\n");
+                                int f = fs_format_disk(lba, nblk);
+                                if (f == 0) f = fs_mount_disk(lba, nblk);
+                                if (f == 0) {
+                                    uart_puts("[fs  ] MOUNTED-DISK lba=");
+                                    uart_putdec(lba); uart_puts(" blocks=");
+                                    uart_putdec(fs_blocks()); uart_puts(" (formatted)\n");
+                                    fs_ready = 1;
+                                }
+                            }
+                            if (!fs_ready) {
+                                uart_puts("[fs  ] GPT 数据分区无法挂载(r=");
+                                uart_putdec((u32)(-r)); uart_puts(")，改用内存盘\n");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     if (!fs_ready) {
         fs_init();
+        fs_install_assets();
         uart_puts("[fs  ] 内存盘 1MB 格式化完成，/ /etc /bin /home + 演示文件已建\n");
     }
     /* fs 自检：root inode 与关键路径（宿主机同款断言，隔离内核 vs fs 逻辑） */
@@ -5800,21 +7212,27 @@ void kernel_main(unsigned long bootinfo)
     /* 阶段5②：把内嵌的用户程序 ELF 写进内存盘 /bin（开机即有，run 直接跑） */
     seed_userprogs();
     uart_puts("[user] /bin/hello /bin/bad /bin/hang /bin/cat /bin/args 已装进内存盘（内嵌 ELF，run <路径> 可跑）\n");
+    g_boot_stage = 1;
 
     /* 任务表：task0=本内核（shell 所在，帧在第一次抢占时自然生成）；task1=造帧进入 worker */
     tasks[0].stack_top = (u64)_stack_top;
     tasks[0].name = "kernel/shell";
     tasks[1].stack_top = (u64)&t1_stack[sizeof(t1_stack)];   /* ⚠️ 不赋值 task_create 会拿 0-800 当帧地址 */
     task_create(1, task1_main, "worker");
+    g_boot_stage = 2;
+
+    /* 阶段6①：先探测 virtio-mmio 输入（NAS/KVM 的 GICv3 + PCI MMIO 会触发 NISV，
+       把 USB 初始化整段跳过；virtio-mmio 是 SysBus，走另一条路径）。 */
+    virtio_input_init();
+    if (!virtio_input_present()) usb_kbd_init();   /* 没有 virtio 输入才碰 xHCI */
 
     u64 freq;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
     timer_init(10);                        /* 10Hz = 100ms 一拍 */
     uart_puts("[time] Generic Timer freq="); uart_puthex(freq);
     uart_puts("Hz，10Hz 抢占式轮转\n");
-
-    /* 阶段6①：USB 键盘（xHCI + HID boot）。找不到设备/没插控制器都只打印一行，不影响串口 shell */
-    usb_kbd_init();
+    g_boot_stage = 3;
+    g_boot_stage = 4;
 
     uart_puts("[shell] help=命令清单；试试 ls /  cat /home/readme.txt  whoami  su demo\n> ");
 #ifdef BENCH_AT_BOOT
@@ -5827,6 +7245,7 @@ void kernel_main(unsigned long bootinfo)
        在进桌面之前跑：桌面起来后 net_poll 已在桌面主循环里持续收包，DHCP 应答/ARP
        都能被及时处理；这里先把「选卡 + 配 IP」做完，桌面一启动就是已联网状态。
        只有链路 up 的卡才尝试 DHCP，避免无 DHCP 服务器时白等满超时。 */
+    g_boot_stage = 5;
     uart_puts("[net ] 开机自动联网：扫描多网卡…\n");
     net_init_driver();
     nic_list_print();
@@ -5841,8 +7260,35 @@ void kernel_main(unsigned long bootinfo)
        时进原自研桌面(P系列，供回归判据使用)。先把帧缓冲参数交给绘图层；
        串口 shell 仍是调试/回归通道 —— 桌面期间串口有输入就自动让位，
        键盘退出 Ctrl+Shift+F1。 */
-    if (fb_mem)
+    (void)fwc_payload_setup();   /* 安装盘：把 esp.img 载荷读进内存，桌面「安装系统」据此出现 */
+
+    /* ---- 显示后端：virtio-gpu 优先，ramfb 兜底 ----------------------------------
+       为什么优先 virtio-gpu：ramfb 只会「让 guest 往一段内存里画」，宿主完全不知道
+       guest 把光标画在哪；VNC 客户端于是自己再画一个本地光标 —— 屏幕上两个箭头，
+       客户端一缩放/留黑边就错开。virtio-gpu 的 cursor queue 正是成熟系统
+       （Linux/Windows on QEMU、VMware、VirtualBox、SPICE）共用的那条反馈通道：
+       guest 把光标位置+形状交给宿主，宿主据此让本地光标与 guest 重合。
+       没有 virtio-gpu 时静默回退 ramfb，行为与旧版完全一致。 */
+    if (vgpu_init(800, 600) == 0) {
+        fb_mem    = (volatile u32 *)(unsigned long)vgpu_fb();
+        fb_w      = (u32)vgpu_width();
+        fb_h      = (u32)vgpu_height();
+        fb_stride = (u32)vgpu_stride();
+        gfx_set_submit(vgpu_flush_rect);   /* 每次重绘后 TRANSFER + FLUSH 给宿主 */
+        uart_puts("[gpu ] virtio-gpu 800x600：显示 + 光标通报通道就绪\n");
+    }
+    /* 只在真有帧缓冲时打印：-nographic 回归环境没有 ramfb，打一行 w=0 h=0 的
+       空值是纯噪声，会让 golden_behavior 基线每轮多一条无意义差异。 */
+    if (fb_mem && fb_w > 0 && fb_h > 0) {
+        uart_puts("[fb  ] base="); uart_puthex((u64)fb_mem);
+        uart_puts(" w="); uart_putdec((u32)fb_w);
+        uart_puts(" h="); uart_putdec((u32)fb_h);
+        uart_puts(" stride="); uart_putdec((u32)fb_stride); uart_puts("\n");
         gfx_init((void *)fb_mem, (int)fb_w, (int)fb_h, (int)fb_stride);
+    }
+    g_boot_stage = 6;
+    g_boot_complete = 1;
+    g_boot_stage = 7;
     if (fwc_boot_classic()) {
         extern void desktop_run(void);
         desktop_run();

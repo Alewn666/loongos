@@ -37,11 +37,13 @@ static int  fs_io_err = 0;         /* 最近一次块 I/O 是否出错（诊断�
 struct fs_bcache { u32 blk; u8 valid; u8 pad[3]; u8 data[FS_BLOCK]; };
 static struct fs_bcache fs_bc[FS_BCACHE] __attribute__((aligned(64)));
 static u32 fs_bc_clock, fs_bc_hits, fs_bc_misses;
+static int bmp_ready, bmp_dirty;     /* 位图缓存状态：一次批量分配只在落盘/退出时写回 */
 
 static void fs_cache_reset(void)
 {
     for (int i = 0; i < FS_BCACHE; i++) fs_bc[i].valid = 0;
     fs_bc_clock = 0;
+    bmp_ready = 0; bmp_dirty = 0;
 }
 void fs_cache_stats(u32 *hits, u32 *misses)
 {
@@ -99,7 +101,7 @@ u64  fs_wall_now(void) { return fs_wallclk ? fs_wallclk() : 0UL; }
 
 /* ---------------- 当前操作者（阶段5 DAC） ---------------- */
 static int fs_uid = 0;      /* 0 = root；su 切换用户时 shell 调 fs_setuid 同步 */
-void fs_setuid(int uid) { fs_uid = uid; }
+void fs_setuid(int uid) { if (uid >= 0 && uid <= 65535) fs_uid = uid; }
 int  fs_getuid(void) { return fs_uid; }
 /* 能不能改/删这个 inode：root 通吃，否则必须是属主 */
 static int can_mutate(const struct inode *in) { return fs_uid == 0 || in->uid == fs_uid; }
@@ -173,15 +175,22 @@ void fs_memset(void *d, int v, u32 n)
 }
 static int name_ok(const char *s, u32 max)   /* 非空、不超长、无 '/' */
 {
-    u32 n = fs_strlen(s);
-    return n > 0 && n <= max;
+    if (!s) return 0;
+    for (u32 i = 0; i <= max; i++) {
+        if (s[i] == '/') return 0;
+        if (!s[i]) return i > 0;      /* 在 max 内正常结束，且非空 */
+    }
+    return 0;                          /* 超过 max 仍未结束 */
 }
 
 /* ---------------- 块位图 ---------------- */
 static u8 bitmap[FS_BLOCK];                   /* 缓存整块位图，改完写回 */
 
-static void bmp_load(void) { bread(FS_B_BITMAP, bitmap); }
-static void bmp_save(void) { bwrite(FS_B_BITMAP, bitmap); }
+static void bmp_load(void) {
+    if (!bmp_ready) { bread(FS_B_BITMAP, bitmap); bmp_ready = 1; }
+}
+static void bmp_save(void) { bwrite(FS_B_BITMAP, bitmap); bmp_dirty = 0; }
+static void bmp_flush(void) { if (bmp_dirty) bmp_save(); }
 static int  bmp_get(u32 b)  { return (bitmap[b / 8] >> (b % 8)) & 1; }
 static void bmp_set(u32 b)  { bitmap[b / 8] |= (u8)(1u << (b % 8)); }
 static void bmp_clr(u32 b)  { bitmap[b / 8] &= (u8)~(1u << (b % 8)); }
@@ -192,7 +201,7 @@ static int balloc_common(int need_zero)
     for (u32 b = FS_B_DATA; b < fs_nblocks; b++) {
         if (!bmp_get(b)) {
             bmp_set(b);
-            bmp_save();
+            bmp_dirty = 1;                    /* 延迟到操作结束/显式 flush 再整块写回 */
             /* 第四十七轮：文件数据块由调用方整块覆写（fs_setfile/dir_add 都先
                memset 满 4KB 再 bwrite），这里再写一遍零块纯属多一次 4KB 设备写。
                间接块必须清零（后续按 u32 表项逐项填），保留零块路径。 */
@@ -209,7 +218,7 @@ static void bfree(u32 b)
     if (b < FS_B_DATA || b >= fs_nblocks) return;
     bmp_load();
     bmp_clr(b);
-    bmp_save();
+    bmp_dirty = 1;
 }
 
 /* ---------------- inode 读写 ---------------- */
@@ -231,6 +240,7 @@ static void iput(int ino, const struct inode *in)
     bread(FS_B_ITABLE + (u32)ino / per, blk);
     fs_memcpy(blk + (u32)ino % per * sizeof(struct inode), in, sizeof(struct inode));
     bwrite(FS_B_ITABLE + (u32)ino / per, blk);
+    bmp_flush();                         /* 位图批量修改随 inode 提交一并落盘 */
 }
 static int ialloc(u16 type, u16 uid)
 {
@@ -262,7 +272,7 @@ static u32 bmap(struct inode *in, u32 fblk, int alloc)   /* 文件逻辑块号 �
         return in->direct[fblk];
     }
     fblk -= 10;
-    if (fblk >= 512) return 0;                /* 超大文件不伺候 */
+    if (fblk >= FS_BLOCK / sizeof(u32)) return 0;   /* 间接块满 1024 项（4MB+40KB） */
     /* 间接块表走 scratch：iblk 指针指向 scratch（u32 视图，8 字节对齐已保证） */
     if (in->indirect == 0) {
         if (!alloc) return 0;
@@ -307,6 +317,7 @@ static int fread_bytes(struct inode *in, u32 off, void *buf, u32 len)
 /* 在目录里找名字 → inode 号；*slot = 目录项下标（-1=没找到） */
 static int dirlookup(int dino, const char *name, int *slot)
 {
+    if (dino < 1 || dino >= (int)FS_NINODE) return -1;   /* 目录 inode 必须合法 */
     struct inode di;
     iget(dino, &di);
     if (di.type != FS_T_DIR) return -1;
@@ -315,6 +326,7 @@ static int dirlookup(int dino, const char *name, int *slot)
         if (fread_bytes(&di, i * sizeof(de), &de, sizeof(de)) != (int)sizeof(de))
             break;
         if (de.inum != 0 && fs_strcmp(de.name, name) == 0) {
+            if (de.inum >= FS_NINODE) return -1;           /* 目录项指向越界 inode */
             if (slot) *slot = (int)i;
             return de.inum;
         }
@@ -483,8 +495,10 @@ static void fs_format_now(void)
        → 新盘一开机就"半满"甚至"已满"（数据块位全 1、balloc 立刻盘满）。
        先把位图块清零再 bmp_load，保证每次格式化从干净位图开始。 */
     bwrite(FS_B_BITMAP, fs_zero);
+    bmp_ready = 0; bmp_dirty = 0;             /* 旧缓存作废，重新读干净位图 */
     bmp_load();
     for (u32 b = 0; b < FS_B_DATA; b++) bmp_set(b);   /* 元数据块先占住 */
+    bmp_dirty = 1;
     bmp_save();
 
     int root = ialloc(FS_T_DIR, 0);
@@ -527,6 +541,7 @@ int fs_lookup(const char *path)
         if (!*p) break;
         u32 n = 0;
         while (*p && *p != '/' && n < sizeof(comp) - 1) comp[n++] = *p++;
+        if (*p && *p != '/') return -1;          /* 分量超过 63B：拒绝，不能截断后继续 */
         comp[n] = 0;
         if (n == 0) break;
         if (fs_strcmp(comp, ".") == 0) continue;
@@ -669,6 +684,7 @@ int fs_setfile(int ino, const u8 *buf, u32 len)
                 for (u32 i = 0; i < FS_BLOCK / 4; i++) if (ib[i]) bfree(ib[i]);
                 bfree((u32)in.indirect);
             }
+            bmp_flush();
             return -1;
         }
         u8 *blk = fs_scratch;               /* bmap 用完 scratch 之后才填充内容 */
@@ -691,13 +707,14 @@ int fs_setfile(int ino, const u8 *buf, u32 len)
         for (u32 i = 0; i < FS_BLOCK / 4; i++) if (ib[i]) bfree(ib[i]);
         bfree(old_indirect);
     }
+    bmp_flush();
     return 0;
 }
 
 /* ---------------- 第四十八轮：流式追加写（大文件进出通道） ----------------
    与 fs_setfile 的区别：调用方不必把整个文件放进内存，按任意长度分批喂即可，
    每次从当前 in.size 接着写。b64in 用它把 base64 逐块落进临时文件，从而绕开
-   「4KB 静态解码缓冲」这个人为上限（FS 本身支持 10 直接 + 512 间接 ≈ 2MB）。
+   「4KB 静态解码缓冲」这个人为上限（FS 本身支持 10 直接 + 1024 间接 ≈ 4MB）。
 
    ⚠️ scratch 顺序与 fs_setfile 同源：bmap() 可能拿 fs_scratch 读写间接块表，
    iput() 也要用它，所以必须「先 bmap 拿盘块号 → 再填 scratch → 全部块写完才落 inode」。
@@ -705,13 +722,50 @@ int fs_setfile(int ino, const u8 *buf, u32 len)
 
    中途失败（盘满 / bmap 返回 0）可能已写入部分块但没落 inode；调用方负责丢弃
    目标——b64in 写的是临时文件，失败直接 unlink，不影响真正的目标文件。 */
+/* fs_append 失败回滚：bmap() 已经把新块写进间接块，但 inode 尚未 iput。
+   这里释放 [old_size, in->size) 新分配的数据块，并把共享间接块里新增的
+   表项清零；若间接块本身是新分配的，则整块释放。 */
+static void fs_append_rollback(struct inode *in, const struct inode *old)
+{
+    u32 first = old->size / FS_BLOCK;
+    if (old->size % FS_BLOCK) first++;
+    u32 last = (in->size + FS_BLOCK - 1) / FS_BLOCK;
+    if (last > 10 + FS_BLOCK / sizeof(u32)) last = 10 + FS_BLOCK / sizeof(u32); /* 10 直接 + 1024 间接上限 */
+
+    for (u32 f = first; f < last; f++) {
+        u32 b = bmap(in, f, 0);
+        if (b) bfree(b);
+    }
+
+    if (in->indirect != old->indirect) {
+        if (in->indirect) bfree((u32)in->indirect);
+        in->indirect = 0;
+    } else if (in->indirect) {
+        u8 *blk = fs_scratch;
+        bread(in->indirect, blk);
+        u32 *tab = (u32 *)blk;
+        for (u32 f = first; f < last; f++)
+            if (f >= 10) tab[f - 10] = 0;       /* 只抹新增表项 */
+        bwrite(in->indirect, blk);
+    }
+
+    for (u32 i = 0; i < 10; i++) {
+        if (in->direct[i] && in->direct[i] != old->direct[i]) {
+            bfree((u32)in->direct[i]);
+            in->direct[i] = 0;
+        }
+    }
+    in->size = old->size;
+}
+
 int fs_append(int ino, const u8 *buf, u32 len)
 {
-    if (ino < 1 || (!buf && len)) return -1;
+    if (ino < 1 || ino >= (int)FS_NINODE || (!buf && len)) return -1;
     struct inode in;
     iget(ino, &in);
     if (in.type != FS_T_FILE) return -1;
     if (!can_mutate(&in)) return FS_DENIED;    /* 与 fs_setfile 同一套权限 */
+    struct inode old = in;                     /* 失败回滚用的旧块映射 */
 
     u32 off = 0;
     while (off < len) {
@@ -721,7 +775,11 @@ int fs_append(int ino, const u8 *buf, u32 len)
         if (chunk > FS_BLOCK - inner) chunk = FS_BLOCK - inner;
 
         u32 b = bmap(&in, fblk, 1);           /* 可能改写 in.direct/indirect */
-        if (!b) return -1;                    /* 盘满或超过 522 块上限 */
+        if (!b) {                              /* 盘满或超过 1034 块上限：回滚 */
+            fs_append_rollback(&in, &old);
+            bmp_flush();
+            return -1;
+        }
 
         u8 *blk = fs_scratch;                 /* bmap 用完 scratch 之后才轮到填内容 */
         if (inner)      bread(b, blk);        /* 接在前半块后面：读回原内容 */
@@ -740,6 +798,7 @@ int fs_append(int ino, const u8 *buf, u32 len)
 int fs_unlink(const char *path)
 {
     char tmp[128];
+    if (!path) return -1;
     u32 len = fs_strlen(path);
     if (len == 0 || len >= sizeof(tmp)) return -1;
     fs_memcpy(tmp, path, len + 1);
@@ -749,6 +808,7 @@ int fs_unlink(const char *path)
     int slot;
     int ino = dirlookup(pino, name, &slot);
     if (ino < 0) return -1;
+    if (ino < 1 || ino >= (int)FS_NINODE) return -1;   /* 防止 dirlookup 边界外返回值 */
     struct inode in;
     iget(ino, &in);
     if (!can_mutate(&in)) return FS_DENIED;    /* 删 = 属主或 root（阶段5） */

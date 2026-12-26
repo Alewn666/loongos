@@ -27,15 +27,18 @@ void nic_pool_reset(void) { g_pool_off = 0; }
 u64 nic_pool_alloc(u32 size, u32 align)
 {
     if (align < 1) align = 1;
+    if ((align & (align - 1)) != 0) return 0;      /* 只接受 2 的幂对齐 */
+    if (size == 0 || size > NIC_POOL_SZ) return 0;
     u64 base = (u64)g_nic_pool + g_pool_off;
+    if (base + align - 1 < base) return 0;         /* 地址回绕 */
     u64 aligned = (base + align - 1) & ~((u64)align - 1);
-    u32 off = (u32)(aligned - (u64)g_nic_pool);
-    if (off + size > NIC_POOL_SZ) {
+    u64 off64 = aligned - (u64)g_nic_pool;
+    if (off64 > NIC_POOL_SZ || (u32)(NIC_POOL_SZ - (u32)off64) < size) {
         kputs("[nic ] DMA 池不足（请求 "); kputdec(size); kputs(" align "); kputdec(align);
         kputs("），活动网卡缓冲分配失败\n");
         return 0;
     }
-    g_pool_off = off + size;
+    g_pool_off = (u32)off64 + size;
     return aligned;
 }
 
@@ -136,7 +139,7 @@ static void attach_by_pci(int b, int d, int f, u32 id)
         if (r != 0) {
             kputs("[nic ] "); kputs(drv->name); kputs(" attach 失败 r=");
             kputdec((u32)(-r)); kputs("\n");
-            return;                                       /* 不计入，留给下一个驱动尝试 */
+            continue;                                     /* 不计入，留给下一个驱动尝试 */
         }
         /* attach 里通常含一次设备软件复位，QEMU 部分设备复位路径会清掉 PCI COMMAND
            的 Bus Master Enable。e1000 的 e1000x_rx_ready() 要求 BME 才肯收包（virtio/
@@ -149,8 +152,11 @@ static void attach_by_pci(int b, int d, int f, u32 id)
 }
 
 /* DFS 枚举一条总线，发现网络控制器（class 0x02）并下钻桥 */
+static u8 g_bus_visited[256];
 static void scan_bus(int bus)
 {
+    if (bus < 0 || bus > 255 || g_bus_visited[bus]) return;
+    g_bus_visited[bus] = 1;
     for (int d = 0; d < 32; d++) {
         u32 v = ecam_rd(bus, d, 0, NIC_VENDOR);
         if ((v & 0xffff) == 0xffff) continue;
@@ -175,6 +181,7 @@ void nic_scan(void)
     g_scanned = 1;
     G_nic_count = 0;
     pci_enum();                                          /* 确保资源分配过（UEFI 或自举） */
+    for (int i = 0; i < 256; i++) g_bus_visited[i] = 0;
     scan_bus(0);
 }
 

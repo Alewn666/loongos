@@ -17,7 +17,11 @@ typedef unsigned int u32;
 
 /* kernel.c 导出：与串口 shell 完全同一个分发入口 */
 
-#define GT_HIST   12288
+/* 60.0-U：12288 -> 8192。桌面新增交互状态（聚焦搜索输入、菜单段、时钟分频）
+   让 .bss 跨过页边界，上界余量从 4KB 掉到 0、构建被禁止。这里回收 4KB：
+   终端历史从约 340 行降到约 227 行（GT_HIST/4 的丢弃策略不变），
+   对 P 系列桌面滚动翻页足够，且不牵动文件系统/网络/ELF 加载等契约。 */
+#define GT_HIST   8192
 #define GT_LINE   200
 #define GT_ROWBUF 512
 #define GT_MAXROW 64
@@ -61,10 +65,11 @@ static void gt_puts(const char *s)
 {
     while (*s) gfxterm_putc(*s++);
 }
-static int gt_eq(const char *a, const char *b)
+/* 首个词是否等于 w（后面可以是空白或行尾） */
+static int gt_word_is(const char *s, const char *w)
 {
-    while (*a && *b) { if (*a != *b) return 0; a++; b++; }
-    return *a == *b;
+    while (*w && *s == *w) { s++; w++; }
+    return *w == 0 && (*s == 0 || *s == ' ' || *s == '\t');
 }
 static int gt_nrow(void)
 {
@@ -112,6 +117,13 @@ void gfxterm_init(void)
     gt_puts("提示：开始菜单列出全部 App；Ctrl + Shift + F1 退出桌面\n");
     gt_puts("退出桌面：Ctrl + Shift + F1\n\n");
 }
+void gfxterm_clear(void)
+{
+    G_len = 0; G_scroll = 0;
+    G_llen = 0; G_line[0] = 0;
+    gt_mark_all();
+}
+
 void gfxterm_stop(void) { G_on = 0; }
 int  gfxterm_dirty(void) { int d = G_dirty; G_dirty = 0; return d; }
 
@@ -157,8 +169,11 @@ void gfxterm_exec(const char *line)
     gfxterm_putc('\n');
     G_scroll = 0;                     /* 执行新命令自动贴底 */
 
-    /* 已在桌面里再敲 desktop 会嵌套进入桌面循环，直接拦掉 */
-    if (gt_eq(line, "desktop") || gt_eq(line, "desktop ")) {
+    /* 已在桌面里再敲 desktop/macdesktop 会嵌套进入桌面循环，直接拦掉
+       （允许前导空白与后续参数，避免 "--" / 空格变体绕过） */
+    const char *q = line;
+    while (*q == ' ' || *q == '\t') q++;
+    if (gt_word_is(q, "desktop") || gt_word_is(q, "macdesktop")) {
         gt_puts("已在图形桌面中。按 Ctrl+Shift+F1 返回串口终端。\n");
         return;
     }
@@ -176,18 +191,67 @@ void gfxterm_exec(const char *line)
 void gfxterm_key(char c)
 {
     unsigned char uc = (unsigned char)c;
+    static int esc_state = 0;      /* ESC [ A/B：历史上下条 */
+    static int hist_i = -1;
+
     /* P3.3「正在输入」：任何按键都让光标立刻回到常亮，并从这一刻重新计时。
        不等下一个空闲帧，避免打字时看到光标忽明忽暗。 */
     G_key_kick = 1;
     if (!G_blink_on) G_blink_on = 1;
     gt_mark_input();
+
+    if (esc_state == 2) {
+        esc_state = 0;
+        if (c == 'A' || c == 'B') {
+            G_line[G_llen] = 0;
+            char tmp[GT_LINE];
+            int changed = (c == 'A')
+                ? shell_hist_prev(G_line, tmp, sizeof tmp, &hist_i)
+                : shell_hist_next(G_line, tmp, sizeof tmp, &hist_i);
+            if (changed) {
+                int n = 0;
+                while (tmp[n] && n < GT_LINE - 1) { G_line[n] = tmp[n]; n++; }
+                G_line[n] = 0; G_llen = n;
+            }
+            gt_mark_input();
+        }
+        return;
+    }
+    if (esc_state == 1) {
+        esc_state = 0;
+        if (c == '[') { esc_state = 2; return; }
+        /* 非 CSI 后续字节：说明前一个 ESC 是单独按下 → 取消当前输入，
+           再把本次字符当普通输入继续处理（不能在收到 ESC 当刻就清，
+           否则方向键 ESC [ A/B 的 ESC 会把已输入的行清空）。 */
+        G_llen = 0; G_line[0] = 0; hist_i = -1;
+        gt_mark_input();
+        if (c == 27) { esc_state = 1; return; }
+    }
+    if (c == 27) { esc_state = 1; return; }
+
     if (c == '\r' || c == '\n') {
         G_line[G_llen] = 0;
         int n = G_llen;
         G_llen = 0;
-        if (n) gfxterm_exec(G_line);
+        if (n) {
+            shell_hist_push(G_line);
+            gfxterm_exec(G_line);
+        }
         else   { gfxterm_putc('\n'); gt_mark_input(); }
+        hist_i = -1;
         G_line[0] = 0;
+        return;
+    }
+    if (c == '\t') {
+        G_line[G_llen] = 0;
+        char out[GT_LINE];
+        int n = shell_complete(G_line, out, sizeof out);
+        if (n == 1) {
+            int j = 0;
+            while (out[j] && j < GT_LINE - 1) { G_line[j] = out[j]; j++; }
+            G_line[j] = 0; G_llen = j;
+        }
+        gt_mark_input();
         return;
     }
     if (c == '\b' || c == 127) {
@@ -201,9 +265,6 @@ void gfxterm_key(char c)
         G_line[G_llen] = 0;
         gt_mark_input();
         return;
-    }
-    if (c == 27) {                    /* Esc 清空当前输入行（不再是退出键） */
-        G_llen = 0; G_line[0] = 0; gt_mark_input(); return;
     }
     if ((uc >= 32 && uc < 127) || uc >= 0x80) {
         if (G_llen < GT_LINE - 1) {
@@ -274,4 +335,16 @@ void gfxterm_draw(struct gfx_rect r, int focused)
     if (G_scroll > 0)
         gfx_text(r.x + r.w - 96, r.y + 2, "已向上翻页", C_DIM, C_TRANSP);
     gfx_clip_pop();
+}
+
+/* 70.0-desk2：共享剪贴板对接（只操作输入行，不执行、不越界） */
+const char *gfxterm_line(void) { return G_line; }
+void gfxterm_paste(const char *s)
+{
+    if (!s) return;
+    for (int i = 0; s[i] && G_llen < GT_LINE - 1; i++)
+        G_line[G_llen++] = s[i];
+    G_line[G_llen] = 0;
+    G_key_kick = 1;
+    gt_mark_input();
 }

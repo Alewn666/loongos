@@ -10,7 +10,7 @@ void rtc_init(void)
        值非 0 且落在合理区间（2020..2100），避免把未实现的 MMIO 读成 0/全 1
        后当成 1970 年。全程不打印，golden_behavior.txt 启动日志逐字不变。 */
     u32 a = RTC_DR;
-    for (volatile u32 spin = 0; spin < 200000u; spin++) { }
+    for (volatile u32 spin = 0; spin < 20000u; spin++) { }
     u32 b = RTC_DR;
     g_valid = (a >= 1577836800u && a < 4102444800u && b >= a && b - a <= 2) ? 1 : 0;
 }

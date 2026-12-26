@@ -24,6 +24,8 @@ void gfx_init(void *fb, int w, int h, int stride);
 int  gfx_ready(void);
 int  gfx_width(void);
 int  gfx_height(void);
+/* 读取帧缓冲像素（0x00RRGGBB），供 70.0-desk2 截图工具使用；越界返回 0 */
+uint32_t gfx_pixel_at(int x, int y);
 
 /* 屏幕所有权：桌面接管期间 kernel.c 的 uart_putc 不再把日志镜像到帧缓冲，
    否则串口日志的文字滚屏会把桌面画面冲掉。串口本身照常输出。 */
@@ -33,6 +35,8 @@ void gfx_release_screen(void);
 
 /* 图元（全部先过裁剪栈 + 屏幕裁剪） */
 void gfx_fill(struct gfx_rect r, uint32_t rgb);
+/* 第六十二轮：位图缩放绘制 */
+void gfx_image_draw(const unsigned int *src, int sw, int sh, struct gfx_rect dst, int stretch);
 void gfx_rect_draw(struct gfx_rect r, uint32_t rgb, int thickness);
 void gfx_line(int x0, int y0, int x1, int y1, uint32_t rgb);
 /* 桌面质感图元：圆角矩形/实心圆/垂直渐变/半透明混合（均过裁剪栈） */
@@ -47,6 +51,8 @@ void gfx_soft_circle(int cx, int cy, int rad, uint32_t rgb, int max_a);
 /* 鼠标箭头光标：经典白色箭头 + 黑色描边 + 投影，保证在任意深浅背景上都清晰可见。
    参数 x,y 为箭头尖端（热点）坐标。cx/cy 为可选裁剪提示（传光标所在矩形即可）。 */
 void gfx_cursor(int x, int y);
+/* 文本插入光标（I-beam）：热点在竖笔中心，用于地址栏/终端等可输入区 */
+void gfx_cursor_ibeam(int x, int y);
 
 /* P3.3 文本插入光标（caret）：架构中立的绘制 helper，ARM 图形终端与 x86
    键盘回显窗口共用。闪烁「相位」由各自架构的时钟驱动（ARM 用 cntpct_el0，
@@ -74,6 +80,14 @@ struct gfx_rect gfx_clip_current(void);
    表满自动退化为整屏（gfx.h 里的纯函数保证不越界、不分配内存）。 */
 void gfx_set_redraw(void (*fn)(struct gfx_rect r));
 void gfx_damage(struct gfx_rect r);
+int  gfx_dirty_pending(void);   /* 64.0-pw：待提交脏区数，供桌面 wfi 自适应判断 */
 void gfx_present(void);
+
+/* 提交钩子：present 重绘完成后，把整批脏区的包围盒交给它。
+   ramfb 不需要（写内存即显示）；virtio-gpu 用它做 TRANSFER + FLUSH。 */
+void gfx_set_submit(void (*fn)(struct gfx_rect r));
+
+/* 光标位图只读访问（virtio-gpu 定义宿主光标时用同一份图） */
+const char *const *gfx_cursor_rows(int *w, int *h);
 
 #endif /* LOONGOS_GFX_DRAW_H */

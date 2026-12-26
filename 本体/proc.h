@@ -33,10 +33,11 @@ typedef unsigned long  u64;
 #define P_RUN     1
 #define P_ZOMBIE  2
 
-/* 进程数：pid 1 = 初始进程（shell/首次用户程序），2..NPROC 为 fork 出的子进程 */
-#define NPROC     4
+/* 进程数：pid 1 = 初始进程（shell/首次用户程序），2..NPROC 为 fork 出的子进程。
+   66.0-mp：4 → 8，支持更多并发子进程与多层 fork（孙进程占独立槽位）。 */
+#define NPROC     8
 #define PROC_FRAME_BYTES 800u
-#define PROC_NPAGES      20u     /* 每子进程独立用户物理页上限（代码16+栈2+余量） */
+#define PROC_NPAGES      256u    /* 1MB 用户窗口全量页；fork 只复制真实映射页 */
 
 /* 一个进程槽位。user_pt 是 kernel.c 私有 per-proc 页表的不透明句柄
  * （宿主单测里可为 0，纯逻辑不解读它）。 */
@@ -56,6 +57,7 @@ struct proc {
     u64 page_raw[PROC_NPAGES];         /* 对应 kmalloc 原始指针 */
     int  npages;
     struct fd_table *files;            /* 58.0-A：每进程 FD 表（指向 g_procfiles[i]） */
+    u32  uid;                          /* 67.0-sec：进程身份（0=root）；fork 从父继承 */
 };
 
 /* ---- 纯逻辑 API（proc.c 实现，宿主可测）---- */
@@ -91,7 +93,7 @@ int proc_copy_userspace(u64 base, u32 bytes, u32 chunk,
 #define SYS_wait      24   /* wait(int *status) -> 回收到子 pid / -1（无子进程或全RUN） */
 #define SYS_procexit  25   /* procexit(code) -> 当前子进程僵尸化并切回父（父从 wait 返回） */
 #ifndef SYS_max
-#define SYS_max       36   /* 号上限（不含）；26/27=sched.h，28~35=usys.h 开发者 API。
+#define SYS_max       37   /* 号上限（不含）；26/27=sched.h，28~35=usys.h，36=SYS_preempt。
                             以 usys.h 为准；此处仅在先于 usys.h 单独 include 时兜底。 */
 #endif
 

@@ -87,11 +87,11 @@ static inline void bar(void)          { __asm__ volatile("dsb sy" ::: "memory");
 static int   vn_ok[NIC_MAX];
 static u64   vn_common[NIC_MAX], vn_notify[NIC_MAX], vn_isr[NIC_MAX], vn_devcfg[NIC_MAX];
 static u32   vn_notify_mul[NIC_MAX];
-static u16   vn_qnum[NIC_MAX];
+static u16   vn_qnum[NIC_MAX], vn_tx_qnum[NIC_MAX];
 static u16   vn_rx_notify_off[NIC_MAX], vn_tx_notify_off[NIC_MAX];
 static u8    vn_mac[NIC_MAX][6];
 static int   vn_link_up[NIC_MAX];
-static u64   vn_tx_last_used[NIC_MAX], vn_rx_seen_used[NIC_MAX];
+static u16   vn_tx_last_used[NIC_MAX], vn_rx_seen_used[NIC_MAX];
 
 /* activate 时从共享池分配出来的环/缓冲（仅活动卡有效；切卡后会被覆盖，但不影响当前卡） */
 static struct vq  vn_rxq[NIC_MAX], vn_txq[NIC_MAX];
@@ -153,7 +153,7 @@ static int vm_attach(struct nic *n)
     vn_ok[slot] = 0;
 
     /* 分配各 BAR（MMIO 窗口内与 blk 设备隔开） */
-    u64 bars[6];
+    u64 bars[7] = {0,0,0,0,0,0,0};
     for (int i = 0; i < 6; i++) {
         u32 sz = bar_size(b, d, f, i);
         if (!sz) { bars[i] = 0; continue; }
@@ -178,8 +178,8 @@ static int vm_attach(struct nic *n)
         u32 d1 = cfg_rd(b, d, f, (int)((cap + 4) & 0xfc));
         u32 baridx = d1 & 0xff;
         u32 off = cfg_rd(b, d, f, (int)((cap + 8) & 0xfc));
-        if (id == 0x09) {
-            u64 base = bars[baridx & 7];
+        if (id == 0x09 && baridx < 6) {
+            u64 base = bars[baridx];
             if (base) {
                 if (cfgtype == VIRTIO_PCI_CAP_COMMON_CFG)      vn_common[slot] = base + off;
                 else if (cfgtype == VIRTIO_PCI_CAP_NOTIFY_CFG) {
@@ -224,7 +224,8 @@ static int vm_attach(struct nic *n)
         u16 qsz = rd16(vn_common[slot] + CC_QUEUE_SIZE);
         if (!qsz) { kputs("[net ] virtio 队列不可用\n"); return -7; }
         if (qsz > VN_QNUM) qsz = VN_QNUM;
-        vn_qnum[slot] = qsz;
+        if (q == 0 && qsz < VN_RXBUF) { kputs("[net ] RX 队列小于预贴缓冲数\n"); return -7; }
+        if (q == 0) vn_qnum[slot] = qsz; else vn_tx_qnum[slot] = qsz;
         wr16(vn_common[slot] + CC_QUEUE_SIZE, qsz);
         u16 noff = rd16(vn_common[slot] + CC_QUEUE_NOTIFY_OFF);
         if (q == 0) vn_rx_notify_off[slot] = noff; else vn_tx_notify_off[slot] = noff;
@@ -268,6 +269,20 @@ static int vm_activate(struct nic *n)
     if (!vn_rxq[slot].desc || !vn_rxq[slot].avail || !vn_rxq[slot].used ||
         !vn_txq[slot].desc || !vn_txq[slot].avail || !vn_txq[slot].used ||
         !vn_rx_buf[slot] || !vn_tx_buf[slot]) return -8;
+
+    /* 共享池可能复用（重激活）或返回未清零内存：环/描述符必须全部清零，
+       否则 avail->idx / used->idx 带旧值会让设备与驱动索引错位。 */
+    {
+        u32 n = (u32)(sizeof(struct vdesc) * VN_QNUM);
+        for (u32 i = 0; i < n; i++) ((u8 *)vn_rxq[slot].desc)[i] = 0;
+        for (u32 i = 0; i < n; i++) ((u8 *)vn_txq[slot].desc)[i] = 0;
+        for (u32 i = 0; i < 4096; i++) ((u8 *)vn_rxq[slot].avail)[i] = 0;
+        for (u32 i = 0; i < 4096; i++) ((u8 *)vn_rxq[slot].used)[i] = 0;
+        for (u32 i = 0; i < 4096; i++) ((u8 *)vn_txq[slot].avail)[i] = 0;
+        for (u32 i = 0; i < 4096; i++) ((u8 *)vn_txq[slot].used)[i] = 0;
+        for (u32 i = 0; i < (u32)(VN_RXBUF * (VN_HDRLEN + VN_PKTMAX)); i++) vn_rx_buf[slot][i] = 0;
+        for (u32 i = 0; i < (u32)(VN_HDRLEN + VN_PKTMAX); i++) vn_tx_buf[slot][i] = 0;
+    }
 
     for (int q = 0; q < 2; q++) {
         struct vq *vq = q ? &vn_txq[slot] : &vn_rxq[slot];
@@ -328,8 +343,10 @@ static int vm_poll(struct nic *n, int (*on_rx)(const u8 *frame, int len))
             if (on_rx) on_rx(vn_rx_buf[slot] + id * (VN_HDRLEN + VN_PKTMAX) + VN_HDRLEN, flen);
             cnt++;
         }
-        vn_rxq[slot].avail->ring[vn_rxq[slot].avail->idx % vn_qnum[slot]] = (u16)id;
-        vn_rxq[slot].avail->idx++;
+        if (id < VN_RXBUF) {
+            vn_rxq[slot].avail->ring[vn_rxq[slot].avail->idx % vn_qnum[slot]] = (u16)id;
+            vn_rxq[slot].avail->idx++;
+        }
         vn_rx_seen_used[slot]++;
         bar();
     }
@@ -346,14 +363,14 @@ static int vm_send(struct nic *n, const u8 *frame, int len)
 
     for (u64 spin = 0; spin < 30000000ull; spin++) {
         bar();
-        if (vn_txq[slot].avail->idx - vn_tx_last_used[slot] < vn_qnum[slot]) break;
+        if (vn_txq[slot].avail->idx - vn_tx_last_used[slot] < vn_tx_qnum[slot]) break;
         if (spin == 29999999ull) return -3;
     }
     for (int i = 0; i < VN_HDRLEN; i++) vn_tx_buf[slot][i] = 0;
     const u8 *s = (const u8 *)frame;
     for (int i = 0; i < len; i++) vn_tx_buf[slot][i + VN_HDRLEN] = s[i];
 
-    u16 slo = (u16)(vn_txq[slot].avail->idx % vn_qnum[slot]);
+    u16 slo = (u16)(vn_txq[slot].avail->idx % vn_tx_qnum[slot]);
     vn_txq[slot].desc[0].addr  = (u64)vn_tx_buf[slot];
     vn_txq[slot].desc[0].len   = (u32)(VN_HDRLEN + len);
     vn_txq[slot].desc[0].flags = 0;

@@ -491,7 +491,10 @@ int nv_init(void)
      * ⚠️ 旧代码把整个 LBAF 当成一个大端 u32 再取 bit[23:16]，那取到的是 MS，不是 LBADS。
      *    正确做法：直接取该 4 字节项的第 3 个字节（索引 2）。 */
     u8 lbads = nv_buf[128 + 4 * flbas + 2];
-    if (lbads < 9) lbads = 9;                 /* 至少 512 字节 */
+    if (lbads < 9 || lbads > 12) {              /* 只支持 512..4096B 逻辑块 */
+        kputs("[nvme] 不支持逻辑块大小 2^"); kputdec(lbads); kputs("（需 512..4096B）\n");
+        return -11;
+    }
     nvme_block = (1u << lbads);
     nvme_cap_sec = nsze * ((u64)nvme_block / 512);
     kputs("[nvme] 块大小="); kputdec(nvme_block);
@@ -538,58 +541,92 @@ const struct blkdev_ops nv_ops = {
     .write            = nv_write,
 };
 
-/* ---------------- 读写（调用方传 512B 扇区；内部按块大小换算并分批） ---------------- */
+/* ---------------- 读写（调用方传 512B 扇区；支持 512..4096B 逻辑块） ----------------
+   旧实现按 (lba*512)/block 向下取整，4K 块盘上非整块 LBA 会读错/写错块。
+   这里按字节区间推进：整块段批量发命令；首尾非整块段做读-改-写。 */
+static int nv_issue_rw(int write, u64 blk, u32 nblk, u32 nbytes)
+{
+    if (!nblk || !nbytes || nbytes > 4096) return -1;
+    if (write) nv_clean_buf(nbytes);
+    u32 cmd[16];
+    for (int i = 0; i < 16; i++) cmd[i] = 0;
+    cmd[0] = write ? 0x01 : 0x02;                 /* Write / Read */
+    cmd[1] = nvme_nsid;
+    cmd[6] = (u32)((u64)nv_buf); cmd[7] = (u32)((u64)nv_buf >> 32);
+    cmd[10] = (u32)(blk & 0xffffffffu);
+    cmd[11] = (u32)(blk >> 32);
+    cmd[12] = nblk - 1;
+    if (nv_io(cmd) != 0) return -3;
+    if (!write) nv_inv_buf(nbytes);
+    return 0;
+}
+
 int nv_read(u64 lba, void *buf, u32 nsec)
 {
-    if (!nvme_ok) return -1;
-    u32 done = 0;
-    while (done < nsec) {
-        u32 chunk_sec = (nsec - done > 8) ? 8 : (nsec - done);   /* ≤4KB（=8×512）单次 PRP */
-        u64 lba_blk = ((u64)(lba + done) * 512ull) / nvme_block;  /* 512B 扇区号 → NVMe 逻辑块号 */
-        u32 nblk = (u32)(((u64)chunk_sec * 512ull) / nvme_block); /* 本次读多少逻辑块 */
-        for (u32 i = 0; i < chunk_sec * 512; i++) nv_buf[i] = 0;
-        nv_clean_buf(4096);
-        {
-            u32 cmd[16]; for (int i = 0; i < 16; i++) cmd[i] = 0;
-            cmd[0] = 0x02;                          /* Read */
-            cmd[1] = nvme_nsid;
-            cmd[6] = (u32)((u64)nv_buf); cmd[7] = (u32)((u64)nv_buf >> 32);
-            cmd[10] = (u32)(lba_blk & 0xffffffffu);
-            cmd[11] = (u32)(lba_blk >> 32);
-            cmd[12] = nblk - 1;                      /* 逻辑块数 - 1 */
-            if (nv_io(cmd) != 0) return -3;
+    if (!nvme_ok || !nvme_block || nvme_block > 4096) return -1;
+    if (lba > nvme_cap_sec || (u64)nsec > nvme_cap_sec - lba) return -1;
+    if (!nsec) return 0;
+    if (!buf) return -1;
+    u64 pos = lba * 512ull, end = pos + (u64)nsec * 512ull;
+    u8 *dst = (u8 *)buf;
+    u32 maxb = 4096u / nvme_block;
+    if (!maxb) maxb = 1;
+    while (pos < end) {
+        u64 blk = pos / nvme_block;
+        u32 off = (u32)(pos % nvme_block);
+        u64 remain = end - pos;
+        if (off == 0 && remain >= nvme_block) {
+            u32 nb = (u32)(remain / nvme_block);
+            if (nb > maxb) nb = maxb;
+            u32 bytes = nb * nvme_block;
+            int r = nv_issue_rw(0, blk, nb, bytes);
+            if (r) return r;
+            for (u32 i = 0; i < bytes; i++) dst[i] = nv_buf[i];
+            dst += bytes; pos += bytes;
+        } else {
+            u32 bytes = nvme_block - off;
+            if ((u64)bytes > remain) bytes = (u32)remain;
+            int r = nv_issue_rw(0, blk, 1, nvme_block);
+            if (r) return r;
+            for (u32 i = 0; i < bytes; i++) dst[i] = nv_buf[off + i];
+            dst += bytes; pos += bytes;
         }
-        nv_inv_buf(4096);
-        u8 *d = (u8 *)buf + (u64)done * 512;
-        for (u32 i = 0; i < chunk_sec * 512; i++) d[i] = nv_buf[i];
-        done += chunk_sec;
     }
     return 0;
 }
 
 int nv_write(u64 lba, const void *buf, u32 nsec)
 {
-    if (!nvme_ok) return -1;
-    u32 done = 0;
-    while (done < nsec) {
-        u32 chunk_sec = (nsec - done > 8) ? 8 : (nsec - done);
-        u64 lba_blk = ((u64)(lba + done) * 512ull) / nvme_block;
-        u32 nblk = (u32)(((u64)chunk_sec * 512ull) / nvme_block);
-        const u8 *s = (const u8 *)buf + (u64)done * 512;
-        for (u32 i = 0; i < chunk_sec * 512; i++) nv_buf[i] = s[i];
-        nv_clean_buf(4096);
-        {
-            u32 cmd[16]; for (int i = 0; i < 16; i++) cmd[i] = 0;
-            cmd[0] = 0x01;                          /* Write */
-            cmd[1] = nvme_nsid;
-            cmd[6] = (u32)((u64)nv_buf); cmd[7] = (u32)((u64)nv_buf >> 32);
-            cmd[10] = (u32)(lba_blk & 0xffffffffu);
-            cmd[11] = (u32)(lba_blk >> 32);
-            cmd[12] = nblk - 1;
-            if (nv_io(cmd) != 0) return -3;
+    if (!nvme_ok || !nvme_block || nvme_block > 4096) return -1;
+    if (lba > nvme_cap_sec || (u64)nsec > nvme_cap_sec - lba) return -1;
+    if (!nsec) return 0;
+    if (!buf) return -1;
+    u64 pos = lba * 512ull, end = pos + (u64)nsec * 512ull;
+    const u8 *src = (const u8 *)buf;
+    u32 maxb = 4096u / nvme_block;
+    if (!maxb) maxb = 1;
+    while (pos < end) {
+        u64 blk = pos / nvme_block;
+        u32 off = (u32)(pos % nvme_block);
+        u64 remain = end - pos;
+        if (off == 0 && remain >= nvme_block) {
+            u32 nb = (u32)(remain / nvme_block);
+            if (nb > maxb) nb = maxb;
+            u32 bytes = nb * nvme_block;
+            for (u32 i = 0; i < bytes; i++) nv_buf[i] = src[i];
+            int r = nv_issue_rw(1, blk, nb, bytes);
+            if (r) return r;
+            src += bytes; pos += bytes;
+        } else {
+            u32 bytes = nvme_block - off;
+            if ((u64)bytes > remain) bytes = (u32)remain;
+            int r = nv_issue_rw(0, blk, 1, nvme_block);   /* 先读整块保住相邻扇区 */
+            if (r) return r;
+            for (u32 i = 0; i < bytes; i++) nv_buf[off + i] = src[i];
+            r = nv_issue_rw(1, blk, 1, nvme_block);
+            if (r) return r;
+            src += bytes; pos += bytes;
         }
-        nv_inv_buf(4096);
-        done += chunk_sec;
     }
     return 0;
 }

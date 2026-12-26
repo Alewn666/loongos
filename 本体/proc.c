@@ -16,6 +16,7 @@ void proc_init(struct proc *tab, int n)
         tab[i].state = P_FREE;
         tab[i].ppid = 0;
         tab[i].exit_code = 0;
+        tab[i].uid = 0;
         tab[i].user_pt = 0;
         pzero(tab[i].frame, PROC_FRAME_BYTES);
     }
@@ -30,7 +31,17 @@ int proc_alloc(struct proc *tab, int n, u32 ppid)
             tab[i].state = P_RUN;
             tab[i].ppid = ppid;
             tab[i].exit_code = 0;
+            tab[i].uid = 0;
             tab[i].user_pt = 0;
+            tab[i].user_sp = 0;
+            tab[i].l3_raw = 0;
+            tab[i].npages = 0;
+            tab[i].files = 0;
+            pzero(tab[i].frame, PROC_FRAME_BYTES);
+            for (u32 k = 0; k < PROC_NPAGES; k++) {
+                tab[i].pages[k] = 0;
+                tab[i].page_raw[k] = 0;
+            }
             return (int)pid;
         }
     }
@@ -52,7 +63,13 @@ int proc_free(struct proc *p)
     p->pid = 0;
     p->ppid = 0;
     p->exit_code = 0;
+    p->uid = 0;
     p->user_pt = 0;
+    p->user_sp = 0;
+    p->l3_raw = 0;              /* 调用方必须先 proc_release_pages；这里只清元数据 */
+    p->npages = 0;
+    p->files = 0;
+    for (u32 k = 0; k < PROC_NPAGES; k++) { p->pages[k] = 0; p->page_raw[k] = 0; }
     return 0;
 }
 
@@ -96,6 +113,7 @@ int proc_copy_userspace(u64 base, u32 bytes, u32 chunk,
     for (u32 off = 0; off < bytes; ) {
         u32 n = bytes - off;
         if (n > chunk) n = chunk;
+        if (base > ~0ULL - (u64)off) return -1;   /* base+off 回绕 */
         if (rd(base + off, buf, n, rctx) < 0) return -1;
         if (wr(base + off, buf, n, wctx) < 0) return -1;
         off += n;

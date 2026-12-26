@@ -1,0 +1,21 @@
+#!/bin/sh
+# LoongOS 用户态 C 应用一键交叉编译（68.0-elf）
+# ---------------------------------------------------------------------------
+# 用法：tools/los-gcc <源码.c> <输出.elf> [额外 gcc 参数]
+# 自动链入 user/crt0.S（明确 _start 入口）与 user/liblos.c（printf/malloc/字符串），
+# 输出静态 ELF64 aarch64，链在 USER_BASE 内（与内核 elf_validate 规则逐条一致）。
+# 编好后经 shell 的 b64in 注入 /home 再 run 即可，无需手写 -nostdlib 参数。
+set -e
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ "$#" -lt 2 ]; then
+    echo "用法: tools/los-gcc <源码.c> <输出.elf> [额外 gcc 参数]" >&2
+    exit 1
+fi
+SRC="$1"; OUT="$2"; shift 2
+aarch64-linux-gnu-gcc \
+    -nostdlib -ffreestanding -static -fno-stack-protector -fno-pie \
+    -O2 -Wall -Ttext=0x40308000 -Wl,-e,_start \
+    -Wl,--build-id=none -Wl,-z,max-page-size=0x1000 \
+    -I"$ROOT/user" \
+    "$ROOT/user/crt0.S" "$SRC" "$ROOT/user/liblos.c" \
+    -o "$OUT" "$@"
