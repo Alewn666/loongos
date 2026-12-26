@@ -54,7 +54,7 @@ for p in (LOG, QMP):
     except OSError: pass
 
 W, H = 800, 600
-TASKBAR_H, MENU_ROW, MENU_N = 42, 26, 19   # 69.0-desk：13 原生 + 4 托管 macOS App(无安装盘) + 关机 + 重启
+TASKBAR_H, MENU_ROW, MENU_N = 42, 26, 20   # 71.0：13 原生 + 4 托管 macOS App(无安装盘) + 星办公 + 关机 + 重启
 MENU_H = 8 + MENU_N * MENU_ROW + 8
 MENU_TOP = H - TASKBAR_H - MENU_H
 menu_y = lambda i: MENU_TOP + 8 + i * MENU_ROW + 11

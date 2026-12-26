@@ -239,6 +239,33 @@ def wait_for(fn, timeout=8.0, step=0.08):
     return False
 
 
+def rstr(q, name, n=160):
+    bs = b""
+    for v in q.words(A[name], (n + 3) // 4):
+        bs += v.to_bytes(4, "little")
+    return bs.split(b"\0")[0].decode("utf-8", "replace")
+
+
+def wait_str(q, name, want, timeout=8, n=160):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if rstr(q, name, n) == want:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.1)
+    return False
+
+
+def sav_panel(cx, cy, cw, ch):
+    pw = min(380, cw - 20)
+    ph = min(300, ch - 28)
+    px = cx + (cw - pw) // 2
+    py = cy + (ch - ph) // 2
+    return px, py, pw, ph
+
+
 def pix(im, x, y):
     x = max(0, min(W - 1, int(x)))
     y = max(0, min(H - 1, int(y)))
@@ -347,6 +374,25 @@ def test_mac():
                   head == [0xE6, 0x98, 0x9F] and bytes(tail).decode("ascii", "replace") == "office",
                   "head=%s tail=%s" % (head, bytes(tail)))
 
+        # ---- Writer「另存为」：选择保存位置（根目录 / ＋ 默认文件名）----
+        q.click(cx + 8 + 3 * 58 + 26, cy + 49)       # 另存为按钮
+        ok = wait_for(lambda: q.r32("g_office_sav_open") == 1)
+        px, py, pw, ph = sav_panel(cx, cy, cw, ch)
+        check("点「另存为」打开保存位置选择框", ok, "sav_open=%s" % q.r32("g_office_sav_open"))
+        im = q.shot("mac_save_dialog")
+        check("另存为对话框画面：面板内出现白色弹窗（真实像素）",
+              pix(im, px + pw // 2, py + ph // 2)[0] > 235,
+              "rgb=%s" % (pix(im, px + pw // 2, py + ph // 2),))
+        qw = (pw - 24 - 3 * 4) // 4
+        q.click(px + 12 + qw // 2, py + 54 + 11)     # 「根目录」快捷位置
+        ok = wait_str(q, "g_office_sav_dir", "/")
+        check("保存位置切到根目录 /", ok, "sav_dir=%r" % rstr(q, "g_office_sav_dir"))
+        q.click(px + pw - 12 - 92 + 46, py + ph - 34 + 12)   # 「保存到这里」
+        ok = wait_for(lambda: q.r32("g_office_sav_open") == 0)
+        ok = ok and wait_str(q, "g_office_wpath", "/office_writer.txt")
+        check("Writer 另存为到 /office_writer.txt（路径已更新）", ok,
+              "open=%s path=%r" % (q.r32("g_office_sav_open"), rstr(q, "g_office_wpath")))
+
         # ---- Sheet：切换标签 + 演示求值 ----
         q.click(cx + 152, cy + 15)
         ok = wait_for(lambda: q.r32("g_office_tab") == 1)
@@ -393,6 +439,24 @@ def test_mac():
               "A1=%d A4=%d C1=%d" % (vals(q)[0], vals(q)[18], vals(q)[2]))
         q.shot("mac_sheet_edited")
 
+        # ---- Sheet「另存为」：根目录 + 默认 CSV 文件名，再新建/打开验证 ----
+        q.click(cx + 8 + 3 * 58 + 26, cy + 49)
+        ok = wait_for(lambda: q.r32("g_office_sav_open") == 1 and q.r32("g_office_sav_tab") == 1)
+        px, py, pw, ph = sav_panel(cx, cy, cw, ch)
+        qw = (pw - 24 - 3 * 4) // 4
+        q.click(px + 12 + qw // 2, py + 54 + 11)
+        q.click(px + pw - 12 - 92 + 46, py + ph - 34 + 12)
+        ok2 = wait_for(lambda: q.r32("g_office_sav_open") == 0)
+        ok = ok and ok2 and wait_str(q, "g_office_spath", "/office_sheet.csv")
+        check("Sheet 另存为到 /office_sheet.csv（路径已更新）", ok,
+              "open=%s path=%r" % (q.r32("g_office_sav_open"), rstr(q, "g_office_spath")))
+        q.click(cx + 34, cy + 49)                    # 新建
+        wait_for(lambda: vals(q)[0] == 0)
+        q.click(cx + 92, cy + 49)                    # 打开（从新路径读回）
+        check("Sheet 另存为后从新路径打开仍恢复 20/32/41",
+              wait_for(lambda: vals(q)[0] == 20 and vals(q)[18] == 32 and vals(q)[2] == 41),
+              "A1=%d A4=%d C1=%d" % (vals(q)[0], vals(q)[18], vals(q)[2]))
+
         # ---- Slides ----
         q.click(cx + 208, cy + 15)
         ok = wait_for(lambda: q.r32("g_office_tab") == 2)
@@ -417,6 +481,18 @@ def test_mac():
             check("点右上角「退出」结束放映（playing=0）",
                   wait_for(lambda: q.r32("g_office_playing") == 0),
                   "playing=%s" % q.r32("g_office_playing"))
+        # ---- 文件关联：桌面 Spotlight 搜索 readme → 回车默认用星办公打开 .txt ----
+        q.click(784, 11)                             # 菜单栏右侧放大镜（真控件）
+        time.sleep(0.35)
+        q.typ("readme"); time.sleep(0.35)
+        q.key("ret"); time.sleep(0.6)
+        ok = wait_for(lambda: q.r32("g_office_tab") == 0 and
+                      rstr(q, "g_office_wpath") == "/home/readme.txt", 8.0)
+        check("Spotlight 搜索 readme → 回车默认用星办公 Writer 打开",
+              ok, "tab=%s path=%r wlen=%s" % (q.r32("g_office_tab"),
+              rstr(q, "g_office_wpath"), q.r32("g_office_wlen")))
+        check("按文件关联打开后中文内容仍正常载入", (q.r32("g_office_wlen") or 0) > 20,
+              "wlen=%s" % q.r32("g_office_wlen"))
         check("全程仍在 macOS 桌面（经典外壳未启动）", q.r32("G_inited") == 0,
               "G_inited=%s" % q.r32("G_inited"))
     finally:
@@ -483,6 +559,14 @@ def test_classic():
         ok = wait_for(lambda: (q.r32("g_office_wlen") or 0) > 100)
         check("星办公初始化并载入默认文档", ok, "wlen=%s" % q.r32("g_office_wlen"))
         cx, cy, cw, ch = w["x"] + 1, w["y"] + 28, w["w"] - 2, w["h"] - 29
+
+        # 经典桌面窗口内也能打开「另存为」保存位置选择框并用 Esc 取消
+        q.click(cx + 8 + 3 * 58 + 26, cy + 49)
+        ok = wait_for(lambda: q.r32("g_office_sav_open") == 1)
+        check("经典桌面星办公也能打开另存为对话框", ok, "sav_open=%s" % q.r32("g_office_sav_open"))
+        q.key("esc"); time.sleep(0.2)
+        check("另存为对话框 Esc 可取消", wait_for(lambda: q.r32("g_office_sav_open") == 0),
+              "sav_open=%s" % q.r32("g_office_sav_open"))
 
         # 切表格 → 演示求值
         q.click(cx + 152, cy + 15)

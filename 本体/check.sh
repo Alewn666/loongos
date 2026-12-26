@@ -47,7 +47,7 @@ cat > "$MANIFEST" <<'EOF'
 1|拖动渲染与残影|python3 test_drag_render.py|360
 1|最小化动画|python3 test_minimize.py|300
 1|开机桌面|python3 test_boot_desktop.py|300
-2|App 内容 22 项|python3 test_desktop_apps.py|480
+2|App 内容 29 项|python3 test_desktop_apps.py|480
 2|桌面交互 10 项|python3 test_desktop_interact.py|420
 2|新 App 20 项|python3 test_desktop_newapps.py|480
 2|双桌面应用互通|python3 test_desktop_bridge.py|480

@@ -117,6 +117,11 @@ static int G_open_seq;
 
 /* ---- 鼠标状态 ---- */
 static int G_mx, G_my, G_mprev;
+static int g_switch_mac;        /* 顶栏「切换到 macOS 桌面」按下 → 退出后交给 mac 外壳 */
+static struct gfx_rect mac_switch_rect(void)
+{
+    return (struct gfx_rect){gfx_width() - 164, 6, 156, 26};
+}
 static int G_drag = -1;                 /* 正在拖动的窗口索引 */
 static int G_drag_dx, G_drag_dy;
 /* P4 窗口缩放：拖右下角手柄改宽高，与标题栏拖动互斥 */
@@ -376,6 +381,14 @@ static int open_app(int app_id)
         if (w < 380) w = 380;
         if (h < 300) h = 300;
         r = (struct gfx_rect){(gfx_width() - w) / 2, TOPBAR_H + 10, w, h};
+    } else if (app_id == A_FILES) {
+        /* 71.0-perf2：Finder 风格文件管理器给 560x380，图标网格一次能看 3 行 */
+        int w = gfx_width() - 160, h = gfx_height() - 170;
+        if (w > 560) w = 560;
+        if (h > 380) h = 380;
+        if (w < 380) w = 380;
+        if (h < 300) h = 300;
+        r = (struct gfx_rect){(gfx_width() - w) / 2, TOPBAR_H + 24, w, h};
     } else {
         r = (struct gfx_rect){40 + (G_open_seq % 6) * 26,
                               TOPBAR_H + 6 + (G_open_seq % 5) * 24,
@@ -1161,21 +1174,44 @@ static void snake_key(char c, int win)
         snk_dir = nd;
 }
 
-/* —— 文件管理器 ——
- * 第四十九轮：补 P3「图形化 ls/cd/cat/write」缺的另一半 —— 新建 / 删除、
- * 每行大小与选中态。所有按钮都在窗口内容区，绝不往开始菜单加项：
- * test_launcher.py / test_touch.py 硬编码了菜单项 y 坐标，加项会连锁破坏。 */
+/* —— 文件管理器（Finder 风格） ——
+ * 71.0-perf2：旧版是深色文本行列表（[目录] + 字节数）与 mac 桌面观感割裂。
+ * 现改为与 macOS 访达一致的布局：左侧边栏（8 个真实路径快捷方式）、
+ * 顶部工具栏（后退/前进/当前路径 + 新建/目录/删除）、中间图标网格
+ * （文件夹/文档图标 + 选中蓝底）、底部状态栏（项目数/操作提示/图标视图）。
+ * 与 mac 访达一致的交互：单击选中、双击进入目录或用星办公/编辑器打开文件；
+ * 仍保留新建/删除二次确认与路径过长保护。 */
+#define FM_SW_WIDE   132
+#define FM_SW_NARROW 104
+#define FM_TOOL_H    40
+#define FM_STAT_H    22
+#define FM_ENTS_MAX  32
 static char fm_path[PATH_CAP] = "/";
 static int  fm_scroll;
-static int  fm_overlong;   /* 上一次进目录因路径过长被拒 → 绘制时给用户可见提示 */
-static int  fm_sel = -1;        /* 当前选中行（含 has_up 偏移），-1 无 */
-static char fm_sel_name[64];    /* 选中项名字（删除用） */
+static int  fm_overlong;
+static int  fm_sel = -1;
+static char fm_sel_name[64];
 static int  fm_sel_isdir;
-static int  fm_del_armed;       /* 删除二次确认，10 秒内再点一次才真删 */
+static int  fm_del_armed;
 static u64  fm_arm_tick;
-static int  fm_newseq;          /* 自动命名序号 */
-static char fm_notice[96];      /* 操作结果，约 2 秒后消失 */
+static int  fm_newseq;
+static char fm_notice[96];
 static int  fm_notice_ttl;
+static char fm_hist[8][PATH_CAP];
+static int  fm_hist_n, fm_hist_i;
+static int  fm_dbl_idx = -1;
+static u64  fm_dbl_t;
+struct fm_ent { char name[64]; int ino; int isdir; int size; };
+static struct fm_ent fm_ents[FM_ENTS_MAX];
+static int  fm_n;
+
+static const char *const FM_SIDE_NAME[8] = {
+    "根目录","用户目录","系统配置","程序","临时文件","设备","进程","软件"
+};
+static const char *const FM_SIDE_PATH[8] = {
+    "/","/home","/etc","/bin","/tmp","/dev","/proc","/usr"
+};
+
 static void fm_say(const char *s)
 {
     int i = 0;
@@ -1185,90 +1221,256 @@ static void fm_say(const char *s)
 }
 static int my_strcmp(const char *a, const char *b){ while(*a&&*a==*b){a++;b++;} return (int)(unsigned char)*a-(int)(unsigned char)*b; }
 static int my_strcmp_eq(const char *a, const char *b){ return my_strcmp(a,b)==0; }
-/* 第三十六轮修 H1：统一走 path.h 的带 cap 拼接，返回 -1 表示会越界（拒绝，不写） */
 static int fm_full(char *out, int cap, const char *child)
 {
     return path_join(out, cap, fm_path, child);
 }
-
-/* 枚举当前目录，对第 idx 项回调；返回找到的项信息 */
-struct fm_find { int idx; int got; int ino; int isdir; char name[64]; };
-static void fm_find_cb(const struct dirent *d, int ino, void *arg)
+static void fm_copy(char *d, const char *s, int cap)
 {
-    struct fm_find *f = arg;
-    if (!d || d->inum == 0) return;
-    if (d->name[0] == 0) return;
-    int cur = f->idx++;
-    if (cur == f->got) {
-        f->ino = ino; f->isdir = fs_isdir(ino);
-        int i=0; while (d->name[i] && i<63) { f->name[i]=d->name[i]; i++; } f->name[i]=0;
-    }
+    int i = 0;
+    if (cap <= 0) return;
+    while (i < cap - 1 && s[i]) { d[i] = s[i]; i++; }
+    d[i] = 0;
 }
-struct fm_draw_ctx { struct gfx_rect cr; int y0; int rowh; int scroll; int has_up; int cnt; };
-static void fm_draw_cb(const struct dirent *d, int ino, void *arg)
+static int fm_u8_step(char c)
 {
-    struct fm_draw_ctx *c = arg;
-    if (!d || d->inum == 0 || d->name[0]==0) return;
-    int ri = c->cnt + (c->has_up ? 1 : 0);
-    c->cnt++;
-    if (ri < c->scroll) return;
-    int yy = c->y0 + (ri - c->scroll) * c->rowh;
-    if (yy > c->cr.y + c->cr.h - 16) return;
-    int isdir = fs_isdir(ino);
-    if (ri == fm_sel)       /* 选中底色先画，文字再叠上去 */
-        gfx_fill((struct gfx_rect){c->cr.x + 10, yy - 2, c->cr.w - 20, 18},
-                 GFX_RGB(214, 228, 246));
-    char nm[72]; int n=0; nm[n++]=' ';
-    if (isdir) nm[n++]='[';
-    int i=0; while (d->name[i] && n<69) nm[n++]=d->name[i++];  /* 留 2 字节给 ']' 和 NUL */
-    if (isdir && n < 71) nm[n++]=']';
-    nm[n]=0;
-    gfx_text(c->cr.x + 16, yy, nm, isdir ? C_BLUE : C_WIN_TEXT, C_TRANSP);
-    if (!isdir) {           /* 右侧显示大小，便于判断是否适合在编辑器里编辑 */
-        char sz[24];
-        int m = my_itoa(sz, (long)fs_filesize(ino));
-        sz[m++] = 'B'; sz[m] = 0;
-        int tw = gfx_text_w(sz);
-        gfx_text(c->cr.x + c->cr.w - 16 - tw, yy, sz, C_WIN_DIM, C_TRANSP);
+    unsigned char b = (unsigned char)c;
+    if (b < 0x80) return 1;
+    if ((b & 0xE0) == 0xC0) return 2;
+    if ((b & 0xF0) == 0xE0) return 3;
+    return 4;
+}
+static const char *fm_fit(const char *src, int maxw, char *buf, int cap)
+{
+    if (gfx_text_w(src) <= maxw) return src;
+    int i = 0, w = 0;
+    while (src[i]) {
+        int st = fm_u8_step(src[i]);
+        int cw = ((unsigned char)src[i] < 0x80) ? 8 : 16;
+        if (w + cw + 16 > maxw) break;
+        if (i + st >= cap - 3) break;
+        for (int k = 0; k < st; k++) buf[i + k] = src[i + k];
+        i += st; w += cw;
     }
+    buf[i++] = '.'; buf[i++] = '.'; buf[i] = 0;
+    return buf;
 }
 
-/* 工具栏按钮（内容区局部坐标，三个并排） */
-#define FM_BTN_Y   26
-#define FM_BTN_H   22
-#define FM_BTN_W   72
-static int fm_btn_x(int i){ return 8 + i * (FM_BTN_W + 6); }
+static void fm_hist_push(const char *path)
+{
+    if (fm_hist_n > 0 && fm_hist_i >= 0 && fm_hist_i < fm_hist_n &&
+        my_strcmp_eq(fm_hist[fm_hist_i], path)) return;
+    if (fm_hist_i < fm_hist_n - 1) fm_hist_n = fm_hist_i + 1;
+    if (fm_hist_n >= 8) {
+        for (int i = 1; i < 8; i++)
+            for (int k = 0; k < PATH_CAP; k++) fm_hist[i - 1][k] = fm_hist[i][k];
+        fm_hist_n = 7;
+    }
+    fm_copy(fm_hist[fm_hist_n], path, PATH_CAP);
+    fm_hist_i = fm_hist_n;
+    fm_hist_n++;
+}
+
+static int fm_enter(const char *path)
+{
+    int ino = fs_lookup(path);
+    if (ino <= 0 || fs_isdir(ino) <= 0) return -1;
+    fm_copy(fm_path, path, PATH_CAP);
+    fm_scroll = 0;
+    fm_sel = -1; fm_sel_name[0] = 0; fm_sel_isdir = 0;
+    fm_del_armed = 0; fm_overlong = 0; fm_dbl_idx = -1;
+    fm_hist_push(fm_path);
+    return 0;
+}
+
+static void fm_ents_cb(const struct dirent *d, int ino, void *arg)
+{
+    (void)arg;
+    if (!d || d->inum == 0 || !d->name[0]) return;
+    if (d->name[0] == '.' && (d->name[1] == 0 || (d->name[1] == '.' && d->name[2] == 0))) return;
+    if (fm_n >= FM_ENTS_MAX) return;
+    struct fm_ent *e = &fm_ents[fm_n++];
+    fm_copy(e->name, d->name, 64);
+    e->ino = ino;
+    e->isdir = fs_isdir(ino) > 0;
+    e->size = fs_filesize(ino);
+}
+
+static void fm_load(void)
+{
+    fm_n = 0;
+    int ino = fs_lookup(fm_path);
+    if (ino > 0 && fs_isdir(ino) > 0) fs_list(ino, fm_ents_cb, 0);
+}
+
+static int fm_sw(struct gfx_rect cr) { return cr.w >= 560 ? FM_SW_WIDE : FM_SW_NARROW; }
+static struct gfx_rect fm_side_row(struct gfx_rect cr, int i)
+{
+    int sw = fm_sw(cr);
+    return (struct gfx_rect){cr.x + 6, cr.y + 31 + i * 24, sw - 12, 22};
+}
+static struct gfx_rect fm_nav_rect(struct gfx_rect cr, int back)
+{
+    int sw = fm_sw(cr);
+    return (struct gfx_rect){cr.x + sw + (back ? 9 : 37), cr.y + 9, 22, 22};
+}
+static struct gfx_rect fm_btn_rect(struct gfx_rect cr, int k)
+{
+    int bw = 68, gap = 4, total = 3 * bw + 2 * gap;
+    int x0 = cr.x + cr.w - 4 - total;
+    return (struct gfx_rect){x0 + k * (bw + gap), cr.y + 9, bw, 22};
+}
+static int fm_perrow(struct gfx_rect cr)
+{
+    int avail = cr.w - fm_sw(cr) - 16;
+    int p = avail / 78;
+    if (p < 2) p = 2;
+    if (p > 5) p = 5;
+    return p;
+}
+static int fm_grid_top(struct gfx_rect cr) { return cr.y + FM_TOOL_H; }
+static int fm_grid_bot(struct gfx_rect cr) { return cr.y + cr.h - FM_STAT_H; }
+static struct gfx_rect fm_cell(struct gfx_rect cr, int i)
+{
+    int p = fm_perrow(cr);
+    int avail = cr.w - fm_sw(cr) - 16;
+    int cw = avail / p;
+    int col = i % p, row = i / p;
+    int gx = cr.x + fm_sw(cr) + 8 + col * cw;
+    int gy = fm_grid_top(cr) + 12 + (row - fm_scroll) * 88;
+    return (struct gfx_rect){gx, gy, cw - 10, 78};
+}
+static int fm_vis_rows(struct gfx_rect cr)
+{
+    int h = fm_grid_bot(cr) - fm_grid_top(cr) - 8;
+    int r = h / 88;
+    return r < 1 ? 1 : r;
+}
+
+static void fm_folder_icon(int fx, int fy, u32 fc)
+{
+    gfx_roundrect((struct gfx_rect){fx, fy, 58, 44}, fc, 5);
+    gfx_roundrect((struct gfx_rect){fx, fy - 6, 26, 9}, fc, 3);
+    gfx_blend((struct gfx_rect){fx + 3, fy + 3, 52, 14}, 0xFFFFFFu, 22);
+    gfx_fill((struct gfx_rect){fx + 3, fy + 38, 52, 1}, 0x000000u);
+}
+static void fm_doc_icon(int fx, int fy, u32 col)
+{
+    gfx_roundrect((struct gfx_rect){fx, fy, 40, 48}, 0xFFFFFFu, 4);
+    gfx_rect_draw((struct gfx_rect){fx, fy, 40, 48}, 0xD0D0D6u, 1);
+    gfx_fill((struct gfx_rect){fx + 28, fy, 12, 12}, col);
+    for (int i = 0; i < 4; i++)
+        gfx_fill((struct gfx_rect){fx + 6, fy + 18 + i * 7, 26 - ((i & 1) ? 9 : 0), 2}, 0xB0B0B8u);
+}
+
+static void fm_draw_status(struct gfx_rect cr, int n)
+{
+    int y = fm_grid_bot(cr);
+    gfx_fill((struct gfx_rect){cr.x, y, cr.w, FM_STAT_H}, 0xF5F5F7u);
+    gfx_line(cr.x, y, cr.x + cr.w, y, 0xC8C8CDu);
+    char t[24]; int q = 0;
+    if (n >= 10) t[q++] = (char)('0' + (n / 10) % 10);
+    t[q++] = (char)('0' + n % 10);
+    t[q++] = ' ';
+    const char *cn = "个项目";
+    for (int k = 0; cn[k]; k++) t[q++] = cn[k];
+    t[q] = 0;
+    gfx_text(cr.x + 12, y + 3, t, 0x8E8E93u, 0xFFFFFFFFu);
+    if (fm_notice[0])
+        gfx_text(cr.x + 96, y + 3, fm_notice, fm_del_armed ? C_RED : 0x0A84FFu, 0xFFFFFFFFu);
+    else if (fm_overlong)
+        gfx_text(cr.x + 96, y + 3, "路径过长", C_RED, 0xFFFFFFFFu);
+    gfx_text(cr.x + cr.w - 76, y + 3, "图标视图", 0x8E8E93u, 0xFFFFFFFFu);
+}
 
 static void fm_draw(struct gfx_rect cr, int f, int w)
 {
-    (void)f;(void)w;
+    (void)f; (void)w;
+    fm_load();
     gfx_clip_push(cr);
-    if (fm_overlong)
-        gfx_text(cr.x + 10, cr.y + 6, "路径过长，已拒绝进入（上限 160 字节）", C_RED, C_TRANSP);
-    else
-        gfx_text(cr.x + 10, cr.y + 6, fm_path, C_WIN_TEXT, C_TRANSP);
-    if (fm_notice[0])
-        gfx_text(cr.x + cr.w - 16 - gfx_text_w(fm_notice), cr.y + 6,
-                 fm_notice, fm_del_armed ? C_RED : C_TEAL, C_TRANSP);
+    gfx_fill(cr, 0xFFFFFFu);
+    int sw = fm_sw(cr);
 
-    app_button(cr, fm_btn_x(0), FM_BTN_Y, FM_BTN_W, FM_BTN_H, "新建文件", C_BTN);
-    app_button(cr, fm_btn_x(1), FM_BTN_Y, FM_BTN_W, FM_BTN_H, "新建目录", C_BTN);
-    app_button(cr, fm_btn_x(2), FM_BTN_Y, FM_BTN_W, FM_BTN_H,
-               fm_del_armed ? "确认删除" : "删除", fm_del_armed ? C_RED : C_BTN);
-
-    int y0 = cr.y + 54, rowh = 20;
-    gfx_rect_draw((struct gfx_rect){cr.x+8, cr.y+48, cr.w-16, cr.h-56},
-                  GFX_RGB(200,210,224),1);
-    int ino = fs_lookup(fm_path);
-    int has_up = my_strcmp_eq(fm_path, "/") ? 0 : 1;
-    if (has_up)
-        gfx_text(cr.x + 16, y0, ".. (上级)", C_VIOLET, C_TRANSP);
-    if (ino > 0) {
-        struct fm_draw_ctx ctx;
-        ctx.cr = cr; ctx.y0 = y0; ctx.rowh = rowh;
-        ctx.scroll = fm_scroll; ctx.has_up = has_up; ctx.cnt = 0;
-        fs_list(ino, fm_draw_cb, &ctx);
+    /* 侧边栏 */
+    gfx_fill((struct gfx_rect){cr.x, cr.y, sw, cr.h}, 0xEFEFF3u);
+    gfx_text(cr.x + 14, cr.y + 10, "个人收藏", 0x8E8E93u, 0xFFFFFFFFu);
+    for (int i = 0; i < 8; i++) {
+        struct gfx_rect rr = fm_side_row(cr, i);
+        if (my_strcmp_eq(fm_path, FM_SIDE_PATH[i])) gfx_roundrect(rr, 0xD2D2D8u, 5);
+        u32 ic = (i == 0) ? 0x007AFFu : (i == 7) ? 0x5AC8FAu : (i & 1) ? 0x4FA3F7u : 0xFF9F0Au;
+        gfx_roundrect((struct gfx_rect){rr.x + 8, rr.y + 5, 12, 12}, ic, 3);
+        gfx_text(rr.x + 26, rr.y + 3, FM_SIDE_NAME[i], 0x1D1D1Fu, 0xFFFFFFFFu);
     }
+    gfx_fill((struct gfx_rect){cr.x + sw, cr.y, 1, cr.h}, 0xC8C8CDu);
+
+    /* 工具栏 */
+    gfx_fill((struct gfx_rect){cr.x + sw + 1, cr.y, cr.w - sw - 1, FM_TOOL_H}, 0xF5F5F7u);
+    int can_back = (fm_hist_i > 0);
+    int can_fwd = (fm_hist_i >= 0 && fm_hist_i < fm_hist_n - 1);
+    struct gfx_rect nb = fm_nav_rect(cr, 1), nf = fm_nav_rect(cr, 0);
+    gfx_filled_circle(nb.x + 11, nb.y + 11, 11, can_back ? 0xE2E2E6u : 0xEEEEF0u);
+    gfx_filled_circle(nf.x + 11, nf.y + 11, 11, can_fwd ? 0xE2E2E6u : 0xEEEEF0u);
+    gfx_text(nb.x + 6, nb.y + 3, "<", can_back ? 0x3A3A3Cu : 0xB8B8BCu, 0xFFFFFFFFu);
+    gfx_text(nf.x + 7, nf.y + 3, ">", can_fwd ? 0x3A3A3Cu : 0xB8B8BCu, 0xFFFFFFFFu);
+    {
+        int px = cr.x + sw + 68;
+        int pw = fm_btn_rect(cr, 0).x - 8 - px;
+        if (pw > 16) {
+            char pb[48];
+            const char *nm = fm_fit(fm_path, pw, pb, (int)sizeof pb);
+            gfx_clip_push((struct gfx_rect){px, cr.y + 9, pw, 22});
+            gfx_text(px, cr.y + 12, nm, 0x1D1D1Fu, 0xFFFFFFFFu);
+            gfx_clip_pop();
+        }
+    }
+    {
+        static const char *const bl[3] = {"新建文件", "新建目录", "删除"};
+        for (int k = 0; k < 3; k++) {
+            struct gfx_rect br = fm_btn_rect(cr, k);
+            u32 bg = (k == 2 && fm_del_armed) ? 0xD93A32u : 0xE4E4E8u;
+            u32 fg = (k == 2 && fm_del_armed) ? 0xFFFFFFu : 0x1D1D1Fu;
+            gfx_roundrect(br, bg, 4);
+            const char *lb = (k == 2 && fm_del_armed) ? "确认删除" : bl[k];
+            int tw = gfx_text_w(lb);
+            gfx_text(br.x + (br.w - tw) / 2, br.y + 3, lb, fg, 0xFFFFFFFFu);
+        }
+    }
+    gfx_line(cr.x + sw, cr.y + FM_TOOL_H, cr.x + cr.w, cr.y + FM_TOOL_H, 0xC8C8CDu);
+
+    /* 图标网格 */
+    {
+        int vis = fm_vis_rows(cr);
+        int rows = (fm_n + fm_perrow(cr) - 1) / fm_perrow(cr);
+        int maxs = rows - vis;
+        if (maxs < 0) maxs = 0;
+        if (fm_scroll > maxs) fm_scroll = maxs;
+        if (fm_scroll < 0) fm_scroll = 0;
+        for (int i = 0; i < fm_n; i++) {
+            struct gfx_rect cell = fm_cell(cr, i);
+            if (cell.y + cell.h <= fm_grid_top(cr) + 2) continue;
+            if (cell.y >= fm_grid_bot(cr) - 2) break;
+            int sel = (i == fm_sel);
+            if (sel)
+                gfx_roundrect((struct gfx_rect){cell.x - 5, cell.y - 4, cell.w + 10, cell.h + 4}, 0xCBE3FFu, 7);
+            if (fm_ents[i].isdir) {
+                u32 fc = (i & 1) ? 0x4FA3F7u : 0x6FC2F0u;
+                fm_folder_icon(cell.x + (cell.w - 58) / 2, cell.y + 12, fc);
+            } else {
+                fm_doc_icon(cell.x + (cell.w - 40) / 2, cell.y + 10,
+                            (i & 1) ? 0x8E8E93u : 0x4FA3F7u);
+            }
+            {
+                char nb2[48];
+                const char *nm = fm_fit(fm_ents[i].name, cell.w, nb2, (int)sizeof nb2);
+                int nw = gfx_text_w(nm);
+                gfx_clip_push((struct gfx_rect){cell.x, cell.y + 60, cell.w, 18});
+                gfx_text(cell.x + (cell.w - nw) / 2, cell.y + 62, nm, 0x1D1D1Fu, 0xFFFFFFFFu);
+                gfx_clip_pop();
+            }
+        }
+    }
+
+    fm_draw_status(cr, fm_n);
     gfx_clip_pop();
 }
 
@@ -1304,9 +1506,20 @@ static void fm_del(void)
     if (fm_full(full, sizeof full, fm_sel_name) < 0) { fm_say("路径过长"); return; }
     if (fs_unlink(full) == 0) {
         fm_say(fm_sel_isdir ? "已删目录" : "已删文件");
-        fm_sel = -1; fm_sel_name[0] = 0;
+        fm_sel = -1; fm_sel_name[0] = 0; fm_sel_isdir = 0;
     } else {
         fm_say("删不了（非空或权限）");
+    }
+    gfx_damage(full_screen());
+}
+
+static void fm_launch(const char *full)
+{
+    if (office_is_office_file(full) && office_open_path(full) == 0) {
+        open_app(A_OFFICE);
+    } else {
+        fm_copy(G_launch_path, full, PATH_CAP);
+        open_app(A_EDIT);
     }
     gfx_damage(full_screen());
 }
@@ -1314,57 +1527,78 @@ static void fm_del(void)
 static void fm_press(struct gfx_rect cr, int lx, int ly, int w)
 {
     (void)w;
-    /* 工具栏优先命中 */
-    if (app_hit(lx, ly, fm_btn_x(0), FM_BTN_Y, FM_BTN_W, FM_BTN_H)) {
-        fm_new("新建文件", ".txt", 0); gfx_damage(full_screen()); return;
-    }
-    if (app_hit(lx, ly, fm_btn_x(1), FM_BTN_Y, FM_BTN_W, FM_BTN_H)) {
-        fm_new("新建目录", "", 1); gfx_damage(full_screen()); return;
-    }
-    if (app_hit(lx, ly, fm_btn_x(2), FM_BTN_Y, FM_BTN_W, FM_BTN_H)) {
-        fm_del(); gfx_damage(full_screen()); return;
-    }
-    if (lx < 8 || lx > cr.w - 8 || ly < 54) return;
-    int row = fm_scroll + (ly - 54) / 20;
-    int ino = fs_lookup(fm_path);
-    int has_up = my_strcmp_eq(fm_path, "/") ? 0 : 1;
-    if (has_up && row == 0) {                 /* 上级目录 */
-        char tmp[PATH_CAP];
-        if (path_parent(tmp, sizeof tmp, fm_path) > 0) {
-            my_strcpy(fm_path, tmp); fm_scroll = 0; fm_overlong = 0;
-            fm_sel = -1; fm_sel_name[0] = 0; fm_del_armed = 0;
-        }
+    fm_load();
+    int ax = cr.x + lx, ay = cr.y + ly;
+    int sw = fm_sw(cr);
+
+    /* 侧边栏快捷位置 */
+    for (int i = 0; i < 8; i++) {
+        if (!gfx_hit(fm_side_row(cr, i), ax, ay)) continue;
+        if (fm_enter(FM_SIDE_PATH[i]) != 0) fm_say("目录不存在");
         gfx_damage(full_screen());
         return;
     }
-    int target = has_up ? row - 1 : row;
-    if (target < 0 || ino <= 0) return;
-    struct fm_find f = {.idx=0, .got=target};
-    fs_list(ino, fm_find_cb, &f);
-    if (f.ino <= 0) return;
-    char full[PATH_CAP];
-    if (fm_full(full, sizeof full, f.name) < 0) {   /* H1：超长拒绝，绝不越界写 */
-        fm_overlong = 1; gfx_damage(full_screen()); return;
+    /* 前进 / 后退 */
+    if (gfx_hit(fm_nav_rect(cr, 1), ax, ay)) {
+        if (fm_hist_i > 0) { fm_hist_i--; (void)fm_enter(fm_hist[fm_hist_i]); }
+        gfx_damage(full_screen());
+        return;
     }
-    fm_overlong = 0;
-    /* 选中态：删除按钮作用于最后一次点选的项；不改变原有单击行为 */
-    fm_sel = row;
-    {
-        int i = 0; while (f.name[i] && i < 63) { fm_sel_name[i] = f.name[i]; i++; }
-        fm_sel_name[i] = 0;
+    if (gfx_hit(fm_nav_rect(cr, 0), ax, ay)) {
+        if (fm_hist_i >= 0 && fm_hist_i < fm_hist_n - 1) { fm_hist_i++; (void)fm_enter(fm_hist[fm_hist_i]); }
+        gfx_damage(full_screen());
+        return;
     }
-    fm_sel_isdir = f.isdir;
-    fm_del_armed = 0;
-    if (f.isdir) {
-        my_strcpy(fm_path, full); fm_scroll = 0;   /* full 与 fm_path 同为 PATH_CAP */
-        fm_sel = -1; fm_sel_name[0] = 0;          /* 进目录后清空选中 */
-    } else {
-        my_strcpy(G_launch_path, full);            /* 两者同为 PATH_CAP */
-        open_app(A_EDIT);
+    /* 工具栏按钮 */
+    if (gfx_hit(fm_btn_rect(cr, 0), ax, ay)) {
+        fm_new("新建文件", ".txt", 0); gfx_damage(full_screen()); return;
     }
+    if (gfx_hit(fm_btn_rect(cr, 1), ax, ay)) {
+        fm_new("新建目录", "", 1); gfx_damage(full_screen()); return;
+    }
+    if (gfx_hit(fm_btn_rect(cr, 2), ax, ay)) {
+        fm_del(); gfx_damage(full_screen()); return;
+    }
+    if (ay < fm_grid_top(cr) || ay >= fm_grid_bot(cr)) return;
+    if (ax < cr.x + sw) return;
+
+    /* 图标网格：单击选中，600ms 内再点同一项双击打开 */
+    for (int i = 0; i < fm_n; i++) {
+        struct gfx_rect cell = fm_cell(cr, i);
+        if (!gfx_hit(cell, ax, ay)) continue;
+        char full[PATH_CAP];
+        if (fm_full(full, sizeof full, fm_ents[i].name) < 0) {
+            fm_overlong = 1; gfx_damage(full_screen()); return;
+        }
+        fm_overlong = 0;
+        u64 now = dsk_cntpct();
+        u64 frq = dsk_cntfrq(); if (!frq) frq = 62500000ull;
+        int dbl = (fm_dbl_idx == i) && ((now - fm_dbl_t) * 1000 / frq < 600);
+        fm_sel = i;
+        fm_copy(fm_sel_name, fm_ents[i].name, 64);
+        fm_sel_isdir = fm_ents[i].isdir;
+        fm_del_armed = 0;
+        if (dbl) {
+            fm_dbl_idx = -1;
+            if (fm_ents[i].isdir) (void)fm_enter(full);
+            else fm_launch(full);
+            gfx_damage(full_screen());
+            return;
+        }
+        fm_dbl_idx = i;
+        fm_dbl_t = now;
+        gfx_damage(full_screen());
+        return;
+    }
+}
+
+static void fm_scroll_h(int dy, int w)
+{
+    (void)w;
+    fm_scroll += (dy > 0 ? -1 : 1);
+    if (fm_scroll < 0) fm_scroll = 0;
     gfx_damage(full_screen());
 }
-static void fm_scroll_h(int dy, int w){ (void)w; fm_scroll += (dy>0?-3:3); if(fm_scroll<0) fm_scroll=0; gfx_damage(full_screen()); }
 
 /* —— 文本编辑器 / 查看器 ——
  * 第四十九轮：修两个真实缺陷（承接第四十八轮「b64 通道可传 2MB 中文文件」）
@@ -1685,10 +1919,18 @@ static void draw_topbar(struct gfx_rect r)
     gfx_fill((struct gfx_rect){0, TOPBAR_H - 2, w, 2}, C_BLUE);
     gfx_fill((struct gfx_rect){0, TOPBAR_H - 3, w, 1}, C_GLOW);   /* 分隔高光 */
     gfx_text(16, 11, "灵珑系统  LoongOS", C_WHITE, C_TRANSP);
-    const char *hint = "图形桌面 P4 · GUI 应用生态   |   Ctrl+Shift+F1 返回终端";
+    struct gfx_rect mb = mac_switch_rect();
+    const char *hint = "Ctrl+Shift+F1 返回终端";
     int hw = gfx_text_w(hint);
-    if (w - hw - 16 > 260)
-        gfx_text(w - hw - 16, 11, hint, C_ACCENT, C_TRANSP);
+    if (mb.x - hw - 14 > 240)
+        gfx_text(mb.x - hw - 14, 11, hint, C_ACCENT, C_TRANSP);
+    gfx_roundrect(mb, 0x2563EBu, 5);
+    gfx_rect_draw(mb, 0x60A5FAu, 1);
+    {
+        const char *lb = "切换到 macOS 桌面";
+        int tw = gfx_text_w(lb);
+        gfx_text(mb.x + (mb.w - tw) / 2, mb.y + 5, lb, C_WHITE, C_TRANSP);
+    }
 }
 
 static void draw_button_rect(struct gfx_rect r, const char *label, u32 bg, u32 fg)
@@ -2010,6 +2252,12 @@ static void handle_press(void)
         return;
     }
 
+    /* 71.0-perf2：顶栏右侧「切换到 macOS 桌面」按钮 */
+    if (gfx_hit(mac_switch_rect(), x, y)) {
+        G_menu_on = 0;
+        g_switch_mac = 1;
+        return;
+    }
     /* 1. 任务栏：开始按钮 */
     if (gfx_hit(start_rect(), x, y)) {
         G_menu_on = !G_menu_on;
@@ -2297,6 +2545,7 @@ void desktop_run(void)
         usb_kbd_poll();
         if (desktop_ring_peek_uart()) break;
         if (desktop_exit_requested()) break;
+        if (g_switch_mac) break;
 
         int input = 0, real_input = 0;
         char c;
@@ -2412,6 +2661,14 @@ void desktop_run(void)
         }
 #endif
     }
+}
+
+/* 71.0-perf2：供 kernel 层查询：上次经典桌面是否由顶栏「切换到 macOS 桌面」退出。 */
+int desktop_goto_mac(void)
+{
+    int v = g_switch_mac;
+    g_switch_mac = 0;
+    return v;
 }
 
 /* ============================================================================

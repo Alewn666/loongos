@@ -19,6 +19,7 @@
 #include "deskbridge.h" /* 69.0-desk：双桌面应用互通桥（经典 App 宿主 + MA_* 编号） */
 #include "deskextra.h"  /* 70.0-desk2：共享剪贴板 / 统一通知中心 / 窗口吸附 */
 #include "browser.h"    /* Safari 浏览器内核：HTTP / HTML / 本地文件与目录 */
+#include "office.h"     /* 71.0-perf2：.txt/.md/.log/.csv 默认用星办公打开 */
 
 extern void gfxterm_stop(void);   /* 退出桌面时关闭键盘捕获（gfxterm.h） */
 
@@ -914,15 +915,21 @@ static int finder_enter(const char *path)
     return 0;
 }
 
-/* 双击文件：在真终端里 cat 它（命令走 shell_dispatch_line，不是假输出） */
+/* 双击文件：.txt/.md/.log/.csv 默认交给星办公（Writer/Sheet）打开；
+   其他文件仍在真终端里 cat 它（命令走 shell_dispatch_line，不是假输出） */
 static void finder_open_file(const char *name)
 {
-    char full[128];
-    if (path_join(full, (int)sizeof full, g_fpath, name) < 0) return;
+    char fp[128];
+    if (path_join(fp, (int)sizeof fp, g_fpath, name) < 0) return;
+    if (office_is_office_file(fp) && office_open_path(fp) == 0) {
+        mac_dispatch(&g_ms, ME_LAUNCH, MA_CL_OFFICE, 0);
+        gfx_damage(full());
+        return;
+    }
     char cmd[160]; int q = 0;
     const char *pre = "cat ";
     for (int k = 0; pre[k] && q < 150; k++) cmd[q++] = pre[k];
-    for (int k = 0; full[k] && q < 158; k++) cmd[q++] = full[k];
+    for (int k = 0; fp[k] && q < 158; k++) cmd[q++] = fp[k];
     cmd[q] = 0;
     mac_dispatch(&g_ms, ME_DOCKCLICK, MA_TERMINAL, 0);
     gfxterm_exec(cmd);
@@ -2525,6 +2532,12 @@ static void spot_scan(void) {
 }
 static void spot_open_file(int i) {
     if (i < 0 || i >= g_spot_fcnt) return;
+    /* 71.0-perf2：.txt/.md/.log/.csv 默认用星办公打开，其余照旧进 Safari */
+    if (office_is_office_file(g_spot_files[i]) && office_open_path(g_spot_files[i]) == 0) {
+        mac_dispatch(&g_ms, ME_LAUNCH, MA_CL_OFFICE, 0);
+        gfx_damage(full());
+        return;
+    }
     mac_dispatch(&g_ms, ME_DOCKCLICK, MA_SAFARI, 0);
     safari_go(g_spot_files[i]);          /* 面板关闭由调用方负责，避免开关两次 */
 }

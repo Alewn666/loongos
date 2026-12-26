@@ -47,8 +47,13 @@ W, H = 800, 600
 A_FILES, A_EDIT = 8, 9
 ED_CAP = 4096
 BIG = 4300                      # > ED_CAP-1 = 4095，触发「文件太大」只读
-CN_PATH = "/cn.txt"
-BIG_PATH = "/big.txt"
+CN_PATH = "/home/cn.dat"
+BIG_PATH = "/home/big.dat"
+TXT_PATH = "/home/openme.txt"
+CSV_PATH = "/home/openme.csv"
+TXT_BODY = "hello office txt\n"
+CSV_BODY = "1,2,3\n4,5,6\n"
+A_OFFICE = 18
 
 OK = [0]
 FAIL = [0]
@@ -276,18 +281,89 @@ def close_edit(q):
     return False
 
 
-def open_file(q, crx, cry, target, maxrow=16):
-    """逐行点击列表，用 ed_path 判断是否打开了目标文件。
-    点中目录会进子目录 → 下一步先点 '..' 回根；点中文件会开编辑器 → 先关掉。"""
-    for j in range(maxrow):
-        close_edit(q)                              # 先关旧编辑器，ed_path 才不会残留误判
-        if q.rstr("fm_path") != "/":
-            q.click(crx + 100, cry + 62)           # '..' 第一行
-        q.click(crx + 100, cry + 62 + 20 * j)
-        ei, _ = find_win(q, A_EDIT)                # 点中文件才会新开编辑器窗口
-        if ei is not None and q.rstr("ed_path") == target:
-            return True, j
-    return False, -1
+def fm_fast_click(q, x, y, wait=0.12):
+    q.abs_move(x, y)
+    time.sleep(0.05)
+    q.btn(True)
+    time.sleep(0.06)
+    q.btn(False)
+    time.sleep(wait)
+
+
+def fm_geometry(crx, cry, crw, crh):
+    sw = 132 if crw >= 560 else 104
+    avail = crw - sw - 16
+    per = max(2, min(5, avail // 78))
+    cw = avail // per
+    return sw, per, cw
+
+
+def fm_enter_home(q, crx, cry, crw):
+    if q.rstr("fm_path") == "/home":
+        return True
+    sw, _, _ = fm_geometry(crx, cry, crw, 1)
+    fm_fast_click(q, crx + 6 + (sw - 12) // 2, cry + 31 + 24 + 11, 0.25)   # 侧栏「用户目录」
+    end = time.time() + 3
+    while time.time() < end:
+        if q.rstr("fm_path") == "/home":
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def fm_cell_xy(crx, cry, crw, crh, i):
+    sw, per, cw = fm_geometry(crx, cry, crw, crh)
+    col, row = i % per, i // per
+    x = crx + sw + 8 + col * cw + (cw - 10) // 2
+    y = cry + 40 + 12 + row * 88 + 39
+    if y + 39 > cry + crh - 22:
+        return None
+    return x, y
+
+
+def fm_select(q, crx, cry, crw, crh, target, maxcells=12):
+    """Finder 风格网格：单击选中，用 fm_sel_name 确认点中的是哪一项。"""
+    if not fm_enter_home(q, crx, cry, crw):
+        return False
+    for i in range(maxcells):
+        xy = fm_cell_xy(crx, cry, crw, crh, i)
+        if xy is None:
+            break
+        fm_fast_click(q, xy[0], xy[1], 0.12)
+        if q.rstr("fm_sel_name", 64) == target:
+            return True
+    return False
+
+
+def fm_open(q, crx, cry, crw, crh, target, want_app, maxcells=12):
+    """单击选中后 600ms 内再点一次 = 双击打开（目录进目录 / 文件按关联打开）。"""
+    if not fm_enter_home(q, crx, cry, crw):
+        return False, -1, None
+    for i in range(maxcells):
+        xy = fm_cell_xy(crx, cry, crw, crh, i)
+        if xy is None:
+            break
+        fm_fast_click(q, xy[0], xy[1], 0.12)
+        if q.rstr("fm_sel_name", 64) != target:
+            continue
+        fm_fast_click(q, xy[0], xy[1], 0.15)       # 第二次点击 → 双击
+        end = time.time() + 4
+        while time.time() < end:
+            wi, r = find_win(q, want_app)
+            if wi is not None:
+                return True, i, r
+            time.sleep(0.1)
+        return False, i, None
+    return False, -1, None
+
+
+def close_win(q, app_id):
+    wi, r = find_win(q, app_id)
+    if wi is not None:
+        q.click(r[0] + r[2] - 14, r[1] + 15)
+        time.sleep(0.35)
+        return True
+    return False
 
 
 def main():
@@ -329,6 +405,10 @@ def main():
         n2, t2 = b64_paste(ser, CN_PATH, cn)
         check("b64in 造中文小文件", n2 == len(cn),
               "写入 %d 字节（期望 %d）" % (n2, len(cn)))
+        n3, _ = b64_paste(ser, TXT_PATH, TXT_BODY.encode())
+        n4, _ = b64_paste(ser, CSV_PATH, CSV_BODY.encode())
+        check("b64in 造关联测试文件 .txt/.csv", n3 == len(TXT_BODY) and n4 == len(CSV_BODY),
+              "txt=%d csv=%d" % (n3, n4))
 
         sz0 = ser.stat_size(BIG_PATH)
         check("串口 stat 记录大文件原始大小", sz0 == BIG, "%d 字节" % sz0)
@@ -363,10 +443,22 @@ def main():
         if wi is None:
             raise RuntimeError("文件管理器未打开")
         crx, cry = r[0] + 1, r[1] + 28                    # 内容区左上
+        crw, crh = r[2] - 2, r[3] - 29
+        fm_shot = q.shot("00_fm_finder")
+        from PIL import Image as _Im
+        _im = _Im.open(fm_shot).convert("RGB")
+        # 侧栏与浅色工具栏像素（访达风格：非旧版深色文本列表）
+        check("文件管理器为 Finder 风格（侧栏 + 浅色工具栏 + 图标网格）",
+              _im.getpixel((crx + 10, cry + 40))[0] > 190 and
+              _im.getpixel((crx + 120, cry + 25))[0] > 190,
+              "sidebar=%s toolbar=%s" % (_im.getpixel((crx + 10, cry + 40)),
+                                          _im.getpixel((crx + 120, cry + 25))))
 
-        # 1) 大文件只读
-        got, row = open_file(q, crx, cry, BIG_PATH)
-        check("在文件管理器里点开大文件", got, "列表行 %d" % row)
+        # 1) 大文件（.dat 非星办公关联）进入编辑器只读
+        got, row, _er = fm_open(q, crx, cry, crw, crh, "big.dat", A_EDIT)
+        check("在文件管理器里双击打开大文件（.dat → 编辑器）", got, "格子 %d" % row)
+        check("双击打开的是目标文件 /home/big.dat", q.rstr("ed_path") == BIG_PATH,
+              "ed_path=%r" % q.rstr("ed_path"))
         ro = q.r32("ed_readonly")
         reason = q.r32("ed_ro_reason")
         rosize = q.r32("ed_ro_size")
@@ -393,8 +485,8 @@ def main():
         close_edit(q)
 
         # 2) 中文小文件只读
-        got2, row2 = open_file(q, crx, cry, CN_PATH)
-        check("在文件管理器里点开中文文件", got2, "列表行 %d" % row2)
+        got2, row2, _er = fm_open(q, crx, cry, crw, crh, "cn.dat", A_EDIT)
+        check("在文件管理器里双击打开中文文件（.dat → 编辑器）", got2, "格子 %d" % row2)
         ro2 = q.r32("ed_readonly")
         reason2 = q.r32("ed_ro_reason")
         check("中文文件进入只读（不插坏 UTF-8）", ro2 == 1 and reason2 == 2,
@@ -402,21 +494,43 @@ def main():
         q.shot("02_cn_readonly")
         close_edit(q)
 
-        # 3) 文件管理器新建文件
-        q.click(crx + 44, cry + 37)                        # 新建文件按钮中心
+        # 2b) 默认文件关联：.txt → 星办公 Writer；.csv → 星办公 Sheet
+        got3, row3, _or = fm_open(q, crx, cry, crw, crh, "openme.txt", A_OFFICE)
+        check("双击 .txt 默认用星办公打开（A_OFFICE 窗口）", got3, "格子 %d" % row3)
+        check("openme.txt 进入 Writer 标签且路径正确",
+              q.r32("g_office_tab") == 0 and q.rstr("g_office_wpath", 160) == TXT_PATH and
+              q.r32("g_office_wlen") == len(TXT_BODY),
+              "tab=%s path=%r wlen=%s" % (q.r32("g_office_tab"),
+              q.rstr("g_office_wpath", 160), q.r32("g_office_wlen")))
+        q.shot("02b_txt_in_office")
+        close_win(q, A_OFFICE)
+
+        got4, row4, _or = fm_open(q, crx, cry, crw, crh, "openme.csv", A_OFFICE)
+        check("双击 .csv 默认用星办公打开（A_OFFICE 窗口）", got4, "格子 %d" % row4)
+        vv = q.words(A["g_office_values"], 48)
+        check("openme.csv 进入 Sheet 标签并解析出 1,2,3/4,5,6",
+              q.r32("g_office_tab") == 1 and q.rstr("g_office_spath", 160) == CSV_PATH and
+              vv[0] == 1 and vv[1] == 2 and vv[2] == 3 and vv[6] == 4,
+              "tab=%s path=%r vals=%s" % (q.r32("g_office_tab"),
+              q.rstr("g_office_spath", 160), vv[:8]))
+        q.shot("02c_csv_in_office")
+        close_win(q, A_OFFICE)
+
+        # 3) 文件管理器新建文件（工具栏按钮：新建 / 目录 / 删除）
+        bx0 = crx + crw - 4 - (3 * 68 + 2 * 4)
+        fm_fast_click(q, bx0 + 34, cry + 20, 0.25)
         notice = q.rstr("fm_notice")
         check("新建文件按钮生效", "已建文件" in notice, "fm_notice=%r" % notice)
 
-        # 4) 删除二次确认：先点中一个文件（会开编辑器），关掉后用其选中态
-        open_file(q, crx, cry, CN_PATH)
-        close_edit(q)
+        # 4) 删除二次确认：先单击选中 cn.dat，再点两次删除
+        sel_ok = fm_select(q, crx, cry, crw, crh, "cn.dat")
         sel = q.r32("fm_sel")
-        check("点选文件后保留选中态", sel is not None and sel >= 0, "fm_sel=%s" % sel)
-        q.click(crx + 44 + 2 * 78, cry + 37)              # 删除按钮中心
+        check("点选文件后保留选中态", sel_ok and sel is not None and sel >= 0, "fm_sel=%s" % sel)
+        fm_fast_click(q, bx0 + 2 * 72 + 34, cry + 20, 0.25)   # 删除按钮中心
         armed1 = q.r32("fm_del_armed")
         check("删除第一次仅武装（二次确认）", armed1 == 1,
               "fm_del_armed=%s" % armed1)
-        q.click(crx + 44 + 2 * 78, cry + 37)
+        fm_fast_click(q, bx0 + 2 * 72 + 34, cry + 20, 0.25)
         armed2 = q.r32("fm_del_armed")
         notice2 = q.rstr("fm_notice")
         check("删除第二次真删且解除武装", armed2 == 0 and "已删" in notice2,

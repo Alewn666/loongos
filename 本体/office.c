@@ -22,6 +22,7 @@
  * ==========================================================================*/
 #include "loongos.h"
 #include "fs.h"
+#include "path.h"
 #include <stdint.h>
 #include "gfx.h"
 #include "gfx_draw.h"
@@ -66,6 +67,10 @@
 #define OFF_TOOL_W  52
 #define OFF_TOOL_S  58
 
+#define OFF_DEF_WPATH "/home/office_writer.txt"
+#define OFF_DEF_SPATH "/home/office_sheet.csv"
+#define OFF_SAV_MAXDIR 12
+
 struct off_cell { char txt[OFF_SCELL]; };
 
 static struct {
@@ -78,6 +83,7 @@ static struct {
     char *wbuf;
     int   wlen;
     int   wscroll;              /* 从末尾向上滚的行数 */
+    char  wpath[PATH_CAP];      /* 当前保存/打开路径（可通过「另存为」更换） */
     /* ---- Sheet ---- */
     struct off_cell *cells;
     char *csv;
@@ -85,6 +91,16 @@ static struct {
     int   sedit;                /* 正在编辑选中格 */
     char  sedit_buf[OFF_SCELL];
     int   sedit_len;
+    char  spath[PATH_CAP];
+    /* ---- 另存为：保存位置选择对话框 ---- */
+    int   sav_open;
+    int   sav_tab;              /* 0=文字 1=表格 */
+    char  sav_dir[PATH_CAP];
+    char  sav_name[64];
+    int   sav_name_len;
+    int   sav_scroll;
+    char  sav_msg[40];
+    int   sav_msg_kind;
     /* ---- Slides ---- */
     int   slide;
     int   playing;
@@ -98,6 +114,14 @@ volatile int g_office_sedit;
 volatile int g_office_slide, g_office_playing;
 volatile unsigned int g_office_wbuf_addr;
 volatile int g_office_values[OFF_SROWS * OFF_SCOLS];   /* 表格每格求值结果 */
+/* 保存位置 / 文件关联诊断（测试读内存；不进 help/菜单） */
+volatile int g_office_sav_open;
+volatile int g_office_sav_tab;
+volatile char g_office_wpath[PATH_CAP];
+volatile char g_office_spath[PATH_CAP];
+volatile char g_office_sav_dir[PATH_CAP];
+volatile char g_office_sav_name[64];
+volatile int g_office_last_open_mode;  /* 1=星办公按 .txt/.md/.log 打开，2=按 .csv 打开 */
 
 static void off_sync(void)
 {
@@ -109,6 +133,14 @@ static void off_sync(void)
     g_office_slide = g_off.slide;
     g_office_playing = g_off.playing;
     g_office_wbuf_addr = (unsigned int)(unsigned long)g_off.wbuf;
+    g_office_sav_open = g_off.sav_open;
+    g_office_sav_tab = g_off.sav_tab;
+    for (int i = 0; i < PATH_CAP; i++) {
+        g_office_wpath[i] = (volatile char)g_off.wpath[i];
+        g_office_spath[i] = (volatile char)g_off.spath[i];
+        g_office_sav_dir[i] = (volatile char)g_off.sav_dir[i];
+    }
+    for (int i = 0; i < 64; i++) g_office_sav_name[i] = (volatile char)g_off.sav_name[i];
 }
 
 /* ---- 小工具（不引 libc；与 desktop.c 的 my_* 同风格） ---- */
@@ -294,6 +326,9 @@ static void off_ensure(void)
     g_off.slide = 0;
     g_off.playing = 0;
     g_off.msg[0] = 0;
+    off_copy_n(g_off.wpath, OFF_DEF_WPATH, PATH_CAP);
+    off_copy_n(g_off.spath, OFF_DEF_SPATH, PATH_CAP);
+    g_off.sav_open = 0;
     off_reset_doc();
     off_sheet_demo();
 }
@@ -348,7 +383,7 @@ static void off_draw_top(struct gfx_rect c)
 static void off_w_save(void)
 {
     if (!g_off.wbuf) return;
-    if (off_fs_write("/home/office_writer.txt", g_off.wbuf, g_off.wlen) == 0)
+    if (off_fs_write(g_off.wpath, g_off.wbuf, g_off.wlen) == 0)
         off_msg("已保存", 1);
     else
         off_msg("保存失败", 2);
@@ -357,7 +392,7 @@ static void off_w_save(void)
 static void off_w_open(void)
 {
     if (!g_off.wbuf) return;
-    int n = off_fs_read("/home/office_writer.txt", g_off.wbuf, OFF_WCAP);
+    int n = off_fs_read(g_off.wpath, g_off.wbuf, OFF_WCAP);
     if (n < 0) { off_msg("没有已保存文档", 2); return; }
     g_off.wlen = n;
     g_off.wscroll = 0;
@@ -370,6 +405,7 @@ static void off_w_new(void)
     g_off.wbuf[0] = 0;
     g_off.wlen = 0;
     g_off.wscroll = 0;
+    off_copy_n(g_off.wpath, OFF_DEF_WPATH, PATH_CAP);
     off_msg("已新建", 1);
 }
 
@@ -401,8 +437,16 @@ static void off_draw_writer(struct gfx_rect c)
     off_draw_btn_rect(off_tool_rect(c, 0), "新建", 0);
     off_draw_btn_rect(off_tool_rect(c, 1), "打开", 0);
     off_draw_btn_rect(off_tool_rect(c, 2), "保存", 1);
-    gfx_text(b0.x + 3 * OFF_TOOL_S + 4, c.y + OFF_TOOL_Y + 3,
-             "/home/office_writer.txt", OC_DIM, OC_TRANS);
+    off_draw_btn_rect(off_tool_rect(c, 3), "另存为", 0);
+    {
+        struct gfx_rect pt = {b0.x + 4 * OFF_TOOL_S + 4, c.y + OFF_TOOL_Y + 3,
+                              c.x + c.w - 8 - (b0.x + 4 * OFF_TOOL_S + 4), 16};
+        if (pt.w > 16) {
+            gfx_clip_push(pt);
+            gfx_text(pt.x, pt.y, g_off.wpath, OC_DIM, OC_TRANS);
+            gfx_clip_pop();
+        }
+    }
 
     struct gfx_rect box = {c.x + 8, c.y + 66, c.w - 16, c.h - 88};
     if (box.h < 40) box.h = 40;
@@ -465,7 +509,7 @@ static void off_draw_writer(struct gfx_rect c)
 
     /* 底部提示 */
     if (box.y + box.h + 2 < c.y + c.h)
-        gfx_text(c.x + 10, box.y + box.h + 2, "Ctrl+S 保存 · Ctrl+O 打开 · 滚轮上翻", OC_DIM, OC_TRANS);
+        gfx_text(c.x + 10, box.y + box.h + 2, "Ctrl+S 保存 · Ctrl+O 打开 · 另存为可选保存位置 · 滚轮上翻", OC_DIM, OC_TRANS);
 }
 
 static void off_w_key(unsigned char c)
@@ -693,7 +737,7 @@ static struct off_geom off_sheet_geom(struct gfx_rect c)
 
 static struct gfx_rect off_fbar_rect(struct gfx_rect c)
 {
-    int x = c.x + 8 + 3 * OFF_TOOL_S + 4;
+    int x = c.x + 8 + 4 * OFF_TOOL_S + 4;
     int w = c.x + c.w - 8 - x;
     if (w < 40) w = 40;
     return (struct gfx_rect){x, c.y + OFF_TOOL_Y, w, OFF_TOOL_H};
@@ -709,10 +753,9 @@ static void off_sheet_commit(void)
     if (g_off.sr < OFF_SROWS - 1) g_off.sr++;
 }
 
-static void off_sheet_save(void)
+static int off_sheet_build_csv(char *b)
 {
-    char *b = g_off.csv;
-    if (!b) return;
+    if (!b || !g_off.cells) return 0;
     int n = 0;
     for (int r = 0; r < OFF_SROWS; r++) {
         for (int c = 0; c < OFF_SCOLS; c++) {
@@ -722,15 +765,12 @@ static void off_sheet_save(void)
         }
     }
     b[n] = 0;
-    if (off_fs_write("/home/office_sheet.csv", b, n) == 0) off_msg("已保存", 1);
-    else off_msg("保存失败", 2);
+    return n;
 }
 
-static void off_sheet_open(void)
+static void off_sheet_parse_csv(int n)
 {
-    int n = off_fs_read("/home/office_sheet.csv", g_off.csv, OFF_CSV);
-    if (n < 0) { off_msg("没有已保存表格", 2); return; }
-    off_sheet_clear();
+    if (!g_off.cells || !g_off.csv) return;
     int r = 0, c = 0;
     for (int i = 0; i <= n; i++) {
         char ch = (i < n) ? g_off.csv[i] : '\n';
@@ -749,7 +789,274 @@ static void off_sheet_open(void)
             }
         }
     }
+}
+
+static void off_sheet_save(void)
+{
+    char *b = g_off.csv;
+    if (!b) return;
+    int n = off_sheet_build_csv(b);
+    if (off_fs_write(g_off.spath, b, n) == 0) off_msg("已保存", 1);
+    else off_msg("保存失败", 2);
+}
+
+static void off_sheet_open(void)
+{
+    int n = off_fs_read(g_off.spath, g_off.csv, OFF_CSV);
+    if (n < 0) { off_msg("没有已保存表格", 2); return; }
+    off_sheet_clear();
+    off_sheet_parse_csv(n);
     off_msg("已打开", 1);
+}
+
+/* ============================================================================
+ * 另存为：保存位置选择对话框
+ * 目录浏览器（点击进入子目录 / 上级 / 快捷位置）+ 可编辑 ASCII 文件名；
+ * 确认后写入目标路径并把它记为当前文档的保存/打开路径。
+ * ==========================================================================*/
+struct off_sav_ls { char names[OFF_SAV_MAXDIR][64]; int n; };
+
+static void off_sav_ls_cb(const struct dirent *d, int ino, void *arg)
+{
+    struct off_sav_ls *l = arg;
+    if (!d || d->inum == 0 || !d->name[0]) return;
+    if (d->name[0] == '.' && (d->name[1] == 0 || (d->name[1] == '.' && d->name[2] == 0))) return;
+    if (!fs_isdir(ino)) return;
+    if (l->n >= OFF_SAV_MAXDIR) return;
+    off_copy_n(l->names[l->n], d->name, 64);
+    l->n++;
+}
+
+static void off_sav_list(const char *dir, struct off_sav_ls *l)
+{
+    l->n = 0;
+    int ino = fs_lookup(dir);
+    if (ino > 0 && fs_isdir(ino)) fs_list(ino, off_sav_ls_cb, l);
+}
+
+static struct gfx_rect off_sav_panel(struct gfx_rect cr)
+{
+    int w = 380, h = 300;
+    if (w > cr.w - 20) w = cr.w - 20;
+    if (h > cr.h - 28) h = cr.h - 28;
+    if (w < 220) w = 220;
+    if (h < 200) h = 200;
+    return (struct gfx_rect){cr.x + (cr.w - w) / 2, cr.y + (cr.h - h) / 2, w, h};
+}
+static struct gfx_rect off_sav_up_rect(struct gfx_rect p)
+{ return (struct gfx_rect){p.x + p.w - 12 - 46, p.y + 28, 46, 22}; }
+static struct gfx_rect off_sav_path_rect(struct gfx_rect p)
+{ return (struct gfx_rect){p.x + 12, p.y + 28, p.w - 24 - 52, 22}; }
+static struct gfx_rect off_sav_quick_rect(struct gfx_rect p, int i)
+{
+    int w = (p.w - 24 - 3 * 4) / 4;
+    return (struct gfx_rect){p.x + 12 + i * (w + 4), p.y + 54, w, 22};
+}
+static struct gfx_rect off_sav_list_rect(struct gfx_rect p)
+{ return (struct gfx_rect){p.x + 12, p.y + 82, p.w - 24, p.h - 82 - 100}; }
+static struct gfx_rect off_sav_file_rect(struct gfx_rect p)
+{ return (struct gfx_rect){p.x + 68, p.y + p.h - 80, p.w - 80, 24}; }
+static struct gfx_rect off_sav_cancel_rect(struct gfx_rect p)
+{ return (struct gfx_rect){p.x + p.w - 12 - 56 - 8 - 92, p.y + p.h - 34, 56, 24}; }
+static struct gfx_rect off_sav_ok_rect(struct gfx_rect p)
+{ return (struct gfx_rect){p.x + p.w - 12 - 92, p.y + p.h - 34, 92, 24}; }
+
+static void off_sav_say(const char *m)
+{
+    off_copy_n(g_off.sav_msg, m, (int)sizeof g_off.sav_msg);
+    g_off.sav_msg_kind = 2;
+}
+
+static void off_open_save_dialog(void)
+{
+    if (g_off.tab > 1) return;
+    g_off.sav_tab = g_off.tab;
+    const char *path = (g_off.tab == 1) ? g_off.spath : g_off.wpath;
+    int last = -1;
+    for (int i = 0; path[i]; i++) if (path[i] == '/') last = i;
+    if (last <= 0) {
+        off_copy_n(g_off.sav_dir, "/", PATH_CAP);
+    } else {
+        int k = 0;
+        while (k < last && k < PATH_CAP - 1) { g_off.sav_dir[k] = path[k]; k++; }
+        g_off.sav_dir[k] = 0;
+    }
+    const char *nm = (last >= 0) ? path + last + 1 : path;
+    off_copy_n(g_off.sav_name, nm, (int)sizeof g_off.sav_name);
+    g_off.sav_name_len = off_strlen(g_off.sav_name);
+    g_off.sav_scroll = 0;
+    g_off.sav_msg[0] = 0;
+    g_off.sav_msg_kind = 0;
+    g_off.sav_open = 1;
+}
+
+static void off_sav_commit(void)
+{
+    if (g_off.sav_name_len <= 0) { off_sav_say("请输入文件名"); return; }
+    char nm[80];
+    off_copy_n(nm, g_off.sav_name, (int)sizeof nm);
+    int hasdot = 0;
+    for (int i = 0; nm[i]; i++) if (nm[i] == '.') hasdot = 1;
+    if (!hasdot) {
+        const char *ext = (g_off.sav_tab == 1) ? ".csv" : ".txt";
+        int l = off_strlen(nm);
+        for (int i = 0; ext[i] && l < (int)sizeof(nm) - 1; i++) nm[l++] = ext[i];
+        nm[l] = 0;
+    }
+    char full[PATH_CAP];
+    if (path_join(full, PATH_CAP, g_off.sav_dir, nm) < 0) { off_sav_say("路径过长"); return; }
+    int di = fs_lookup(g_off.sav_dir);
+    if (di <= 0 || !fs_isdir(di)) { off_sav_say("目录不存在"); return; }
+    char *data;
+    int n;
+    if (g_off.sav_tab == 1) { data = g_off.csv; n = off_sheet_build_csv(data); }
+    else { data = g_off.wbuf; n = g_off.wlen; }
+    if (!data || off_fs_write(full, data, n) != 0) { off_sav_say("保存失败"); return; }
+    if (g_off.sav_tab == 1) off_copy_n(g_off.spath, full, PATH_CAP);
+    else off_copy_n(g_off.wpath, full, PATH_CAP);
+    g_off.sav_open = 0;
+    off_msg("已保存", 1);
+}
+
+static void off_draw_save_dialog(struct gfx_rect cr)
+{
+    gfx_blend(cr, 0x000000, 90);
+    struct gfx_rect p = off_sav_panel(cr);
+    gfx_roundrect(p, 0xB8BCC4u, 8);
+    gfx_roundrect((struct gfx_rect){p.x + 1, p.y + 1, p.w - 2, p.h - 2}, OC_WHITE, 7);
+
+    gfx_text(p.x + 12, p.y + 7, "选择保存位置", OC_TEXT, OC_TRANS);
+    {
+        const char *tp = (g_off.sav_tab == 1) ? "表格" : "文字";
+        int tw = gfx_text_w(tp);
+        gfx_text(p.x + p.w - 12 - tw, p.y + 7, tp, OC_BLUE, OC_TRANS);
+    }
+    /* 当前目录路径 + 上级按钮 */
+    struct gfx_rect pr = off_sav_path_rect(p);
+    gfx_fill(pr, OC_PANEL);
+    gfx_rect_draw(pr, OC_LINE, 1);
+    gfx_clip_push(pr);
+    gfx_text(pr.x + 4, pr.y + 3, g_off.sav_dir, OC_TEXT, OC_TRANS);
+    gfx_clip_pop();
+    struct gfx_rect ur = off_sav_up_rect(p);
+    gfx_roundrect(ur, OC_PANEL2, 4);
+    gfx_text(ur.x + 8, ur.y + 3, "上级", OC_TEXT, OC_TRANS);
+
+    /* 快捷位置 */
+    static const char *const ql[4] = {"根目录", "用户目录", "下载", "临时文件"};
+    for (int i = 0; i < 4; i++) {
+        struct gfx_rect qr = off_sav_quick_rect(p, i);
+        gfx_roundrect(qr, OC_PANEL, 4);
+        int tw = gfx_text_w(ql[i]);
+        int tx = qr.x + (qr.w - tw) / 2;
+        if (tx < qr.x + 2) tx = qr.x + 2;
+        gfx_clip_push(qr);
+        gfx_text(tx, qr.y + 3, ql[i], OC_TEXT, OC_TRANS);
+        gfx_clip_pop();
+    }
+
+    /* 子目录列表 */
+    struct gfx_rect lb = off_sav_list_rect(p);
+    gfx_fill(lb, 0xF8FAFCu);
+    gfx_rect_draw(lb, OC_LINE, 1);
+    struct off_sav_ls ls;
+    off_sav_list(g_off.sav_dir, &ls);
+    int vis = lb.h / 22;
+    if (vis < 1) vis = 1;
+    if (g_off.sav_scroll > ls.n - vis) g_off.sav_scroll = ls.n - vis;
+    if (g_off.sav_scroll < 0) g_off.sav_scroll = 0;
+    if (ls.n == 0) {
+        gfx_text(lb.x + 10, lb.y + 8, "无子目录", OC_DIM, OC_TRANS);
+    } else {
+        gfx_clip_push(lb);
+        for (int i = 0; i < vis && g_off.sav_scroll + i < ls.n; i++) {
+            int row = g_off.sav_scroll + i;
+            int yy = lb.y + i * 22;
+            gfx_roundrect((struct gfx_rect){lb.x + 5, yy + 5, 12, 10}, 0x4FA3F7u, 2);
+            gfx_text(lb.x + 24, yy + 3, ls.names[row], OC_TEXT, OC_TRANS);
+        }
+        gfx_clip_pop();
+    }
+
+    /* 文件名 */
+    struct gfx_rect fr = off_sav_file_rect(p);
+    gfx_text(p.x + 12, fr.y + 4, "文件名", OC_TEXT, OC_TRANS);
+    gfx_fill(fr, OC_WHITE);
+    gfx_rect_draw(fr, OC_BLUE, 1);
+    gfx_clip_push(fr);
+    gfx_text(fr.x + 4, fr.y + 4, g_off.sav_name, OC_TEXT, OC_TRANS);
+    int cw = gfx_text_w(g_off.sav_name);
+    gfx_fill((struct gfx_rect){fr.x + 4 + cw, fr.y + 4, 2, 16}, OC_BLUE);
+    gfx_clip_pop();
+
+    /* 提示 / 错误 */
+    if (g_off.sav_msg[0])
+        gfx_text(p.x + 12, p.y + p.h - 50, g_off.sav_msg, 0xDC2626u, OC_TRANS);
+    else
+        gfx_text(p.x + 12, p.y + p.h - 50, "输入文件名 · Enter 保存 · Esc 取消", OC_DIM, OC_TRANS);
+
+    off_draw_btn_rect(off_sav_cancel_rect(p), "取消", 0);
+    off_draw_btn_rect(off_sav_ok_rect(p), "保存到这里", 1);
+}
+
+static void off_sav_press(struct gfx_rect cr, int ax, int ay)
+{
+    struct gfx_rect p = off_sav_panel(cr);
+    if (!gfx_hit(p, ax, ay)) { g_off.sav_open = 0; return; }
+    if (gfx_hit(off_sav_cancel_rect(p), ax, ay)) { g_off.sav_open = 0; return; }
+    if (gfx_hit(off_sav_ok_rect(p), ax, ay)) { off_sav_commit(); return; }
+    if (gfx_hit(off_sav_up_rect(p), ax, ay)) {
+        char up[PATH_CAP];
+        if (path_parent(up, (int)sizeof up, g_off.sav_dir) > 0) {
+            off_copy_n(g_off.sav_dir, up, PATH_CAP);
+            g_off.sav_scroll = 0; g_off.sav_msg[0] = 0;
+        }
+        return;
+    }
+    static const char *const qp[4] = {"/", "/home", "/home/downloads", "/tmp"};
+    for (int i = 0; i < 4; i++) {
+        if (!gfx_hit(off_sav_quick_rect(p, i), ax, ay)) continue;
+        int ino = fs_lookup(qp[i]);
+        if (ino > 0 && fs_isdir(ino)) {
+            off_copy_n(g_off.sav_dir, qp[i], PATH_CAP);
+            g_off.sav_scroll = 0; g_off.sav_msg[0] = 0;
+        } else off_sav_say("目录不存在");
+        return;
+    }
+    struct gfx_rect lb = off_sav_list_rect(p);
+    if (gfx_hit(lb, ax, ay)) {
+        int row = g_off.sav_scroll + (ay - lb.y) / 22;
+        struct off_sav_ls ls;
+        off_sav_list(g_off.sav_dir, &ls);
+        if (row >= 0 && row < ls.n) {
+            char nxt[PATH_CAP];
+            if (path_join(nxt, PATH_CAP, g_off.sav_dir, ls.names[row]) > 0) {
+                off_copy_n(g_off.sav_dir, nxt, PATH_CAP);
+                g_off.sav_scroll = 0; g_off.sav_msg[0] = 0;
+            }
+        }
+    }
+}
+
+static void off_sav_key(unsigned char c)
+{
+    if (c == 27) { g_off.sav_open = 0; return; }
+    if (c == '\n' || c == '\r') { off_sav_commit(); return; }
+    if (c == '\b' || c == 0x7f) {
+        if (g_off.sav_name_len > 0) {
+            g_off.sav_name_len--;
+            g_off.sav_name[g_off.sav_name_len] = 0;
+        }
+        g_off.sav_msg[0] = 0;
+        return;
+    }
+    if (c >= 0x20 && c < 0x7f && c != '/' && c != '\\') {
+        if (g_off.sav_name_len < (int)sizeof(g_off.sav_name) - 1) {
+            g_off.sav_name[g_off.sav_name_len++] = (char)c;
+            g_off.sav_name[g_off.sav_name_len] = 0;
+            g_off.sav_msg[0] = 0;
+        }
+    }
 }
 
 static void off_draw_sheet(struct gfx_rect c)
@@ -757,6 +1064,7 @@ static void off_draw_sheet(struct gfx_rect c)
     off_draw_btn_rect(off_tool_rect(c, 0), "新建", 0);
     off_draw_btn_rect(off_tool_rect(c, 1), "打开", 0);
     off_draw_btn_rect(off_tool_rect(c, 2), "保存", 1);
+    off_draw_btn_rect(off_tool_rect(c, 3), "另存为", 0);
 
     struct gfx_rect fb = off_fbar_rect(c);
     gfx_fill(fb, OC_WHITE);
@@ -979,6 +1287,64 @@ static void off_slides_key(unsigned char c)
 }
 
 /* ============================================================================
+ * 文件关联：默认用星办公打开 .txt/.md/.log（Writer）与 .csv（Sheet）
+ * ==========================================================================*/
+static int off_ext_eq(const char *path, const char *ext)
+{
+    if (!path || !ext) return 0;
+    int pl = off_strlen(path), el = off_strlen(ext);
+    if (pl < el) return 0;
+    const char *p = path + pl - el;
+    for (int i = 0; i < el; i++) {
+        char a = p[i], b = ext[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+int office_is_office_file(const char *path)
+{
+    return off_ext_eq(path, ".txt") || off_ext_eq(path, ".md") ||
+           off_ext_eq(path, ".log") || off_ext_eq(path, ".csv");
+}
+
+int office_open_path(const char *path)
+{
+    if (!office_is_office_file(path)) return -1;
+    off_ensure();
+    if (g_off.oom || !g_off.wbuf || !g_off.cells || !g_off.csv) return -1;
+    int csv = off_ext_eq(path, ".csv");
+    int n = csv ? off_fs_read(path, g_off.csv, OFF_CSV)
+                : off_fs_read(path, g_off.wbuf, OFF_WCAP);
+    if (n < 0) return -1;
+    g_off.sav_open = 0;
+    g_off.sav_msg[0] = 0;
+    g_off.sedit = 0; g_off.sedit_len = 0; g_off.sedit_buf[0] = 0;
+    g_off.playing = 0;
+    g_off.msg[0] = 0;
+    if (csv) {
+        off_sheet_clear();
+        off_sheet_parse_csv(n);
+        off_copy_n(g_off.spath, path, PATH_CAP);
+        g_off.tab = 1;
+        g_office_last_open_mode = 2;
+    } else {
+        g_off.wlen = n;
+        g_off.wscroll = 0;
+        g_off.wbuf[n] = 0;
+        off_copy_n(g_off.wpath, path, PATH_CAP);
+        g_off.tab = 0;
+        g_office_last_open_mode = 1;
+    }
+    off_msg("已打开", 1);
+    off_sync();
+    off_damage();
+    return 0;
+}
+
+/* ============================================================================
  * 对外入口（经典桌面 App 回调 + macOS 托管）
  * ==========================================================================*/
 static void off_do_init(int win) { (void)win; off_ensure(); }
@@ -999,6 +1365,7 @@ static void off_do_draw(struct gfx_rect cr, int focused, int win)
     if (g_off.tab == 0) off_draw_writer(cr);
     else if (g_off.tab == 1) off_draw_sheet(cr);
     else off_draw_slides(cr);
+    if (g_off.sav_open) off_draw_save_dialog(cr);
     gfx_clip_pop();
 }
 
@@ -1008,6 +1375,8 @@ static void off_do_press(struct gfx_rect cr, int lx, int ly, int win)
     off_ensure();
     if (g_off.oom || !g_off.wbuf || !g_off.cells) return;
     int ax = cr.x + lx, ay = cr.y + ly;
+
+    if (g_off.sav_open) { off_sav_press(cr, ax, ay); return; }
 
     for (int i = 0; i < OFF_NTAB; i++) {
         struct gfx_rect tr = off_tab_rect(cr, i);
@@ -1032,13 +1401,18 @@ static void off_do_press(struct gfx_rect cr, int lx, int ly, int win)
         if (gfx_hit(off_tool_rect(cr, 0), ax, ay)) { off_w_new(); off_damage(); return; }
         if (gfx_hit(off_tool_rect(cr, 1), ax, ay)) { off_w_open(); off_damage(); return; }
         if (gfx_hit(off_tool_rect(cr, 2), ax, ay)) { off_w_save(); off_damage(); return; }
+        if (gfx_hit(off_tool_rect(cr, 3), ax, ay)) { off_open_save_dialog(); off_damage(); return; }
         return;
     }
 
     if (g_off.tab == 1) {
-        if (gfx_hit(off_tool_rect(cr, 0), ax, ay)) { off_sheet_clear(); off_msg("已新建", 1); off_damage(); return; }
+        if (gfx_hit(off_tool_rect(cr, 0), ax, ay)) {
+            off_sheet_clear(); off_copy_n(g_off.spath, OFF_DEF_SPATH, PATH_CAP);
+            off_msg("已新建", 1); off_damage(); return;
+        }
         if (gfx_hit(off_tool_rect(cr, 1), ax, ay)) { off_sheet_open(); off_damage(); return; }
         if (gfx_hit(off_tool_rect(cr, 2), ax, ay)) { off_sheet_save(); off_damage(); return; }
+        if (gfx_hit(off_tool_rect(cr, 3), ax, ay)) { off_open_save_dialog(); off_damage(); return; }
         struct gfx_rect fb = off_fbar_rect(cr);
         if (gfx_hit(fb, ax, ay)) {
             if (!g_off.sedit) {
@@ -1109,6 +1483,7 @@ static void off_do_key(char c, int win)
     off_ensure();
     if (g_off.oom || !g_off.wbuf || !g_off.cells) return;
     unsigned char uc = (unsigned char)c;
+    if (g_off.sav_open) { off_sav_key(uc); off_damage(); return; }
     if (g_off.tab == 0) off_w_key(uc);
     else if (g_off.tab == 1) off_s_key(uc);
     else off_slides_key(uc);
@@ -1120,6 +1495,19 @@ static void off_do_scroll(int dy, int win)
     (void)win;
     off_ensure();
     if (g_off.oom || !g_off.wbuf || !g_off.cells || dy == 0) return;
+    if (g_off.sav_open) {
+        struct off_sav_ls ls;
+        off_sav_list(g_off.sav_dir, &ls);
+        int vis = (off_sav_list_rect(off_sav_panel((struct gfx_rect){0,0,gfx_width(),gfx_height()})).h) / 22;
+        if (vis < 1) vis = 1;
+        int mx = ls.n - vis;
+        if (mx < 0) mx = 0;
+        g_off.sav_scroll += (dy > 0) ? -1 : 1;
+        if (g_off.sav_scroll < 0) g_off.sav_scroll = 0;
+        if (g_off.sav_scroll > mx) g_off.sav_scroll = mx;
+        off_damage();
+        return;
+    }
     if (g_off.tab == 0) {
         if (!g_off.sedit && g_off.wscroll < 0) g_off.wscroll = 0;
         g_off.wscroll += (dy > 0) ? -2 : 2;

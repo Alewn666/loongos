@@ -17,4 +17,10 @@ void office_press(struct gfx_rect cr, int lx, int ly, int win);
 void office_key(char c, int win);
 void office_scroll(int dy, int win);
 
+/* 71.0-perf2：文件关联 —— .txt/.md/.log 默认用 Writer、.csv 用 Sheet 打开。
+   office_is_office_file 返回 1 表示该路径归星办公处理；
+   office_open_path 成功载入返回 0 并切到对应标签，失败返回 -1。 */
+int office_is_office_file(const char *path);
+int office_open_path(const char *path);
+
 #endif /* LOONGOS_OFFICE_H */

@@ -5594,22 +5594,35 @@ cnt_done:
     net_ping(ip, cnt);
 }
 
+/* 71.0-perf2：双桌面可互相切换 —— mac 苹果菜单 → Classic Desktop，
+   经典桌面顶栏「切换到 macOS 桌面」按钮 → 回到 mac 外壳；循环直到退出。 */
+extern void desktop_run(void);
+extern int  desktop_goto_mac(void);
+extern void macdesktop_run(void);
+extern int  macdesktop_goto_classic(void);
+static void run_desktop_switch(int start_mac)
+{
+    int mac = start_mac ? 1 : 0;
+    for (;;) {
+        if (mac) {
+            macdesktop_run();
+            if (!macdesktop_goto_classic()) break;
+            mac = 0;
+        } else {
+            desktop_run();
+            if (!desktop_goto_mac()) break;
+            mac = 1;
+        }
+    }
+}
+
 /* 桌面 P1/P2：开机默认进桌面；从终端敲 desktop 可再次进入（Ctrl+Shift+F1 返回终端）。 */
-static void cmd_desktop(char *a) { (void)a; desktop_run(); }
+static void cmd_desktop(char *a) { (void)a; run_desktop_switch(0); }
 
 /* macOS 风格桌面：独立桌面外壳（macwm.c 逻辑内核 + macdesktop.c 渲染）。
    刻意不写进 help / golden：它是一条新增的可选命令，不改任何既有基线。
    苹果菜单 → Classic Desktop 退出时，自动接着进原自研桌面(P系列)。 */
-extern void macdesktop_run(void);
-extern int  macdesktop_goto_classic(void);
-static void run_mac_desktop(void)
-{
-    macdesktop_run();
-    if (macdesktop_goto_classic()) {
-        extern void desktop_run(void);
-        desktop_run();
-    }
-}
+static void run_mac_desktop(void) { run_desktop_switch(1); }
 static void cmd_macdesktop(char *a) { (void)a; run_mac_desktop(); }
 
 /* 鼠标校准：查询当前偏移 / 手动设置 / 清零。图形界面里还有点靶心自动校准。 */
@@ -7139,8 +7152,7 @@ static void boot_recover_from_landing(void)
         g_boot_stage = 7;
         uart_puts("[boot] 从异常点补进桌面\n");
         if (fwc_boot_classic()) {
-            extern void desktop_run(void);
-            desktop_run();
+            run_desktop_switch(0);
         } else {
             run_mac_desktop();
         }
@@ -7187,13 +7199,11 @@ static void __attribute__((noinline)) el1_landing(void)
        不能掉回纯串口 shell —— 否则桌面凭空消失。桌面仍接管屏幕时重新进入，
        desktop_run() 内部状态（G_inited）保留，退出后自然回到下面的 shell_loop。 */
     if (gfx_screen_owned()) {
-        extern void desktop_run(void);
         g_boot_complete = 1;
-        desktop_run();
+        run_desktop_switch(0);
     } else if (gfx_ready()) {
-        extern void macdesktop_run(void);
         g_boot_complete = 1;
-        macdesktop_run();
+        run_desktop_switch(1);
     }
     uart_puts("> ");
     shell_loop();
@@ -7559,8 +7569,7 @@ void kernel_main(unsigned long bootinfo)
     g_boot_complete = 1;
     g_boot_stage = 7;
     if (fwc_boot_classic()) {
-        extern void desktop_run(void);
-        desktop_run();
+        run_desktop_switch(0);
     } else {
         run_mac_desktop();
     }

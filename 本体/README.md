@@ -613,3 +613,63 @@ CSV 缓冲 4 KB（简单逗号换行拼接，不处理引号/逗号转义），S
 超过会整体退回整屏；无 GPU 合成与垂直同步；性能阈值按 800×600、无外接图片壁纸标定；窗口内
 Finder 文件格等悬停高亮在鼠标快速移出后要等该窗口下次重绘才清除（历史行为，本轮未改以免增加
 鼠标移动重绘量）。
+
+## 经典桌面访达化 + 双桌面切换 + 星办公另存为与文件关联（2026-12-26）
+
+本轮解决三件事：**经典桌面怎么回 macOS 桌面**、**经典桌面文件管理器太不像访达**、
+**星办公保存位置固定 + 文本/CSV 默认用星办公打开**。
+
+### 1. 双桌面切换
+
+- **macOS → 经典**：苹果菜单 → `Classic Desktop`（原有）。
+- **经典 → macOS**：经典桌面顶栏右侧新增按钮 **「切换到 macOS 桌面」**（800×600 时中心约 714,19）；
+  点击后退出经典外壳并由 kernel 层循环拉起 mac 外壳（`run_desktop_switch`，mac→经典→mac 往返都不回串口）。
+- 串口兜底：`Ctrl+Shift+F1` 返回终端后，`macdesktop` 进 mac 桌面、`desktop` 进经典桌面。
+
+### 2. 经典桌面「文件管理器」改为访达风格
+
+`desktop.c` 的 `A_FILES` 从深色文本行列表改为与 mac 访达同布局的图标网格界面，默认窗口 560×380：
+
+| 区域 | 内容 |
+|---|---|
+| 左侧边栏 | 「个人收藏」+ 8 个真实路径：根目录 `/`、用户目录 `/home`、系统配置 `/etc`、程序 `/bin`、临时文件 `/tmp`、设备 `/dev`、进程 `/proc`、软件 `/usr`（不存在的路径点击提示） |
+| 顶部工具栏 | 后退/前进历史、当前路径（超宽截断）、`新建文件` / `新建目录` / `删除` 按钮（删除仍二次确认，提示变「确认删除」） |
+| 图标网格 | 蓝色文件夹图标 / 白色文档图标、选中蓝底、名称超宽自动 `..`；单击选中、600ms 内再点双击打开（目录进入，文件按关联打开）；滚轮按行滚动 |
+| 底部状态栏 | `N 个项目`、操作/错误提示（已建文件/已删/路径过长）、`图标视图` |
+
+保留原有 `fm_path / fm_sel / fm_sel_name / fm_notice / fm_del_armed` 诊断符号与路径过长保护；
+过滤 `.` / `..` 点目录。
+
+### 3. 星办公：可选保存位置 + 默认打开文件
+
+- **另存为**：Writer / Sheet 工具栏新增第 4 个按钮「另存为」，打开「选择保存位置」对话框
+  （`office.c`）：当前目录路径 + `上级`、快捷位置（根目录/用户目录/下载/临时文件）、
+  子目录列表（点击进入，滚轮滚动）、可编辑 ASCII 文件名输入框、`取消` / `保存到这里`；
+  键盘 Enter 确认、Esc 取消、退格删字符；文件名无扩展名自动补 `.txt` / `.csv`。
+  保存成功后路径写入 `g_off.wpath` / `g_off.spath`，后续「保存 / 打开 / Ctrl+S / Ctrl+O」
+  都按当前路径工作；「新建」回到默认路径。
+- **文件关联**：`.txt / .md / .log` 默认用星办公 **Writer** 打开，`.csv` 默认用 **Sheet** 打开：
+  - mac 访达双击文件（原终端 `cat` 仅保留给其他扩展名）；
+  - mac 聚焦搜索文件结果回车（原进 Safari 仅保留给其他文件）；
+  - 经典文件管理器双击文件（其他扩展名仍进文本编辑器）。
+  新增 `office_is_office_file()` / `office_open_path()`（`office.h`），载入后自动切到对应标签并同步
+  `g_office_wpath/spath`、`g_office_last_open_mode` 等只读诊断符号（不进 `help`/菜单）。
+
+### 4. 判据与回归
+
+| 项 | 结果 |
+| --- | --- |
+| `test_office.py` | **48/48**（新增 Writer/Sheet 另存为选根目录保存、新建/打开复核、经典桌面另存为 Esc 取消、聚焦搜索 readme → 星办公 Writer 打开） |
+| `test_desktop_apps.py` | **29/29**（重写为 Finder 风格交互：侧栏进 `/home`、网格单击选中/双击打开；`.dat` 仍测编辑器只读；`.txt`/`.csv` 验证默认进星办公 Writer/Sheet；新建/删除/缩放/不截断复核） |
+| `test_boot_desktop.py` | **4/4**（新增经典顶栏按钮切回 macOS 桌面） |
+| `test_touch.py` | **5/5**（同步开始菜单 20 项高度） |
+| 其余回归 | `test_desktop_u` 25/25、`test_drag_render` ALL PASS、`test_drag_close_open` 37/37、`test_desktop_bridge` 26/26、`test_desktop_interact` 10/10、`test_desktop_newapps` 20/20、`test_desk_extra` 25/25、`test_minimize` ALL PASS、`test_kbd_desktop_w` ALL PASS、`test_font_w` 13/13、`test_framebuffer` PASS、`test_resolution` 11/11、`test_mousecal`/`test_mousemove` PASS、`test_stage4_fs` 28/28、`test_browser` 53/53、`test_perf_desktop` ALL PASS、`test_behavior.py --compare golden_behavior.txt` 逐字一致 |
+| 构建守卫 | `sh check.sh -l 0` PASS；内核上界余量 **1,003,520 B（980.0 KB）** |
+| ISO 冒烟 | `test_iso_boot.py` 12/12 通过 |
+
+最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（27,146,240 字节，MD5 `3ae0446952538682880a333087b57d52`）。
+
+边界：经典文件管理器一次最多显示 32 项，无多选/拖拽/重命名/复制粘贴/右键菜单与滚动条（滚轮可滚动）；
+另存为对话框只支持 ASCII 文件名、不提供新建文件夹，界面为点击选目录而非路径文本输入；「打开」仍读
+当前路径，未加打开文件选择框；文件关联仅覆盖 `.txt/.md/.log/.csv`，不解析 `.doc/.docx/.xls/.xlsx/.ppt/.pptx`；
+mac 访达打开非关联文件仍用终端 `cat`。

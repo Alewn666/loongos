@@ -90,6 +90,20 @@ def main():
         da=q.byte(A["g_desktop_active"]) if "g_desktop_active" in A else None
         ok_classic = (da==1) or wait_log("图形桌面已就绪",12)
         check("苹果菜单 Classic Desktop → 进原桌面",ok_classic,"g_desktop_active=%s"%da)
+        # 经典桌面顶栏右侧「切换到 macOS 桌面」按钮（800 宽时中心 714,19）
+        before=0
+        try: before=open(LOG,"rb").read().decode("utf-8","replace").count("macOS 风格桌面已就绪")
+        except OSError: pass
+        q.click(714,19); time.sleep(1.5)
+        after=0
+        try: after=open(LOG,"rb").read().decode("utf-8","replace").count("macOS 风格桌面已就绪")
+        except OSError: pass
+        wait_log("macOS 风格桌面已就绪",12)
+        try: after=open(LOG,"rb").read().decode("utf-8","replace").count("macOS 风格桌面已就绪")
+        except OSError: pass
+        da2=q.byte(A["g_desktop_active"]) if "g_desktop_active" in A else None
+        check("经典桌面顶栏按钮 → 切回 macOS 桌面",after>before and da2==1,
+              "ready日志 %d -> %d, g_desktop_active=%s"%(before,after,da2))
     finally:
         try: q.hmp("quit")
         except Exception: pass
