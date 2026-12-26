@@ -1,8 +1,8 @@
 # 由 build.sh 自动生成，纳入版本库作为内核空间基线
-margin_bytes=245760
-kernel_upper=0x402c4000
+margin_bytes=233472
+kernel_upper=0x402c7000
 user_base=0x40300000
-bss_bytes=1549680
+bss_bytes=1550288
 data_bytes=183079
 nvmedma_bytes=24576
-align_gap_bytes=2704
+align_gap_bytes=2096

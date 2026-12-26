@@ -68,5 +68,7 @@ SECTIONS
 
     __kernel_end = .;
 
-    /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
+    /* Rust staticlib 携带的 DWARF 调试信息与 LTO bitcode 不参与运行期，
+       显式丢弃以免撑大 kernel.elf 与 ISO（AArch64 裸机无需这些段）。 */
+    /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.debug*) *(.llvmbc*) *(.llvmcmd*) }
 }

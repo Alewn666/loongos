@@ -1,6 +1,7 @@
-/* 宿主单元测试：通用 GPT 分区表驱动（gpt.c）
- * 编译：cc -std=gnu11 -Wall -Werror -Wextra test_gpt_host.c gpt.c -o /tmp/test_gpt_host
- * 说明：用内存盘桩 blk_* / fs_mount_disk，gpt.c 无需任何测试专用宏。
+/* 宿主单元测试：通用 GPT 分区表驱动（rust/gpt.rs）
+ * 编译：sh rust/build_rust.sh（内部以 test_gpt_host.c + rust/libgpt_host.a 编译并运行）
+ * 说明：用内存盘桩 blk_* / fs_mount_disk，Rust 实现无需任何测试专用宏；
+ *       C 版对照基线保留在 rust/baseline/gpt.c，两者 1067 行差分逐字节一致。
  */
 #include <stdio.h>
 #include <string.h>

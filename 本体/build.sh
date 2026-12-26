@@ -7,7 +7,9 @@
 #   * KERN_SRCS 是唯一事实来源，OBJS 由它派生，rm / 编译 / 链接都用它；
 #   * 顺序保持与历史完全一致（boot.S 必须第一，.text.boot 才落在最前）；
 #   * 「未登记源文件检查」会在有 .c 没写进清单时直接 fail fast，杜绝静默漏编译。
-# 新增一个驱动/命令模块：只需要在 KERN_SRCS 里加一个文件名（一处）。
+# 新增一个 C 驱动/命令模块：只需要在 KERN_SRCS 里加一个文件名（一处）。
+# Rust no_std 模块走 rust/ 子目录 + rust/build_rust.sh 产出静态库，在链接行追加；
+# 首个试点是 GPT 分区驱动（rust/gpt.rs，C 版对照基线保留在 rust/baseline/gpt.c）。
 set -e
 cd "$(dirname "$0")"
 
@@ -26,7 +28,7 @@ UCFLAGS="-nostdlib -ffreestanding -static -fno-stack-protector -fno-pie -O2 -Wal
 # ---- 内核编译单元：唯一事实来源（顺序即链接顺序，勿随意重排）----
 KERN_SRCS="boot.S kernel.c fs.c crypto.c usb_kbd.c \
            mm.c rtc.c usysfd.c vfs.c proc.c fdtab.c sched.c loong.c libc_min.c \
-           blkdev.c gpt.c virtio_blk.c virtio_blk_legacy.c virtio_scsi.c virtio_net.c \
+           blkdev.c virtio_blk.c virtio_blk_legacy.c virtio_scsi.c virtio_net.c \
            net.c tcp.c smp.c nvme.c virtio_rng.c virtio_input.c pci.c \
            nic.c e1000.c rtl8139.c \
            gfx.c gfxterm.c desktop.c macwm.c macdesktop.c imgdec.c virtio_gpu.c \
@@ -121,8 +123,13 @@ for s in $KERN_SRCS; do
         *)        ${CROSS}gcc $CFLAGS -c "$s" -o "${s%.*}.o" ;;
     esac
 done
-${CROSS}ld -T linker.ld -o kernel.elf $OBJS \
-    build/hello_blob.o build/bad_blob.o build/hang_blob.o build/cat_blob.o build/args_blob.o build/dino_blob.o
+# --- Rust no_std 模块（含宿主等价性守卫）---
+sh rust/build_rust.sh
+# --gc-sections：Rust staticlib 的 core/compiler_builtins 以「每函数一段」打包，
+# 不回收会把 ~176KB 未用格式化/除法代码拖进镜像；C 侧仍按原段布局链接。
+${CROSS}ld --gc-sections -T linker.ld -o kernel.elf $OBJS \
+    build/hello_blob.o build/bad_blob.o build/hang_blob.o build/cat_blob.o build/args_blob.o build/dino_blob.o \
+    rust/libgpt_aarch64.a
 ${CROSS}objdump -h kernel.elf | head -12
 
 # --- 启动期 fw_cfg DMA 缓冲「真实 RAM 归属」守卫（2026-11-11 二次勘误后重写）------
