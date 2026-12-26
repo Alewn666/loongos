@@ -59,6 +59,24 @@ DL = """<!doctype html><html><head><title>下载测试</title></head><body>
 </body></html>"""
 HELLO = "DOWNLOAD-HELLO-TXT\nhello download body\n"
 DATA = bytes((i * 37 + 11) % 256 for i in range(4096))
+# 相对路径 / 页内锚点 / Host 头 / 超限页面用例
+SUB_INDEX = """<!doctype html><html><head><title>子目录首页</title></head><body>
+<h1>子目录</h1>
+<a href="child.html">打开相对子页</a>
+<a href="#anchor">页内锚点</a>
+</body></html>"""
+SUB_CHILD = """<!doctype html><html><head><title>相对子页 OK</title></head><body>
+<h1>相对路径解析正确</h1>
+</body></html>"""
+HOSTOK = """<!doctype html><html><head><title>Host 正确</title></head><body>
+<h1>Host header ok</h1></body></html>"""
+BIGPAGE = ("<!doctype html><html><head><title>本地大页</title></head><body>" +
+           "".join("<p>本地大文件第 %d 行 filler text</p>" % i for i in range(1, 300)) +
+           "<p>LOCAL-BIG-TAIL</p></body></html>")
+HUGEPAGE = ("<!doctype html><html><head><title>超大本地页</title></head><body>" +
+            "<p>huge</p>" * 9000 + "</body></html>")
+BIG_HTTP = ("<!doctype html><html><head><title>超大 HTTP 页</title></head><body>" +
+            "<p>big-http</p>" * 6000 + "</body></html>")
 # 标注型路径：让测试能区分文本与二进制、404/重定向
 ROUTES_TEXT = {"/note.txt": ("text/plain; charset=utf-8", NOTE),
                "/files/hello.txt": ("text/plain; charset=utf-8", HELLO),
@@ -72,6 +90,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Location", "/page2.html")
             self.end_headers()
             return
+        if self.path == "/sub/redir":
+            self.send_response(302)
+            self.send_header("Location", "child.html")    # 相对 Location 应按 /sub/ 解析
+            self.end_headers()
+            return
+        if self.path == "/hostok":
+            host = self.headers.get("Host", "")
+            if (":%d" % self.server.server_address[1]) not in host:
+                self.send_response(412)
+                self.end_headers()
+                return
         if self.path in ("/data.bin", "/wget-only.bin"):
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -88,8 +117,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if self.path == "/big.html":
+            data = BIG_HTTP.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         body = {"/": INDEX, "/index.html": INDEX, "/page2.html": PAGE2,
-                "/long.html": LONG}.get(self.path)
+                "/long.html": LONG, "/hostok": HOSTOK,
+                "/sub/index.html": SUB_INDEX, "/sub/child.html": SUB_CHILD,
+                "/bigpage.html": BIGPAGE, "/hugepage.html": HUGEPAGE}.get(self.path)
         if body is None:
             self.send_response(404)
             self.end_headers()
@@ -196,6 +238,10 @@ class Q:
             if ch == ":":
                 self.q("send-key", {"keys": [{"type": "qcode", "data": "shift"},
                                              {"type": "qcode", "data": "semicolon"}]})
+                time.sleep(0.05)
+            elif ch == "#":
+                self.q("send-key", {"keys": [{"type": "qcode", "data": "shift"},
+                                             {"type": "qcode", "data": "3"}]})
                 time.sleep(0.05)
             else:
                 self.key(self.QMAP.get(ch, ch))
@@ -350,6 +396,16 @@ def main():
         wg2_txt = ser.buf.decode("utf-8", "replace")
         check("wget HTTP 404 报错码", wg2 and "code=-12" in wg2_txt, repr(wg2_txt[-120:]))
         ser.wait("> ", 5)
+        # 预置两个本地大页面（约 12KB 正常 / 约 70KB 超限），给浏览器本地读取判据
+        ser.buf = b""
+        ser.send("wget http://10.0.2.2:%d/bigpage.html /home/bigpage.html" % port)
+        wg_big = ser.wait("[wget] 已保存", 20)
+        ser.wait("> ", 5)
+        ser.buf = b""
+        ser.send("wget http://10.0.2.2:%d/hugepage.html /home/hugepage.html" % port)
+        wg_huge = ser.wait("[wget] 已保存", 25)
+        ser.wait("> ", 5)
+        check("wget 保存本地大页测试文件", wg_big and wg_huge, "")
         ser.buf = b""
         ser.send("macdesktop")
         if not ser.wait("macOS 风格桌面已就绪", 20):
@@ -381,6 +437,7 @@ def main():
 
         A_URL = sym("g_safari_url")
         A_BUF = sym("g_safari_buf")
+        A_LEN = sym("g_safari_len")
         A_TITLE = sym("g_browser_title")
         A_ERR = sym("g_browser_err")
         A_SCROLL = sym("g_scroll")
@@ -553,6 +610,30 @@ def main():
         check("HTTP 302 重定向", "第二页" in t_red and "/page2.html" in u_red and st_red == 200,
               "title=%r url=%r status=%d" % (t_red, u_red, st_red))
 
+        # 相对地址解析：/sub/index.html 下 child.html 应到 /sub/child.html，而不是 /sub/index.html/child.html
+        nav("http://10.0.2.2:%d/sub/index.html" % port, wait=2.5)
+        nav("child.html", wait=2.5)
+        t_rel = q.rstr(A_TITLE, 64)
+        u_rel = q.rstr(A_URL, 120)
+        check("相对地址按当前页面目录解析",
+              "相对子页 OK" in t_rel and u_rel.endswith("/sub/child.html"),
+              "title=%r url=%r" % (t_rel, u_rel))
+        # 相对 Location 重定向同样按当前页面目录解析
+        nav("http://10.0.2.2:%d/sub/redir" % port, wait=3.0)
+        t_rr = q.rstr(A_TITLE, 64)
+        u_rr = q.rstr(A_URL, 120)
+        check("相对 Location 重定向按目录解析",
+              "相对子页 OK" in t_rr and u_rr.endswith("/sub/child.html"),
+              "title=%r url=%r" % (t_rr, u_rr))
+        # 页内锚点 #xxx：留在当前页，不拼成错误请求路径
+        nav("http://10.0.2.2:%d/sub/index.html" % port, wait=2.5)
+        nav("#anchor", wait=2.5)
+        t_fr = q.rstr(A_TITLE, 64)
+        u_fr = q.rstr(A_URL, 120)
+        check("页内锚点留在当前页",
+              "子目录首页" in t_fr and u_fr.endswith("/sub/index.html") and "#" not in u_fr,
+              "title=%r url=%r" % (t_fr, u_fr))
+
         # Content-Type: text/plain 不按 HTML 标签解析
         nav("http://10.0.2.2:%d/note.txt" % port, wait=2.0)
         nb = q.rstr(A_BUF, 200)
@@ -649,6 +730,27 @@ def main():
         nav("http://10.0.2.2:%d/missing404" % port, wait=3.0)
         e404 = q.r32(A_ERR)
         check("HTTP 404 错误页状态", e404 == 6, "err=%d" % e404)
+
+        # HTTP Host 头：非默认端口必须携带 :port
+        nav("http://10.0.2.2:%d/hostok" % port, wait=2.5)
+        ht = q.rstr(A_TITLE, 64)
+        check("HTTP Host 头包含非默认端口", "Host 正确" in ht, "title=%r" % ht)
+
+        # HTTP 响应超过 64KB：报页面超限 BR_E_BIG=5，而不是网络失败
+        nav("http://10.0.2.2:%d/big.html" % port, wait=3.5)
+        check("HTTP 页面超 64KB 报超限", q.r32(A_ERR) == 5, "err=%d" % q.r32(A_ERR))
+
+        # 本地页面按真实大小读取：12KB 正常页完整读入，70KB 超限页报错
+        nav("/home/bigpage.html", wait=2.0)
+        big_len = q.r32(A_LEN)
+        big_t = q.rstr(A_TITLE, 64)
+        check("本地页面超过 4KB 不再截断",
+              q.r32(A_ERR) == 0 and big_len == len(BIGPAGE.encode("utf-8"))
+              and "本地大页" in big_t,
+              "err=%d len=%d/%d title=%r" %
+              (q.r32(A_ERR), big_len, len(BIGPAGE.encode("utf-8")), big_t))
+        nav("/home/hugepage.html", wait=1.5)
+        check("本地页面超 64KB 报超限", q.r32(A_ERR) == 5, "err=%d" % q.r32(A_ERR))
 
         print("\n浏览器可用性：%d/%d 通过" % (OK[0], OK[0] + FAIL[0]))
         return 0 if FAIL[0] == 0 else 1

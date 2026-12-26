@@ -128,7 +128,6 @@ static int  g_safari_hist_i, g_safari_hist_n;
 static int  g_safari_caret;        /* 地址栏光标字节下标（0..strlen） */
 static int  g_safari_sel;          /* 1=地址栏当前全选（首字符或退格会整体替换） */
 static int  g_safari_scroll;       /* 编辑时地址文本水平滚动像素 */
-static int  g_safari_load;         /* 刷新进度 0=空闲，1..112=载入中 */
 static int  g_safari_dlpanel;      /* 1=下载面板展开 */
 static char g_safari_hover[BR_URL_MAX]; /* 悬停链接目标（底部状态栏显示） */
 
@@ -3757,21 +3756,6 @@ void macdesktop_run(void) {
                 }
             }
         }
-        /* 菜单栏时钟：每 64 帧读一次 RTC，分钟变化才登记菜单栏右侧脏区。
-           不进这里的话时间会停在进桌面那一刻，看着就像一张假图。 */
-        if (g_browser_loading || g_safari_load) {
-            if ((g_clock_tick & 3) == 0) {
-                md_activity = 1;
-                g_safari_load += 12;
-                if (g_safari_load > 112) g_safari_load = 0;
-                for (int i=0;i<MAC_NWIN;i++) if (g_ms.wins[i].used && g_ms.wins[i].app==MA_SAFARI) {
-                    struct gfx_rect b = {g_ms.wins[i].b.x+1, g_ms.wins[i].b.y+TITLE_H,
-                                         g_ms.wins[i].b.w-2, 62};
-                    if (g_ms.wins[i].state==MW_FULL) b = (struct gfx_rect){1, MBAR_H+TITLE_H, gfx_width()-2, 62};
-                    gfx_damage(b); break;
-                }
-            }
-        }
         /* 真终端：光标相位按真实毫秒推进；历史缓冲有新输出时才登记终端窗口脏区
            （gfxterm_dirty() 读即清），长命令滚动不会整屏重绘。 */
         if ((g_clock_tick & 7) == 0) {
@@ -3782,6 +3766,8 @@ void macdesktop_run(void) {
             term_damage_all();
             md_activity = 1;
         }
+        /* 菜单栏时钟：每 64 帧读一次 RTC，分钟变化才登记菜单栏右侧脏区。
+           不进这里的话时间会停在进桌面那一刻，看着就像一张假图。 */
         if ((++g_clock_tick & 63) == 0) {
             int mo = -1;
             u64 ep = rtc_now();

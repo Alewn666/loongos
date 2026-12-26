@@ -470,3 +470,23 @@ wget http://10.0.2.2:8000/data.bin /home/my.bin
 边界：仅 **ramfb** 显示后端支持运行时热切换（裸 ELF 与 UEFI+ramfb 路径）；virtio-gpu / 无 ramfb 固件返回 `-3` 并提示需重启参数，不改任何状态。运行时生效仅限本次运行；每次启动默认生效仍用启动参数 `-fw_cfg name=opt/loongos.res,string=WxH`（或改 `kernel.c` 的 `g_res_w/g_res_h` 默认值）。
 
 判据：`test_resolution.py` **11/11 通过**（原 9 项启动预设 + 新增 2 项运行时切换：macOS 设置页真实点击 800×600→1024×768→1920×1080→800×600 并回读 `fb_w/fb_h` + 真实 `screendump` 尺寸/颜色/非背景；经典桌面设置按钮循环到 1024×768）；`test_behavior.py --compare golden_behavior.txt` 逐字一致；`test_browser.py` 38/38、`test_boot_desktop.py` 3/3、`test_desktop_u.py` 25/25、`test_mousecal.py`、`test_framebuffer.py`、`test_desktop_apps.py` 22/22、`test_iso_boot.py` 12/12 全过；内核上界余量 **184.0 KB（188,416 B）充裕 OK**。
+
+## 浏览器全量代码检查（2026-12-26）
+
+通读 `browser.c` / `browser.h` 与 `macdesktop.c` 的 Safari 外壳、经典桌面托管路径、`kernel.c` 键盘队列前瞻与 `wget` 复用入口后，修复 7 类实际缺陷并清理 2 处死代码/无用变量：
+
+| 问题 | 修复 |
+|---|---|
+| 相对地址/相对 `Location` 重定向把新路径接在页面文件名后（`/dir/a.html` + `b.html` → `/dir/a.html/b.html`） | 取 `base.path` 最后一个 `/` 之前的目录作相对基准（HTTP 与本地文件同一规则） |
+| 页内锚点 `#xxx` 被当成相对文件名，路径中的 `#fragment` 会发给服务器/拼进本地文件名 | 以 `#` 开头直接沿用当前页；解析完成后统一截断 `#fragment` |
+| HTTP `Host` 头不带非默认端口（如 `:8123`） | 统一 `b_host_header()`，`port != 80` 输出 `host:port`（GET 与下载共用） |
+| HTTP 响应超 64KB 被误报为网络失败（`BR_E_NET=3`）且重试一次 | `b_http_get_ex` 返回 `-3`，`browser_open` 报 `BR_E_BIG=5`；超限不重试 |
+| 本地文件超过 4095B 静默截断，且「页面超过 64KB 上限」对本地/HTTP 都不可达 | `b_load_local` 按文件真实大小 kmalloc 读取（上限 64KB），超过报 `BR_E_BIG=5`；目录路径不变 |
+| 滚动上限写死 8 行，小窗口（最小高度 240）末尾行永远滚不到 | `browser_content_draw` 按正文区实际高度算可见行数，`browser_scroll` 按它夹取 |
+| 长行按字节折行会劈开 UTF-8 多字节字符 | 新增 `b_cp_need()`，按码点边界预留字节后再折行（HTML 与纯文本渲染共用） |
+| 死代码：`g_safari_load` 刷新进度动画块从未被置非零；`browser_content_draw` 未使用的 `maxb` | 删除死代码与无用变量 |
+
+回归：`test_browser.py` 由 38 项扩到 **46/46 通过**（新增相对地址、相对重定向、锚点、Host 端口、HTTP/本地超 64KB 报错、本地 12KB 完整读取等 8 项）；`sh check.sh -l 0` PASS；`test_behavior.py --compare golden_behavior.txt` 逐字一致；`test_boot_desktop.py` 3/3、`test_desktop_u.py` 25/25、`test_resolution.py` 11/11、`test_iso_boot.py` 12/12 全过；内核上界余量 **184.0 KB（188,416 B）充裕 OK**。
+
+仍未改动的既有边界：HTTP 请求/接收仍是 UI 线程同步阻塞（慢站点会卡桌面，单次接收超时 800ms 可能截断慢响应）；HTML 折行按固定 99 字节而非窗口像素宽度重排（窄窗口长 ASCII 行右侧被裁剪）；目录列表 64 项、下载面板前 6 项上限；不支持 HTTPS/JS/CSS/gzip/chunked/IME；本地下载不走 VFS 伪文件（`/proc` 等）。最新发布 ISO：`iso/LoongOS-71.0-smp.iso`（27,918,336 字节，MD5 `c7f84c89b5ad69e907f04d92a6a2093e`）。
+

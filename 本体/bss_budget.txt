@@ -3,6 +3,6 @@ margin_bytes=188416
 kernel_upper=0x402d2000
 user_base=0x40300000
 bss_bytes=1550240
-data_bytes=181972
+data_bytes=181988
 nvmedma_bytes=24576
 align_gap_bytes=2144
