@@ -21,7 +21,7 @@
 | --- | --- | --- |
 | 启动与页表 | `boot.S` / `uefi_stub.c` / `linker.ld` / `BOOTAA64.EFI` | UEFI 引导 + 自研 PE stub；ISO El Torito 卷内 `\payload.img` 承载内核 |
 | 中断与调度 | `kernel.c` / `smp.c` / `sched.c` | GICv2/v3 运行时探测（读 PIDR2）、10Hz tick、抢占式多任务；**SMP 多核**：GICv2/GICv3 4 核上线（PSCI + SGI 工作队列）、每核独立运行队列 `smpsched`、从核 EL0 执行用户态 `smpel0`（多核调度默认关，`smpsched on` 显式启用） |
-| 显示 | `kernel.c` / `font8x16.h` / `font_cjk.h` / `gfx.c` | 8×16 英文 + 16×16 中文点阵；UEFI GOP **或** QEMU ramfb（裸 ELF 启动经 fw_cfg DMA 自建 800×600 显示底座）；渐变壁纸、顶栏、任务栏时钟、脏矩形重画 |
+| 显示 | `kernel.c` / `font8x16.h` / `font_cjk.h` / `gfx.c` | 8×16 英文 + 16×16 中文点阵；UEFI GOP **或** QEMU ramfb（裸 ELF 启动经 fw_cfg DMA 自建 800×600 显示底座）；**启动可配多分辨率**（`opt/loongos.res=WxH`，白名单最高 2560×1440，桌面自适应；默认 800×600）；渐变壁纸、顶栏、任务栏时钟、脏矩形重画 |
 | 输入 | `usb_kbd.c` | xHCI **多设备** HID：boot 键盘(8B) + 相对鼠标(4B) + 绝对平板(6B) 可同挂一个控制器；报告层识别 Ctrl+Shift+F1 |
 | macOS 风格桌面 | `macdesktop.c` / `macwm.c` / `deskbridge.h` / `deskextra.c` | 默认进入的 macOS 风格桌面：菜单栏 + Dock + 可拖拽/缩放/最小化/全屏多窗口；Finder（图标/列表、滚动）、Safari（网页文本与滚动）、备忘录（可编辑/保存）、终端（完整 shell）；Spotlight 搜索、壁纸；与经典桌面可互相切换；按脏区裁剪重绘 |
 | 图形桌面 | `gfx.c` / `gfx.h` / `gfx_draw_h` / `desktop.c` | 裁剪 / 命中 / z 序 / 脏矩形纯函数层 + **注册表驱动 App 框架**（多窗口 / 单实例 / 级联开窗 / 拖标题栏 / 点 × 关闭 / **窗口最小化（标题栏按钮收起，任务栏点击恢复或切换）** / **窗口缩放（拖右下角手柄，第四十九轮）** / 任务栏均分切换）；**开始按钮 = 真正 App 启动器**（点开列出 11 个 App + 关机/重启，点应用即开窗）；内置 **终端 / 安装系统 / 系统信息 / 图形演示 / 操作说明 / 计算器 / 系统监视器 / 设置 / 关于 / 文件管理器 / 文本编辑器**，安装系统向导（二次确认，10 秒超时自动撤销） |
@@ -52,7 +52,8 @@
 | 71.0-gpt | 通用 GPT 分区表驱动 `gpt.c/h`：不绑定磁盘驱动与文件系统，主/备 GPT 头 CRC32 校验与损坏恢复，`gpt` 命令（探测/挂载/格式化/创建）；宿主单测 + QEMU 端到端 + `sgdisk` 交叉校验 |
 | 71.0-smp（B1） | 每 CPU 独立运行队列 `sched_mq_*` + 跨核迁移/保守负载均衡；`g_mq` 接入 fork/exit；`smpsched` 观测/均衡/迁移命令（默认关闭，零扰动） |
 | 71.0-smp（B2） | 从核真实进入 EL0 执行用户态 `u71mp.elf`（共享用户地址空间 + 按核数据槽/栈，GICv2/GICv3 4 核三拓扑验证，`smpel0` 命令） |
-| 2026-12-26 全仓修复 | 覆盖内核/桌面/文件系统/网络/驱动的 P0/P1 审查项：帧缓冲与滚屏边界、缺字占位、ELF 越界、LOONG 路径与 IP 解析、`fs` 位图缓存与间接块扩展（1024 项）、FD 表/fork 回滚、TCP RX 满时 FIN 丢失、SMP GICv2/v3 SGI、NVMe/PCI/e1000/net、virtio-gpu/input/rng/net/scsi 队列与边界；`sh check.sh -l 0` 通过，BSS 余量 268 KB |
+| 2026-12-26 全仓修复 | 覆盖内核/桌面/文件系统/网络/驱动的 P0/P1 审查项：帧缓冲与滚屏边界、缺字占位、ELF 越界、LOONG 路径与 IP 解析、`fs` 位图缓存与间接块扩展（1024 项）、FD 表/fork 回滚、TCP RX 满时 FIN 丢失、SMP GICv2/v3 SGI、NVMe/PCI/e1000/net、virtio-gpu/input/rng/net/scsi 队列与边界；`sh check.sh -l 0` 通过，BSS 余量 264 KB |
+| 2026-12-26 多分辨率 | 启动参数 `opt/loongos.res=WxH` 切换显示分辨率：11 档白名单（800×600 ~ 2560×1440）+ 16MB ramfb 窗口保护；裸 ELF ramfb / UEFI（GOP 不匹配时内核重协商）/ virtio-gpu 三路径 + macOS/经典桌面与启动台/系统信息自适应；`resolution` 诊断命令；`test_resolution.py` 9/9，黄金行为逐字一致 |
 
 ## 内核结构优化（2026-11-10）：为后续功能铺路，功能零变化
 

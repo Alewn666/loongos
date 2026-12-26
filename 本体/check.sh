@@ -55,6 +55,7 @@ cat > "$MANIFEST" <<'EOF'
 2|字库覆盖|python3 test_font_w.py|300
 2|键盘输入到桌面|python3 test_kbd_desktop_w.py|300
 2|帧缓冲真实像素|python3 test_framebuffer.py|240
+2|多分辨率显示|python3 test_resolution.py|480
 2|鼠标跟随|python3 test_mousemove.py|300
 2|文件系统 stage4|python3 test_stage4_fs.py|300
 2|EL0 用户程序|python3 test_stage5b_elf.py|300

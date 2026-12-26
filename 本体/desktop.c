@@ -579,12 +579,26 @@ static void info_draw(struct gfx_rect cr, int f, int w)
     (void)f;(void)w;
     const char *lines[] = {
         "内核  LoongOS AArch64（自研 EL1）",
-        "屏幕  32bpp 图形界面 800x600",
+        "",
         "鼠标  点击 / 拖动窗口 / 校准",
         "终端  可执行全部 shell 命令",
         "电源  PSCI 优雅关机 / 重启",
         "App   开始菜单全列，点开即用",
     };
+    /* 分辨率行用实际帧缓冲尺寸（高分辨率启动时不再谎报 800x600） */
+    char sb[48]; int q = 0;
+    const char *pre = "屏幕  32bpp 图形界面 ";
+    while (*pre && q < (int)sizeof(sb) - 12) sb[q++] = *pre++;
+    unsigned vv[2] = { gfx_width(), gfx_height() };
+    for (int k = 0; k < 2; k++) {
+        char nb[8]; int dn = 0; unsigned v = vv[k];
+        if (!v) v = 1;
+        while (v && dn < 7) { nb[dn++] = (char)('0' + v % 10); v /= 10; }
+        while (dn > 0 && q < (int)sizeof(sb) - 2) sb[q++] = nb[--dn];
+        if (k == 0 && q < (int)sizeof(sb) - 2) sb[q++] = 'x';
+    }
+    sb[q] = 0;
+    lines[1] = sb;
     for (int i = 0; i < 6; i++)
         gfx_text(cr.x + 16, cr.y + 12 + i * 22, lines[i], C_WIN_TEXT, C_TRANSP);
 }

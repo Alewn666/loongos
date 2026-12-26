@@ -100,7 +100,9 @@ assert _reloc_addr is not None, '符号表里没有 _relocate'
 print(f"_relocate 位于映像偏移 0x{_reloc_addr:x}")
 
 patched = False
-for off in range(0, min(len(img) - 4, 0x2000), 4):
+# gnu-efi 3.0.18 的 _start 已不在映像开头（实测在 0x4000，_relocate 在 0xc0e0），
+# 改为扫整幅映像找指向 _relocate 的 bl，不再假设 0x2000 以内。
+for off in range(0, len(img) - 4, 4):
     insn, = struct.unpack_from('<I', img, off)
     if (insn >> 26) != 0b100101:      # 不是 BL
         continue
@@ -130,15 +132,32 @@ for r_offset, _addend in relocs:
 print(f"已平移 {len(relocs)} 个重定位目标 +0x{SHIFT:x}")
 
 # ---------------- 3. 构造 PE 段布局 ----------------
-# .text : vaddr [0x0, 0x7600)  -> RVA 0x1000
-# .data : vaddr [0x8000, 末尾) -> RVA 0x9000
+# 不再写死 .text/.data 边界（gnu-efi 3.0.15 的 _start 在 0x1000、3.0.18 在
+# 0x4000 且 .text 到 0xc000 之后才是首个可写段）：从 ELF 节表推导
+# 「第一个可写可分配节」作 .data 起点，入口取 ELF e_entry。
 
 def align(n, a):
     return (n + a - 1) & ~(a - 1)
 
-TEXT_END = 0x7600
+entry_off = e_entry - lo_vaddr
+rw_addr = None
+for i in range(e_shnum):
+    so = e_shoff + i * e_shentsize
+    _nm, _ty, sh_flags, sh_addr, _off, _sz, _ln, _inf, _al, _es = \
+        struct.unpack_from('<IIQQQQIIQQ', elf, so)
+    if (sh_flags & 2) and (sh_flags & 1) and sh_addr >= lo_vaddr:
+        if rw_addr is None or sh_addr < rw_addr:
+            rw_addr = sh_addr
+if rw_addr is None:
+    data_start = 0x1000
+else:
+    data_start = (rw_addr - lo_vaddr) & ~0xFFF
+if data_start <= entry_off + 4 or data_start >= len(img):
+    data_start = align(entry_off + 0x1000, 0x1000)
+print(f"entry_off=0x{entry_off:x} data_start=0x{data_start:x}")
+
+TEXT_END = data_start
 text_bytes = bytes(img[0:TEXT_END])
-data_start = 0x8000
 data_bytes = bytes(img[data_start:])
 
 text_rva = SHIFT
@@ -180,7 +199,7 @@ PE_OFFSET = 0x80
 headers_size = PE_OFFSET + 4 + 20 + OPT_HDR_SIZE + NUM_SECTIONS * 40
 size_of_headers = align(headers_size, FILE_ALIGN)
 
-entry_rva = SHIFT + 0x1000        # _start 在 vaddr 0x1000
+entry_rva = SHIFT + entry_off      # 取 ELF e_entry（_start 的实际 vaddr）
 
 dos = bytearray(DOS_HDR_SIZE)
 struct.pack_into('<H', dos, 0x00, 0x5A4D)          # MZ

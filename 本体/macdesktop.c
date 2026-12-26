@@ -2361,7 +2361,10 @@ static int launchpad_apps(int *apps) {
     return n;
 }
 static struct gfx_rect launchpad_cell(int k) {
-    int W=gfx_width(), cols=5, cw=140, ch=112;
+    /* 宽屏自适应列数：800x600 仍为 5 列（老测试坐标不变），1280/1920 铺得更开 */
+    int W=gfx_width(), cols=W/160, cw=140, ch=112;
+    if (cols<5) cols=5;
+    if (cols>8) cols=8;
     int apps[MA_N];
     int n=launchpad_apps(apps);
     int rows=(n + cols - 1)/cols; if (rows<1) rows=1;

@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | 启动与页表 | `boot.S` / `uefi_stub.c` / `linker.ld` / `BOOTAA64.EFI` | UEFI 引导 + 自研 PE stub；ISO El Torito 卷内 `\payload.img` 承载内核 |
 | 中断与调度 | `kernel.c` / `smp.c` | GICv2/v3 运行时探测（读 PIDR2）、10Hz tick、抢占式多任务；SMP 代码已具备但**默认关闭**（见「诚实的边界」） |
-| 显示 | `kernel.c` / `font8x16.h` / `font_cjk.h` / `gfx.c` | 8×16 英文 + 16×16 中文点阵；UEFI GOP **或** QEMU ramfb（裸 ELF 启动经 fw_cfg DMA 自建 800×600 显示底座）；渐变壁纸、顶栏、任务栏时钟、脏矩形重画 |
+| 显示 | `kernel.c` / `font8x16.h` / `font_cjk.h` / `gfx.c` | 8×16 英文 + 16×16 中文点阵；UEFI GOP **或** QEMU ramfb（裸 ELF 启动经 fw_cfg DMA 自建 800×600 显示底座）；**启动可配多分辨率**（`-fw_cfg name=opt/loongos.res,string=1280x720`，白名单预设最高 2560×1440，桌面/经典桌面自适应；默认仍 800×600）；渐变壁纸、顶栏、任务栏时钟、脏矩形重画 |
 | 输入 | `usb_kbd.c` | xHCI **多设备** HID：boot 键盘(8B) + 相对鼠标(4B) + 绝对平板(6B) 可同挂一个控制器；报告层识别 Ctrl+Shift+F1 |
 | 图形桌面 | `gfx.c` / `gfx.h` / `gfx_draw_h` / `desktop.c` | 裁剪 / 命中 / z 序 / 脏矩形纯函数层 + **注册表驱动 App 框架**（多窗口 / 单实例 / 级联开窗 / 拖标题栏 / 点 × 关闭 / **窗口最小化（标题栏按钮收起，任务栏点击恢复或切换）** / **窗口缩放（拖右下角手柄，第四十九轮）** / 任务栏均分切换）；**开始按钮 = 真正 App 启动器**（点开列出 11 个 App + 关机/重启，点应用即开窗）；内置 **终端 / 安装系统 / 系统信息 / 图形演示 / 操作说明 / 计算器 / 系统监视器 / 设置 / 关于 / 文件管理器 / 文本编辑器**，安装系统向导（二次确认，10 秒超时自动撤销） |
 | 桌面手感 P3 | `desktop.c` / `kernel.c` / `gfxterm.c` / `gfx_draw.h` | 去掉主循环 `wfi`（改连续轮询 + 硬件计数器 60fps 帧节流），键鼠输入不再排队等 100ms 拍子；按钮**边沿事件队列**保证极短快速点击 / 短拖拽不丢；**白色闪烁插入光标**（打字后常亮 500ms，之后 500ms 亮/灭） |
@@ -365,3 +365,26 @@ ISO：`/workspace/LoongOS-64.0-pw.iso`。完整测试与性能对照见 `/worksp
 新增用户态程序：`user/u66_mp.c`（`build/u66mp.elf`，合作式三级 fork 链）、`user/u66_preempt8.c`（`build/u66preempt8.elf`，8 实体纯定时器抢占轮转）；判据 `test_round66.py` **18/18 通过**（含 4 套老程序零扰动）。
 
 内核上界余量：**319,488 B（312 KB，充裕 OK；相对 bss_budget.txt +0 B）**。版本字符串：`LoongOS 66.0-mp (aarch64 / armvirt)`。ISO：`/workspace/LoongOS-66.0-mp.iso`。
+
+## 显示分辨率升级：启动可配多分辨率 + 桌面自适应（2026-12-26）
+
+默认启动分辨率保持 **800×600 零扰动**；需要更大画面时用 QEMU fw_cfg 传入 `opt/loongos.res`（`WxH` 字符串），内核在启动时解析并协商帧缓冲，macOS 桌面与经典桌面按 `gfx_width()/gfx_height()` 自动适配布局。
+
+| 能力 | 说明 |
+|---|---|
+| 预设白名单 | 800×600、1024×768、1280×720、1280×800、1366×768、1440×900、1600×900、1600×1200、1920×1080、1920×1200、2560×1440；非法值/超 16MB ramfb 窗口（`w*4*h`）一律回退 800×600 |
+| 裸 ELF（ramfb） | `fwc_ramfb_setup()` 按 `g_res_w/g_res_h` 写 `etc/ramfb`，串口打印 `[fb  ] fwcfg ramfb 已配置 WxH`；堆窗口起址跟随实际帧缓冲尺寸避让 |
+| UEFI ISO | stub 读 `opt/loongos.res` 并尝试 GOP `SetMode`；固件 GOP 无目标模式时，内核在 `ExitBootServices` 后通过 `fw_cfg` 重新协商 ramfb 到请求分辨率，并保留 stub 读入的 `payload` 指针 |
+| virtio-gpu | `vgpu_init()` 按请求分辨率建立显示与光标通道 |
+| 桌面适配 | macOS 启动台列数随宽度自适应（5–8 列）；系统信息页动态显示当前 `WxH`；经典桌面与 mac 桌面窗口/顶栏/Dock 均按 `gfx_width()/gfx_height()` 布局 |
+| 诊断命令 | 串口/终端敲 `resolution` 查看当前尺寸、stride、bpp 与可用预设（刻意不写入 `help` 与黄金行为基线） |
+
+用法示例：
+
+```sh
+qemu-system-aarch64 ... -device ramfb \
+  -fw_cfg name=opt/loongos.res,string=1280x720 \
+  -kernel kernel.elf
+```
+
+判据：`test_resolution.py` **9/9 通过**（默认 800×600、1024×768、1280×720、1600×1200、1920×1080、2560×1440、非法回退 800×600、经典桌面 1280×720、UEFI ISO 1280×720；每个用例以 QMP `screendump` 验证真实尺寸/颜色数/非背景占比，不只信串口）。回归：`test_behavior.py --compare golden_behavior.txt` 启动日志 + 29 条命令逐字一致，`test_framebuffer.py` 通过，`test_iso_boot.py` 12/12 通过；内核上界余量 **270,336 B（264.0 KB）**。

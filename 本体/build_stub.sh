@@ -6,20 +6,37 @@
 set -e
 cd "$(dirname "$0")"
 
-EFIINC=/usr/include/efi
-EFILIB=/usr/lib
+# 支持 GNUEFI_ROOT 指向单独解包的 gnu-efi（x86_64 构建机上没有 arm64 gnu-efi 包时）
+EFIROOT="${GNUEFI_ROOT:-}"
+if [ -n "$EFIROOT" ]; then
+    EFIINC="$EFIROOT/include/efi"
+    EFILIB="$EFIROOT/lib"
+else
+    EFIINC=/usr/include/efi
+    EFILIB=/usr/lib
+fi
 
 [ -f "$EFIINC/efi.h" ] || { echo "缺 gnu-efi 头文件（$EFIINC/efi.h）"; exit 1; }
 [ -f "$EFILIB/elf_aarch64_efi.lds" ] || { echo "缺 $EFILIB/elf_aarch64_efi.lds"; exit 1; }
 
+# 编译/链接工具：原生 aarch64 用系统 gcc/ld，x86_64 构建机用 aarch64 交叉工具链
+if [ -z "${CC:-}" ]; then
+    if gcc -dumpmachine 2>/dev/null | grep -q aarch64; then
+        CC=gcc; LD=ld
+    else
+        CC=aarch64-linux-gnu-gcc; LD=aarch64-linux-gnu-ld
+    fi
+fi
+LD="${LD:-$(printf '%s' "$CC" | sed 's/gcc$/ld/')}"
+
 # 1) 编译：aarch64 EFI 应用的标准 CFLAGS（不碰固件栈保护、不留内核专属选项）
-gcc -I"$EFIINC" -I"$EFIINC/aarch64" \
+"$CC" -I"$EFIINC" -I"$EFIINC/aarch64" \
     -DGNU_EFI_USE_MS_ABI -fPIC -fshort-wchar -ffreestanding \
     -fno-stack-protector -fno-strict-aliasing -mno-outline-atomics \
     -Wall -O2 -c uefi_stub.c -o build/uefi_stub.o
 
 # 2) 链接成 PE 共享对象：-T 用 gnu-efi 的 EFI 链接脚本（关键，定 Subsystem/Entry）
-ld -nostdlib -znocombreloc -T "$EFILIB/elf_aarch64_efi.lds" -shared -Bsymbolic \
+"$LD" -nostdlib -znocombreloc -T "$EFILIB/elf_aarch64_efi.lds" -shared -Bsymbolic \
    -L"$EFILIB" "$EFILIB/crt0-efi-aarch64.o" build/uefi_stub.o \
    -o build/uefi_stub.so -lefi -lgnuefi
 

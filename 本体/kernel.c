@@ -425,6 +425,100 @@ static u32 bswap32_(u32 v)
            ((v >> 8) & 0xFF00u) | ((v >> 24) & 0xFFu);
 }
 
+/* ---------------- 多分辨率显示（2026-12-26）：启动可配预设 ----------------
+ * 默认仍是 800x600（保行为黄金基线与老回归像素判据零扰动）。
+ * 启动时读 fw_cfg 文件 opt/loongos.res（QEMU: -fw_cfg name=opt/loongos.res,string=1280x720），
+ * 只接受白名单预设：既防随意超大分辨率把 16MB ramfb 窗口写穿，也保证桌面
+ * 各层（菜单栏 / Dock / Finder / 启动台 / 终端）都能按实际宽高自适应。
+ * ramfb 缓冲固定在 0x41000000 起、堆候选 CAND0 在 0x42000000 → 可用 16MB；
+ * 最大 2560x1440x4 = 14.74MB，仍在窗口内。UEFI GOP / virtio-gpu 路径由
+ * bootinfo / vgpu_init 传入的尺寸驱动，桌面层同样自适应。 */
+#define FB_MAX_BYTES (16UL * 1024 * 1024)
+struct fb_preset { u16 w, h; };
+static const struct fb_preset fb_presets[] = {
+    { 800,  600}, {1024,  768}, {1280,  720}, {1280,  800},
+    {1366,  768}, {1440,  900}, {1600,  900}, {1600, 1200},
+    {1920, 1080}, {1920, 1200}, {2560, 1440},
+};
+#define FB_PRESET_N ((int)(sizeof(fb_presets) / sizeof(fb_presets[0])))
+static u32 g_res_w = 800, g_res_h = 600;     /* 本次启动选定分辨率（缺省 800x600） */
+static int g_res_cfg;                        /* 1 = 用户通过 fw_cfg 显式指定了分辨率 */
+
+static int fb_res_parse(const char *s, u32 *ow, u32 *oh)
+{
+    u32 a = 0, b = 0;
+    int n = 0, m = 0;
+    while (s[n] >= '0' && s[n] <= '9') {
+        a = a * 10u + (u32)(s[n] - '0');
+        if (a > 16384u) return -1;
+        n++;
+    }
+    if (n == 0 || (s[n] != 'x' && s[n] != 'X')) return -1;
+    n++;
+    while (s[n] >= '0' && s[n] <= '9') {
+        b = b * 10u + (u32)(s[n] - '0');
+        if (b > 16384u) return -1;
+        n++; m++;
+    }
+    if (m == 0 || s[n] != 0) return -1;
+    for (int i = 0; i < FB_PRESET_N; i++) {
+        if (fb_presets[i].w == a && fb_presets[i].h == b) {
+            if ((u64)a * 4u * b > FB_MAX_BYTES) return -1;
+            *ow = a; *oh = b;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* 在 fw_cfg 文件目录里找一个文件项：返回 selector（0=没找到），szp 回填大小 */
+static u16 fwc_find_file(const char *want, u32 *szp)
+{
+    u8 name[64], hdr[8];
+    fwc_sel(0x0019);                       /* FW_CFG_FILE_DIR */
+    u8 c[4];
+    for (int i = 0; i < 4; i++) c[i] = fwc_byte();
+    u32 n = be32_(c);
+    if (n == 0 || n > 256) return 0;
+    for (u32 e = 0; e < n; e++) {
+        for (int k = 0; k < 8; k++) hdr[k] = fwc_byte();
+        for (int k = 0; k < 56; k++) {
+            u8 ch = fwc_byte();
+            if (k < 63) name[k] = (char)ch;
+        }
+        name[56] = 0;
+        if (fs_strcmp((char *)name, want) == 0) {
+            if (szp) *szp = be32_(hdr);
+            return be16_(hdr + 4);
+        }
+    }
+    return 0;
+}
+
+static int fwc_read_str(const char *key, char *out, int cap)
+{
+    u32 sz = 0;
+    u16 sel = fwc_find_file(key, &sz);
+    if (!sel || sz == 0) return -1;
+    fwc_sel(sel);
+    int n = 0;
+    for (u32 i = 0; i < sz && n < cap - 1; i++) {
+        u8 b = fwc_byte();
+        if (b == 0 || b == '\n' || b == '\r') break;
+        out[n++] = (char)b;
+    }
+    out[n] = 0;
+    return 0;
+}
+
+static void fb_res_load(void)
+{
+    char s[24];
+    if (fwc_read_str("opt/loongos.res", s, (int)sizeof s) != 0) return;
+    u32 w, h;
+    if (fb_res_parse(s, &w, &h) == 0) { g_res_w = w; g_res_h = h; g_res_cfg = 1; }
+}
+
 /* QEMU v2.4+ 起 fw_cfg 的 PIO/MMIO 单字节写被移除（fw_cfg_write() 是空函数），
    写 "etc/ramfb" 必须走 DMA：在 guest RAM 里放一份 FWCfgDmaAccess（control/length/
    address，全大端），再把描述符物理地址写进 fwcfg.dma 触发传输，QEMU 才会调用
@@ -497,21 +591,23 @@ static int fwc_ramfb_setup(void)
 
     /* 构造 RAMFBCfg（全大端）：addr / fourcc('XR24'=DRM_FORMAT_XRGB8888) /
        flags(0) / width / height / stride(字节)。写满 28B 触发 QEMU write_cb。 */
+    u32 fw = g_res_w, fh = g_res_h, fstride = fw * 4u;
+    if ((u64)fstride * fh > FB_MAX_BYTES) { fw = FB_W; fh = FB_H; fstride = FB_STRIDE; }
     u8 cfg[28];
     u64 a = FB_PHYS;
     for (int i=0;i<8;i++) cfg[i] = (u8)(a >> (56 - 8*i));
     put_be32(cfg + 8,  0x34325258u);      /* 'XR24' */
     put_be32(cfg + 12, 0);                /* flags */
-    put_be32(cfg + 16, FB_W);
-    put_be32(cfg + 20, FB_H);
-    put_be32(cfg + 24, FB_STRIDE);
+    put_be32(cfg + 16, fw);
+    put_be32(cfg + 20, fh);
+    put_be32(cfg + 24, fstride);
     fwc_dma_write(sel, cfg, 28);       /* DMA 触发 QEMU 的 ramfb write_cb */
 
     ramfb_bi.magic = BOOTINFO_MAGIC;
-    ramfb_bi.width = FB_W; ramfb_bi.height = FB_H;
-    ramfb_bi.stride = FB_STRIDE / 4;      /* 内核 fb_stride 用像素数 */
+    ramfb_bi.width = fw; ramfb_bi.height = fh;
+    ramfb_bi.stride = fstride / 4;        /* 内核 fb_stride 用像素数 */
     ramfb_bi.bpp = 32; ramfb_bi.pixfmt = 0;
-    ramfb_bi.base = FB_PHYS; ramfb_bi.size = (u64)FB_STRIDE * FB_H;
+    ramfb_bi.base = FB_PHYS; ramfb_bi.size = (u64)fstride * fh;
     ramfb_bi.img_addr = 0; ramfb_bi.img_size = 0;
     return 0;
 }
@@ -5851,6 +5947,25 @@ static void ls_cb_long(const struct dirent *de, int ino, void *arg)
 }
 
 
+static void cmd_resolution(char *args)
+{
+    (void)args;
+    if (fb_w && fb_h) {
+        uart_puts("[display] 当前帧缓冲 ");
+        uart_putdec(fb_w); uart_puts("x"); uart_putdec(fb_h);
+        uart_puts(" stride="); uart_putdec(fb_stride);
+        uart_puts(" bpp=32\n");
+    } else {
+        uart_puts("[display] 当前无帧缓冲（串口模式）\n");
+    }
+    uart_puts("[display] 启动预设: ");
+    for (int i = 0; i < FB_PRESET_N; i++) {
+        if (i) uart_puts(" ");
+        uart_putdec(fb_presets[i].w); uart_puts("x"); uart_putdec(fb_presets[i].h);
+    }
+    uart_puts("\n[display] 配置: -fw_cfg name=opt/loongos.res,string=1280x720（缺省 800x600；UEFI GOP/virtio-gpu 自适应）\n");
+}
+
 static const struct cmdent CMDS[] = {
     { "ls",    cmd_ls    }, { "cat",   cmd_cat   }, { "write", cmd_write },
     { "mkdir", cmd_mkdir }, { "rm",    cmd_rm    }, { "df",    cmd_df    },
@@ -5872,6 +5987,7 @@ static const struct cmdent CMDS[] = {
     { "smpel0", cmd_smpel0 },     /* 71.0-smp B2 从核 EL0 用户态执行（刻意不写进 help / 行为基线） */
     { "gpt", cmd_gpt },        /* 71.0-gpt 通用分区表驱动（刻意不写进 help / 行为基线） */
     { "irqstress", cmd_irqstress }, /* 第五十三轮 高频中断压测（刻意不写进 help / 行为基线） */
+    { "resolution", cmd_resolution }, /* 显示分辨率查询（刻意不写进 help / 行为基线） */
     /* 第五十四轮：地基能力命令集（刻意不写进 help / 行为基线） */
     { "date", cmd_date }, { "mmstat", cmd_mmstat }, { "mmtest", cmd_mmtest },
     { "sysctl", cmd_sysctl }, { "uptime", cmd_uptime }, { "free", cmd_free },
@@ -6950,12 +7066,27 @@ static void __attribute__((noinline)) el1_landing(void)
 void kernel_main(unsigned long bootinfo)
 {
     g_bi = (struct bootinfo *)bootinfo;   /* stub 通过 x0 传进来 */
+    fb_res_load();                        /* 读 opt/loongos.res 预设（缺省 800x600） */
     raw_str("[probe] A pl011 ok\n");
     /* B4：裸 ELF 启动 x0=0 时，通过 QEMU fw_cfg 自建 ramfb 显示底座 */
     if (!g_bi || g_bi->magic != BOOTINFO_MAGIC) {
         if (fwc_ramfb_setup() == 0) {
             g_bi = &ramfb_bi;
-            uart_puts("[fb  ] fwcfg ramfb 已配置 800x600\n");
+            uart_puts("[fb  ] fwcfg ramfb 已配置 ");
+            uart_putdec(g_res_w); uart_puts("x"); uart_putdec(g_res_h); uart_puts("\n");
+        }
+    } else if (g_res_cfg &&
+               (g_bi->width != g_res_w || g_bi->height != g_res_h)) {
+        /* UEFI GOP 实际模式与请求不同（典型：AAVMF + ramfb 固件只给 800x600）。
+           若本机有 etc/ramfb（QEMU -device ramfb），ExitBootServices 之后直接
+           重建 ramfb surface 到请求分辨率；保留 stub 读进来的安装载荷地址，
+           否则 install 会丢 ESP 载荷。没有 ramfb 就安心用固件 GOP 模式。 */
+        if (fwc_ramfb_setup() == 0) {
+            ramfb_bi.img_addr = g_bi->img_addr;
+            ramfb_bi.img_size = g_bi->img_size;
+            g_bi = &ramfb_bi;
+            uart_puts("[fb  ] fwcfg ramfb 重新协商 ");
+            uart_putdec(g_res_w); uart_puts("x"); uart_putdec(g_res_h); uart_puts("\n");
         }
     }
     fb_init();                            /* 有 GOP/ramfb 就把字也画到屏幕上 */
@@ -6998,9 +7129,9 @@ void kernel_main(unsigned long bootinfo)
                 u64 fs_ = g_bi->base, fe = g_bi->base + g_bi->size;
                 if (s < fe && fs_ < e) clash = 1;
             }
-            /* ramfb 显示缓冲 FB_PHYS（裸 ELF 启动路径） */
+            /* ramfb 显示缓冲 FB_PHYS（裸 ELF 启动路径；按本次选定分辨率算大小） */
             {
-                u64 fs_ = 0x41000000UL, fe = fs_ + (u64)FB_STRIDE * FB_H;
+                u64 fs_ = 0x41000000UL, fe = fs_ + (u64)g_res_w * 4u * g_res_h;
                 if (s < fe && fs_ < e) clash = 1;
             }
             /* ESP 镜像缓冲（安装器要用，绝不能被堆踩） */
@@ -7269,13 +7400,15 @@ void kernel_main(unsigned long bootinfo)
        （Linux/Windows on QEMU、VMware、VirtualBox、SPICE）共用的那条反馈通道：
        guest 把光标位置+形状交给宿主，宿主据此让本地光标与 guest 重合。
        没有 virtio-gpu 时静默回退 ramfb，行为与旧版完全一致。 */
-    if (vgpu_init(800, 600) == 0) {
+    if (vgpu_init((int)g_res_w, (int)g_res_h) == 0) {
         fb_mem    = (volatile u32 *)(unsigned long)vgpu_fb();
         fb_w      = (u32)vgpu_width();
         fb_h      = (u32)vgpu_height();
         fb_stride = (u32)vgpu_stride();
         gfx_set_submit(vgpu_flush_rect);   /* 每次重绘后 TRANSFER + FLUSH 给宿主 */
-        uart_puts("[gpu ] virtio-gpu 800x600：显示 + 光标通报通道就绪\n");
+        uart_puts("[gpu ] virtio-gpu ");
+        uart_putdec(g_res_w); uart_puts("x"); uart_putdec(g_res_h);
+        uart_puts("：显示 + 光标通报通道就绪\n");
     }
     /* 只在真有帧缓冲时打印：-nographic 回归环境没有 ramfb，打一行 w=0 h=0 的
        空值是纯噪声，会让 golden_behavior 基线每轮多一条无意义差异。 */

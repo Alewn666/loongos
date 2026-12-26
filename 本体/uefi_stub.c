@@ -106,6 +106,72 @@ static void pl011_write(const char *m)
     while (*m) *dr = (UINT8)*m++;     /* ⚠️ 必须 m++，否则死循环 */
 }
 
+/* ---------------- 可选分辨率：读 fw_cfg opt/loongos.res ----------------
+ * 与裸 ELF（-kernel）路径同一约定：
+ *   qemu ... -fw_cfg name=opt/loongos.res,string=1280x720
+ * 固件 GOP 默认模式由固件决定（AAVMF 通常 800x600）；若用户给了预设且
+ * GOP 支持该模式，就在 ExitBootServices 前切过去。读不到/不支持保持默认。 */
+#define STUB_FWC_DATA 0x09020000UL
+#define STUB_FWC_CTL  0x09020008UL
+static UINT8 stub_fwc_b(void) { return *(volatile UINT8 *)STUB_FWC_DATA; }
+static void stub_fwc_sel(UINT16 v)
+{
+    *(volatile UINT16 *)STUB_FWC_CTL = (UINT16)((v >> 8) | (v << 8));
+}
+static int stub_fwc_res(int *ow, int *oh)
+{
+    UINT8 hdr[8], name[57], c[4];
+    int i, k;
+    UINT32 n, e;
+    stub_fwc_sel(0x0019);                 /* FW_CFG_FILE_DIR */
+    for (i = 0; i < 4; i++) c[i] = stub_fwc_b();
+    n = ((UINT32)c[0] << 24) | ((UINT32)c[1] << 16) | ((UINT32)c[2] << 8) | c[3];
+    if (n == 0 || n > 256) return -1;
+    UINT16 sel = 0; UINT32 sz = 0;
+    const char *want = "opt/loongos.res";
+    for (e = 0; e < n; e++) {
+        for (k = 0; k < 8; k++) hdr[k] = stub_fwc_b();
+        for (k = 0; k < 56; k++) name[k] = stub_fwc_b();
+        name[56] = 0;
+        int same = 1;
+        for (k = 0; k < 56; k++) {
+            UINT8 a = name[k], b = (UINT8)want[k];
+            if (a != b) { same = 0; break; }
+            if (a == 0) break;
+        }
+        if (same) {
+            sel = (UINT16)(((UINT16)hdr[4] << 8) | hdr[5]);
+            sz  = ((UINT32)hdr[0] << 24) | ((UINT32)hdr[1] << 16) |
+                  ((UINT32)hdr[2] << 8) | hdr[3];
+        }
+    }
+    if (!sel || sz < 5 || sz > 32) return -1;
+    stub_fwc_sel(sel);
+    char v[24]; int vn = 0;
+    for (UINT32 j = 0; j < sz && vn < 23; j++) {
+        UINT8 ch = stub_fwc_b();
+        if (ch == 0 || ch == '\n' || ch == '\r') break;
+        v[vn++] = (char)ch;
+    }
+    v[vn] = 0;
+    int a = 0, b = 0, n1 = 0, n2 = 0;
+    while (v[n1] >= '0' && v[n1] <= '9') {
+        a = a * 10 + (v[n1] - '0');
+        if (a > 16384) return -1;
+        n1++;
+    }
+    if (n1 == 0 || (v[n1] != 'x' && v[n1] != 'X')) return -1;
+    n1++;
+    while (v[n1] >= '0' && v[n1] <= '9') {
+        b = b * 10 + (v[n1] - '0');
+        if (b > 16384) return -1;
+        n1++; n2++;
+    }
+    if (n2 == 0 || v[n1] != 0 || a < 640 || b < 480) return -1;
+    *ow = a; *oh = b;
+    return 0;
+}
+
 /* 把一段内存从 D-cache 清到 PoC。
  * ⚠️ KVM（真实 CPU）下缓存是开的：stub 写进内存的内核段可能还躺在 cache 里，
  *    而内核是关缓存运行的，读到的就是旧数据 → 跳飞/卡死。QEMU TCG 下不易复现。 */
@@ -372,6 +438,26 @@ efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
         EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
         st = gBS->LocateProtocol(&GraphicsOutputProtocol, NULL, (VOID **)&gop);
         if (!EFI_ERROR(st) && gop && gop->Mode && gop->Mode->Info) {
+            /* 若宿主通过 fw_cfg 指定了分辨率且 GOP 有该模式，先切换 */
+            {
+                int rw = 0, rh = 0;
+                if (stub_fwc_res(&rw, &rh) == 0) {
+                    for (UINT32 m = 0; m < gop->Mode->MaxMode; m++) {
+                        UINTN isz = 0;
+                        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *mi2 = NULL;
+                        EFI_STATUS qs = gop->QueryMode(gop, m, &isz, &mi2);
+                        int hit = 0;
+                        if (!EFI_ERROR(qs) && mi2) {
+                            if ((int)mi2->HorizontalResolution == rw &&
+                                (int)mi2->VerticalResolution == rh &&
+                                mi2->PixelFormat != PixelBltOnly)
+                                hit = 1;
+                            gBS->FreePool(mi2);
+                        }
+                        if (hit) { gop->SetMode(gop, m); break; }
+                    }
+                }
+            }
             EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *mi = gop->Mode->Info;
             g_bi.magic  = BOOTINFO_MAGIC;
             g_bi.width  = mi->HorizontalResolution;
