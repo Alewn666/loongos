@@ -1389,6 +1389,7 @@ void kbd_feed(char c)
 void kputs(const char *s)  { uart_puts(s); }
 void kputhex(u64 v)        { uart_puthex(v); }
 void kputdec(u32 v)        { uart_putdec(v); }
+void kputc(char c)         { uart_putc(c); }
 
 /* ---------------- GIC + 串口中断 初始化 ---------------- */
 /* 唤醒当前 CPU 的 GICv3 redistributor。GICR_WAKER.ProcessorSleep 必须清零，
@@ -6238,6 +6239,7 @@ static const struct cmdent CMDS[] = {
     { "irqstress", cmd_irqstress }, /* 第五十三轮 高频中断压测（刻意不写进 help / 行为基线） */
     { "resolution", cmd_resolution }, /* 显示分辨率查询（刻意不写进 help / 行为基线） */
     { "wget", cmd_wget },             /* 流式下载（刻意不写进 help / 行为基线） */
+    { "smb", cmd_smb },               /* SMB2/SMB3 客户端：mount/ls/cat/get/put/...（刻意不写进 help / 行为基线） */
     /* 第五十四轮：地基能力命令集（刻意不写进 help / 行为基线） */
     { "date", cmd_date }, { "mmstat", cmd_mmstat }, { "mmtest", cmd_mmtest },
     { "sysctl", cmd_sysctl }, { "uptime", cmd_uptime }, { "free", cmd_free },

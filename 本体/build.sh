@@ -9,8 +9,8 @@
 #   * 「未登记源文件检查」会在有 .c 没写进清单时直接 fail fast，杜绝静默漏编译。
 # 新增一个 C 驱动/命令模块：只需要在 KERN_SRCS 里加一个文件名（一处）。
 # Rust no_std 模块走 rust/ 子目录 + rust/build_rust.sh 产出静态库，在链接行追加；
-# 统一 crate rust/lib.rs 现含 18 个模块（桌面/进程/文件系统抽象/编码/路径/加密/
-# TCP/网络栈等），C 版基线全部保留在 rust/baseline/。
+# 统一 crate rust/lib.rs 现含 21 个模块（桌面/进程/文件系统抽象/编码/路径/加密/
+# TCP/网络栈/SMB2-3 客户端等），C 版基线全部保留在 rust/baseline/。
 set -e
 cd "$(dirname "$0")"
 
@@ -33,7 +33,8 @@ KERN_SRCS="boot.S kernel.c fs.c usb_kbd.c \
            smp.c nvme.c virtio_input.c pci.c \
            nic.c e1000.c rtl8139.c \
            gfx.c gfxterm.c desktop.c macdesktop.c imgdec.c virtio_gpu.c \
-           deskextra.c browser.c office.c"
+           deskextra.c browser.c office.c \
+           smb_glue.c"
 # 由源码名派生目标文件名（.S / .c → .o）
 OBJS=""
 for s in $KERN_SRCS; do

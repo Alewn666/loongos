@@ -289,6 +289,69 @@ extern u64 __el0text_start[],  __el0text_end[];
 extern u64 __nvmedma_start[],  __nvmedma_end[];
 extern u64 _stack_top[];
 
+/* ===================== SMB2/SMB3 客户端（rust/smb.rs + rust/smb_crypto.rs） =====================
+ * Rust 侧实现方言协商 / NTLMv2 认证 / SMB2-3 签名（HMAC-SHA256、AES-CMAC、3.1.1 预认证哈希）/
+ * 树连接 / 文件读写 / 目录 / 空间查询；传输层由 smb_glue.c 注入（走内核 TCP）。
+ * 结构体布局与 Rust #[repr(C)] 逐字段一致，勿随意调整字段顺序。 */
+struct SmbTransport {
+    int  (*connect)(const char *server, int port, int timeout_ms);
+    int  (*send)(const unsigned char *buf, int len);
+    int  (*recv)(unsigned char *buf, int max, int timeout_ms);
+    void (*close)(void);
+    unsigned long long (*now_unix)(void);
+};
+struct SmbInfo {
+    unsigned short dialect;
+    unsigned int   signing_active;
+    unsigned int   signing_required;
+    unsigned int   guest;
+    unsigned int   encrypt_required;
+    unsigned long long session_id;
+    unsigned int   tree_id;
+    unsigned int   max_read;
+    unsigned int   max_write;
+    unsigned char  server[128];
+    unsigned char  share[64];
+};
+struct SmbStat {
+    int is_dir;
+    unsigned long long size;
+    unsigned long long alloc;
+    unsigned int attrs;
+    unsigned long long mtime;
+    unsigned long long ctime;
+};
+typedef void (*SmbDirCb)(const char *name, int is_dir,
+                         unsigned long long size, unsigned long long mtime, void *arg);
+
+extern void smb_transport_set(const struct SmbTransport *tp);
+extern int  smb_session_abort(void);
+extern int  smb_session_open(const char *server, const char *user, const char *pass,
+                             const char *domain, int port, int timeout_ms);
+extern int  smb_tree_connect(const char *share);
+extern int  smb_tree_disconnect(void);
+extern int  smb_session_logoff(void);
+extern int  smb_echo(void);
+extern int  smb_file_open(const char *path, int flags); /* flags: 2=WRITE 4=CREATE 8=TRUNC */
+extern int  smb_file_read(int h, unsigned long long offset, unsigned char *buf, int cap);
+extern int  smb_file_write(int h, unsigned long long offset, const unsigned char *buf, int len);
+extern int  smb_file_flush(int h);
+extern int  smb_file_close(int h);
+extern int  smb_stat_path(const char *path, struct SmbStat *st);
+extern int  smb_file_delete(const char *path);
+extern int  smb_dir_mkdir(const char *path);
+extern int  smb_dir_rmdir(const char *path);
+extern int  smb_file_rename(const char *oldp, const char *newp);
+extern int  smb_fs_space(const char *path, unsigned long long *total, unsigned long long *avail);
+extern int  smb_list_dir(const char *path, SmbDirCb cb, void *arg);
+extern int  smb_info(struct SmbInfo *out);
+extern const char *smb_strerror(int code);
+
+/* smb_glue.c：内核 TCP 传输适配 + /smb VFS 挂载后端 + smb shell 命令 */
+extern void smb_kernel_init(void);
+extern void cmd_smb(char *args);
+extern void kputc(char c);
+
 /* ===================== 内嵌用户程序 ELF blob（objcopy 生成） ===================== */
 extern const u8 _binary_hello_elf_start[], _binary_hello_elf_end[];
 extern const u8 _binary_bad_elf_start[],   _binary_bad_elf_end[];

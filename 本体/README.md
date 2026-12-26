@@ -30,7 +30,7 @@
 | 用户程序 | `kernel.c` / `user/*.c` | ELF 加载与 `run`；`write` / `open` / `read` / `close` / `lseek` / `exit` 等系统调用（`svc #0`）；`hello` `cat` `args` `bad` `hang` 五个样例 |
 | 存储 | `virtio_blk.c` / `virtio_blk_legacy.c` / `virtio_scsi.c` / `nvme.c` / `pci.c` | virtio-blk modern/legacy 双路径；**原生 NVMe**（Admin/IO SQ-CQ、PRP、CC/CSTS、Identify），`install yes` 装盘后重启文件仍在；virtio-scsi transitional 因 64 位 BAR 风险主动放弃 |
 | 随机数 | `virtio_rng.c` | virtio-rng 设备识别与就绪（UEFI 5 拓扑回归覆盖） |
-| 网络 | `virtio_net.c` / `rust/net.rs` / `rust/tcp.rs` | virtio-net + TCP 协议栈（最小网络栈/TCP 状态机已 Rust 化） |
+| 网络 | `virtio_net.c` / `rust/net.rs` / `rust/tcp.rs` / `rust/smb.rs` / `smb_glue.c` | virtio-net + TCP 协议栈（最小网络栈/TCP 状态机已 Rust 化）；**SMB2/SMB3 客户端**（NTLMv2 认证、HMAC-SHA256/AES-CMAC 签名、SMB 2.0.2~3.1.1，`smb` 命令 + `/smb` 只读 VFS 挂载） |
 | 加密 | `rust/crypto.rs` / `test_crypto.c` / `test_crypto_diff.c` | 登录口令校验与哈希（SHA-256 含 ARMv8 SHA2 加速与软硬自检） |
 | 安装 | `build_iso.sh` / `build_image.sh` | 生成可写入硬盘的 ISO 与磁盘镜像；五方 md5 校验保证 ISO 内嵌内核与源码构建一致 |
 | 内核接口 | `loongos.h` | 跨模块声明的唯一事实来源；收敛散落在各 `.c` 的 127 处重复 `extern`，修掉类型漂移与幽灵声明 |
@@ -718,3 +718,19 @@ mac 访达打开非关联文件仍用终端 `cat`。
 兼容与边界：旧单字节入口 `gfxterm_key / mac_host_key / classic_host_key / office_key` 保留为单字符事件包装；串口 shell 与启动日志零变化；**仍无中文输入法**（HID 只产 ASCII）；Insert 未绑定功能；编辑器/备忘录不支持选区，Alt+←/→ 按词移动仅 Safari 地址栏支持。
 
 守卫与判据：`test_keyboard_host.c` **52/52**（第 18 组宿主守卫，进 `rust/build_rust.sh` fail fast）；新 QEMU 双桌面脚本 `test_keyboard_ux.py` **114/114**（mac：Spotlight/备忘录/Safari 地址栏/托管终端/CapsLock/长按自动重复 whoami；经典：终端/文本编辑器/星办公/ Ctrl+Shift+F1 退出）；回归全过：`test_behavior.py --compare golden_behavior.txt` 逐字一致、`test_browser.py` 53/53、`test_office.py` 48/48、`test_macdesktop.py` 10/10、`test_desktop_apps.py` 29/29、`test_desktop_interact.py` 10/10、`test_desktop_newapps.py` 20/20、`test_desktop_bridge.py` 26/26、`test_desk_extra.py` 25/25、`test_desktop_u.py` 25/25、`test_kbd.py`、`test_kbd_desktop_w.py`、`test_touch.py` 5/5、`test_mousecal.py`、`test_perf_desktop.py`、`test_boot_desktop.py` 4/4、`test_iso_boot.py` 12/12。内核上界余量 **962,560 B（940.0 KB）充裕 OK**（较上轮少 12 KB，用于键盘状态与行编辑静态缓冲）。完整缺陷清单、迁移内容与文件改动见 [键盘输入重写_阶段报告.md](键盘输入重写_阶段报告.md)。
+
+
+## SMB2/SMB3 客户端全面支持（2026-12-26）
+
+在既有 Rust 网络栈（`rust/net.rs` / `rust/tcp.rs`）之上，从零实现 SMB2/SMB3 客户端，不依赖 libsmbclient / Samba 库，全部由 no_std Rust + C 胶水组成；统一 crate `rust/lib.rs` 现含 **21 个 Rust 模块**（新增 `smb_crypto.rs`、`smb.rs`）：
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| 密码学原语 | `rust/smb_crypto.rs`（840 行，新增） | MD4 / MD5 / SHA-256 / SHA-512 / HMAC-MD5 / HMAC-SHA256 / AES-128 加密 / AES-CMAC / SP800-108 KDF / NTLMv2 `NTOWFv2` 与 NT/LM 挑战响应；纯 Rust 无外部依赖，导出 C ABI `smb_md4 / smb_md5 / smb_hmac_md5 / smb_hmac_sha256 / smb_sha512 / smb_aes_cmac / smb_kdf / smb_ntlmv2_proof` |
+| SMB2/SMB3 协议核心 | `rust/smb.rs`（1,770 行，新增） | NEGOTIATE（方言 0x0202 / 0x0210 / 0x0300 / 0x0302 / 0x0311，SMB 3.1.1 预认证完整性上下文 + 链式 SHA-512 预认证哈希）、SESSION_SETUP（SPNEGO/NTLMSSP Type1/2/3，MIC 计算，SMB 3.1.1 `SMBSigningKey` KDF；SMB 3.0/3.0.2 `SMB2AESCMAC` KDF）、TREE_CONNECT/DISCONNECT、ECHO、CREATE/READ/WRITE/FLUSH/CLOSE、QUERY_INFO（stat 与 `FileFsFullSizeInformation` 空间）、QUERY_DIRECTORY、SET_INFO（删除/重命名）、IOCTL 级目录创建/删除、LOGOFF；请求签名 SMB 2.x HMAC-SHA256（截 16B）/ SMB 3.x AES-CMAC，响应验签；错误码映射中文文本 |
+| 内核胶水与命令 | `smb_glue.c`（595 行，新增） | 传输回调接 `tcp_connect/tcp_send/tcp_recv/tcp_close`（1400B 分片 ≤ MSS）、`net_dns_resolve`、`rtc_now`；`smb` 命令：`mount/login`（主机/共享/用户/口令/域/端口，`-` 占位空凭据）、`umount/logout/disconnect`、`ls`、`cat`、`get`（远端→本地流式落盘）、`put`（本地→远端）、`stat`、`df`、`rm`、`mkdir`、`rmdir`、`mv/rename`、`echo`、`info`、`help`；挂载成功后经 VFS 在 `/smb` 暴露只读文件系统（`ls /smb`、`cat /smb/文件` 与访达/浏览器可浏览） |
+| 接入改动 | `loongos.h`、`kernel.c`、`build.sh`、`rust/lib.rs`、`rust/build_rust.sh` | 新增 SMB 声明与 `cmd_smb`/`kputc`；`CMDS[]` 登记 `smb`（刻意不写进 `help` 与行为基线）；`KERN_SRCS` 追加 `smb_glue.c`；crate 模块与宿主守卫接入 |
+
+**支持矩阵与边界**：方言 SMB 2.0.2 / 2.1 / 3.0 / 3.0.2 / 3.1.1（Samba 4.19 实测全通过）；认证仅 NTLMv2（含访客空凭据走完整 NTLMSSP 流程），不支持 Kerberos / NTLMv1 / SMB1(CIFS)；不支持 SMB3 共享加密（EncryptData）、多通道、集群（ resiliency）、NetBIOS 名称解析（`smb mount` 主机可用 IPv4 或 DNS 名，需先 `net dhcp`）；文件读写为单次 ≤64KB 分块同步阻塞；`/smb` 为只读挂载（`smb get/put/mkdir/mv/rm/rmdir` 提供完整写操作），不支持随机定位写出与文件属性/ACL 修改；`smb` 会话为单会话全局状态；不支持 SMB 目录变更通知与符号链接/流。
+
+判据：`test_smb_host.c` **17/17**（第 19 组宿主守卫，进 `rust/build_rust.sh` fail fast，含 MD4/MD5/HMAC/SHA-512/AES-CMAC/KDF/NTLMv2 标准向量）；`test_smb.py` **37/37**（宿主临时 Samba + QEMU 真内核；覆盖 SMB 3.1.1 全功能：mount/ls/cat/stat/get/put/mkdir/mv/df/echo/info/rm/rmdir/umount、VFS `/smb` 浏览读文件、访客登录、错误口令 -4 不残留会话、SMB 2.0.2 与 SMB 3.0 方言冒烟）；`sh rust/build_rust.sh` **19 组宿主单测 + 17 组逐字节差分 ALL PASS**；`test_behavior.py --compare golden_behavior.txt` 逐字一致；内核上界余量 **828.0 KB（847,872 B）充裕 OK**。完整实现说明、调试要点与测试覆盖见 [SMB全面支持_阶段报告.md](SMB全面支持_阶段报告.md)。

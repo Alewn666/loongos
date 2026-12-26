@@ -70,6 +70,7 @@ cat > "$MANIFEST" <<'EOF'
 3|NVMe 装盘|python3 test_nvme_install.py|600
 3|安装器全链路|python3 test_install_disk.py|900
 3|网卡 8 型号|python3 test_nic.py|600
+3|SMB 客户端（需本机 samba+root，否则 SKIP）|python3 test_smb.py|420
 4|ISO 构建|sh build_iso.sh|900
 4|ISO 真机冒烟|python3 test_iso_boot.py|600
 EOF
